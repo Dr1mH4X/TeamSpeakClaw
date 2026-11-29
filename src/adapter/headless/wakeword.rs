@@ -1,5 +1,4 @@
-//! OpenWakeWord 语音唤醒门：推理核心 vendor 自 oww_rs（MIT，commit d945876）。
-//! 三个 onnx（melspectrogram/embedding 前端 + 分类器）均从 `models_dir()` 运行时加载。
+//! OpenWakeWord 语音唤醒门：三个 onnx 模型均从 `models_dir()` 运行时加载。
 
 mod calibration;
 mod model;

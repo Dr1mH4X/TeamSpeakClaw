@@ -1,8 +1,4 @@
-//! Public HTTP(S) fetch tool.
-//!
-//! 检索仅限于公开目标地址，每次请求都进行 address-pinned，
-//! 且仅遵循同源重定向。HTML 会在到达模型之前转换为 markdown 格式，
-//! 并移除其中的活动内容和隐藏内容。
+//! 公开 HTTP(S) 抓取工具：仅允许公网目标、按解析地址绑定（address-pinned）并限制同源重定向。
 
 mod html;
 mod network;

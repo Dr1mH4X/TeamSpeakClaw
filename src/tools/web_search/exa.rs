@@ -1,8 +1,4 @@
-//! Exa MCP 响应规范化。
-//!
-//! 匿名的 Exa MCP 端点会为每个搜索结果返回一个文本块，
-//! 采用 `标题 / URL / 发布时间 / 高亮摘要` 的布局格式，
-//! 各结果之间以 `---` 分隔。消费端会将该文本转换为与所有其他提供方所使用的相同的源数据模型。
+//! Exa MCP 响应规范化：解析按 `---` 分隔的文本结果块为统一来源模型。
 
 use super::render::{sanitize_external_text, SearchOutcome, SearchSource, MAX_SOURCES};
 use url::Url;

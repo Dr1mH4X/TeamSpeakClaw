@@ -1,14 +1,4 @@
-//! 会话生命周期的唯一归属地：重连退避策略（`ReconnectState`、`RetryDecision`）、
-//! 失败后的重试决策（`retry_after_failure`）与重试驱动（`run_retry_loop`）都在这里定义。
-//! 其余模块只报告尝试结局或用自身措辞记录失败，不自行记账。
-//!
-//! 语音桥组件就绪（`BridgeReadiness`）的写入归属也在此模块：其余模块只报告
-//! `BridgeComponent` 的 Up/Down 事件，不自行持有或改写具体标志位。适配器、actor 与
-//! 路由层都直接调用 `set_up` / `set_down` / `take_stream_established`，
-//! Service/Stream/Actor 三者全 Up 才算就绪。
-//!
-//! 重试驱动 `run_retry_loop` 由本模块拥有：适配器只执行单次尝试并用自身措辞记录失败，
-//! 记账、会话建立后的退避重置与等待关闭都在驱动内完成。
+//! 会话生命周期的唯一归属地：重连退避策略、失败重试驱动（`run_retry_loop`）与语音桥组件就绪聚合（`BridgeReadiness`）。
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};

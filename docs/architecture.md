@@ -24,9 +24,8 @@ voice bridge 就绪时 TS 文本经 `VoiceRouter` 而非 `EventRouter` 路由；
 |---|---|---|
 | [会话生命周期与重连](subsystems/lifecycle.md) | 装配、连接生命周期、重连退避、就绪与关闭 | `main.rs`、`adapter.rs`、`adapter/lifecycle.rs` |
 | [TeamSpeak 无头客户端](subsystems/ts-client.md) | 客户端封装、身份、事件、音频发送、文本分片 | `adapter/headless.rs`、`adapter/headless/` |
-| [gRPC 语音桥](subsystems/voice-bridge.md) | 进程内语音服务、事件广播、bridge 就绪 | `adapter/headless/voice_service.rs`、`proto/voice.proto` |
 | [唤醒门](subsystems/wakeword.md) | OpenWakeWord 判定、说话人状态、插话触发 | `adapter/headless/wakeword.rs`、`adapter/headless/wakeword/` |
-| [语音回合](subsystems/voice-turns.md) | STT/TTS 流水线、回合准入与取消、出站音频 | `router/voice_router.rs`、`router/voice_turns.rs` |
+| [语音回合与 gRPC 语音桥](subsystems/voice-turns.md) | 进程内 gRPC 语音服务、文本接管、STT/TTS 流水线、回合准入与出站音频 | `adapter/headless/voice_service.rs`、`proto/voice.proto`、`router/voice_router.rs`、`router/voice_turns.rs` |
 | [NapCat OneBot 11 适配器](subsystems/napcat.md) | WebSocket 连接、动作调用、上行事件解析 | `adapter/napcat.rs`、`adapter/napcat/` |
 | [事件路由与回合准入](subsystems/routing.md) | 路由循环、触发策略、回合骨架与门禁 | `router.rs`、`router/turn.rs`、`router/trigger.rs` |
 | [LLM 引擎与上下文](subsystems/llm.md) | provider、上下文与音频预算、工具循环 | `llm.rs`、`llm/` |

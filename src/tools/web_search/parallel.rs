@@ -1,8 +1,4 @@
-//! Parallel MCP 响应规范化。
-//!
-//! Parallel 将可移植的结果返回在 `result.structuredContent.results[]` 中，
-//! 并以文本内容的形式重复相同的 JSON。结构化副本是权威来源；
-//! 文本解析仅用于应对协议偏差（protocol drift）。
+//! Parallel MCP 响应规范化：以 `result.structuredContent.results[]` 为准，文本解析仅作协议偏差回退。
 
 use super::render::{sanitize_external_text, SearchOutcome, SearchSource, MAX_SOURCES};
 use anyhow::Result;

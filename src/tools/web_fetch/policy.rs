@@ -1,4 +1,4 @@
-//! Network-independent URL and response-classification policy for `web_fetch`.
+//! `web_fetch` 的 URL 校验与响应分类策略（无网络依赖）。
 
 use anyhow::Result;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

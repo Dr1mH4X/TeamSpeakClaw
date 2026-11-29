@@ -1,4 +1,4 @@
-//! Public-address resolution and address-pinned HTTP transport for `web_fetch`.
+//! `web_fetch` 的公网地址解析与地址绑定 HTTP 传输。
 
 use super::policy::{ip_literal, is_public_ip};
 use crate::tools::http::USER_AGENT;

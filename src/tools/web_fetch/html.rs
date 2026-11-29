@@ -1,8 +1,4 @@
-//! `web_fetch` 的 HTML 到 markdown 转换。
-//!
-//! 在序列化之前，活动元素、隐藏元素和非内容元素都会被移除。
-//! 转换受到源字符数和元素深度的限制；对于转换器无法安全表示的页面，
-//! 将以固定的 omission marker 代替。
+//! `web_fetch` 的 HTML 转 Markdown：剥离活动、隐藏与非内容元素，并受字符数与嵌套深度上限约束。
 
 use scraper::{ElementRef, Html, Node};
 use url::Url;

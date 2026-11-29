@@ -5,12 +5,11 @@ description: 推送、强推、把 PR 标为可评审或声称检查通过之前
 
 # 推送前的检查
 
-本技能只决定「跑哪些命令」。判据与命令来自 [docs/testing.md](../../../docs/testing.md)、[docs/development.md](../../../docs/development.md) 与 [docs/defensive-patterns.md](../../../docs/defensive-patterns.md)，这里不重述。
+本技能只决定「跑哪些命令」。判据与命令来自 [docs/development.md](../../../docs/development.md) 与 [docs/defensive-patterns.md](../../../docs/defensive-patterns.md)，这里不重述。
 
 ## Sources of truth
 
-- [docs/testing.md](../../../docs/testing.md)：单测摆放、断言规范、CI 测试门。
-- [docs/development.md](../../../docs/development.md)：常用命令与 git 约定。
+- [docs/development.md](../../../docs/development.md)：常用命令、测试约定、CI 测试门与 git 约定。
 - [docs/defensive-patterns.md](../../../docs/defensive-patterns.md)：生命周期、并发、音频与语音桥、重连相关改动的前置阅读要求。
 - [.github/workflows/ci.yml](../../../.github/workflows/ci.yml)：push 的路径过滤与 PR 的实际门禁。
 

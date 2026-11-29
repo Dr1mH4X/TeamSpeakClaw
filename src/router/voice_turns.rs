@@ -1,11 +1,4 @@
-//! 语音回合准入：唤醒门裁决后的动作表，以及 per-clid 活跃回合注册表。
-//!
-//! 注册表只持 `Weak<ActiveTurn>`：条目在最后一个持有者释放时自然失效，
-//! 无需摘除钩子。回合任务持一份，synth 任务持一份直到本轮音频播放收尾，
-//! 所以「机器人正在产出」覆盖 LLM 流式与 TTS 播放尾两段。
-//!
-//! 每个 clid 存的是一个活回合集合而非单槽：同一 clid 可以同时有多条活回合
-//! （文本回合不夺取话语权，语音回合在解析/STT 期间与其后产出期间也可能并存）。
+//! 语音回合准入：唤醒门动作表与 per-clid 活跃回合注册表（只持 `Weak<ActiveTurn>`，支持同 clid 多活回合）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

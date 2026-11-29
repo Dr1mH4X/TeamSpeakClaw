@@ -1,9 +1,4 @@
-//! LLM 回合的唯一归属地：容量占位、会话串行锁、消息装配、工具循环、请求被拒后的收缩自愈与回复策略。
-//!
-//! 调用点只提供回合请求（会话、提示、输入、回调、取消）与回复落点 `TurnSink`：
-//! 容量占位（`TurnPermit::reserve`）与到达顺序票据（`LlmEngine::enqueue_turn_ticket`）
-//! 都在单一到达点（事件循环）同步获取，会话串行锁由 `TurnPermit::acquire_session`
-//! 在任务里、请求准备之前获取。
+//! LLM 回合的唯一归属地：容量占位、到达顺序票据与会话串行锁、工具循环、收缩自愈与回复落库策略。
 
 use async_trait::async_trait;
 use serde_json::Value;
