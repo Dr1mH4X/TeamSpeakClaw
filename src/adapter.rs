@@ -64,14 +64,9 @@ async fn connect_ts(
 ) -> ConnectOutcome {
     ui.ts_connecting();
     let phase = ui.phase("Server", "connecting");
-    let connection = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return ConnectOutcome::Shutdown,
-        result = TsAdapter::connect(config) => result,
-    };
-
-    let adapter = match connection {
-        Ok(adapter) => adapter,
+    let adapter = match TsAdapter::connect(config, shutdown).await {
+        Ok(Some(adapter)) => adapter,
+        Ok(None) => return ConnectOutcome::Shutdown,
         Err(error) => {
             phase.fail(format!("failed · {error}"));
             return ConnectOutcome::Failed {

@@ -24,7 +24,7 @@
 
 - 外层重试的退避序列与尝试上限只由 `adapter/lifecycle.rs` 定义，其他模块只报告单次尝试的结局，否则重试语义分散、无法单测固定。
 - 尝试次数上限只对未进入过运行会话的启动周期生效；调过 `record_session_started()` 后外层重启无界，否则运行期组件故障会被误判为启动失败而退出进程。
-- 初始建连遇到永久拒绝（`!tsclient_rs::default_should_retry(&err)`）或运行会话收到 TeamSpeak 不可恢复断线（`will_reconnect == false`）时直接以错误退出进程，禁止外层循环重复撞服。
+- 初始建连遇到永久拒绝（`!tsclient_rs::default_should_retry(&err)`）或运行会话收到 TeamSpeak 不可恢复断线（`will_reconnect == false`）时直接以错误退出进程，不进入外层重试循环。
 - 所有进入外层重试的失败都经 `retry_after_failure()` 记账、选择日志措辞并等待退避，调用方只用 `FailureKind`（Connection/Subscription/Initialization/Running）声明失败来源。
 - `BridgeReadiness` 只在 Service、Stream、Actor 三者全 Up 时 `is_ready()`，组件只上报 Up/Down、读方不改写标志位，否则文本会在语音桥未就绪时误交或漏交。
 - 语音指示器只在 `BridgeReadiness::is_ready()` 为真时显示已连接；配置未启用语音时保持 Disabled，任一组件转 Down 时显示 Down。

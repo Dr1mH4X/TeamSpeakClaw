@@ -223,18 +223,17 @@ fn advance_voice_session(last_session: &AtomicU64, incoming: u64) -> VoiceSessio
 }
 
 /// 处理出站语音帧发送结果：在 SDK 原地重连窗口内遇到 `Error::NotConnected` 时仅丢帧保活（边沿节流日志），
-/// 严禁退出 `ts3_actor` 循环；返回 `true` 表示继续保持协程运行。
+/// 严禁退出 `ts3_actor` 循环。
 fn handle_send_voice_result(
     result: std::result::Result<(), tsclient_rs::Error>,
     not_connected_logged: &mut bool,
-) -> bool {
+) {
     match result {
         Ok(()) => {
             if *not_connected_logged {
                 *not_connected_logged = false;
                 debug!("TS outbound voice resumed after reconnect");
             }
-            true
         }
         Err(tsclient_rs::Error::NotConnected) => {
             if !*not_connected_logged {
@@ -243,15 +242,12 @@ fn handle_send_voice_result(
                     "TS client disconnected while sending voice; dropping frames until reconnected"
                 );
             }
-            true
         }
         Err(tsclient_rs::Error::VoiceFrameTooLarge { size, max_size }) => {
             warn!(size, max_size, "dropping oversized outbound voice frame");
-            true
         }
         Err(error) => {
             warn!(%error, "failed to send outbound voice frame");
-            true
         }
     }
 }
@@ -542,32 +538,144 @@ mod tests {
     #[test]
     fn send_voice_result_keeps_actor_alive_on_not_connected_and_oversized_frame() {
         let mut logged = false;
-        assert!(handle_send_voice_result(Ok(()), &mut logged));
+        handle_send_voice_result(Ok(()), &mut logged);
         assert!(!logged);
 
         // 重连窗口内遇到 NotConnected 仅丢帧保活，且仅首次打 debug 日志
-        assert!(handle_send_voice_result(
-            Err(tsclient_rs::Error::NotConnected),
-            &mut logged
-        ));
+        handle_send_voice_result(Err(tsclient_rs::Error::NotConnected), &mut logged);
         assert!(logged);
-        assert!(handle_send_voice_result(
-            Err(tsclient_rs::Error::NotConnected),
-            &mut logged
-        ));
+        handle_send_voice_result(Err(tsclient_rs::Error::NotConnected), &mut logged);
         assert!(logged);
 
         // 重连恢复成功后清除节流标记
-        assert!(handle_send_voice_result(Ok(()), &mut logged));
+        handle_send_voice_result(Ok(()), &mut logged);
         assert!(!logged);
 
-        assert!(handle_send_voice_result(
+        handle_send_voice_result(
             Err(tsclient_rs::Error::VoiceFrameTooLarge {
                 size: 600,
                 max_size: 484,
             }),
-            &mut logged
+            &mut logged,
+        );
+        assert!(!logged);
+    }
+
+    #[derive(Clone, Default)]
+    struct DebugLogCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+    struct DebugMessageVisitor(Option<String>);
+
+    impl tracing::field::Visit for DebugMessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = Some(value.to_string());
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DebugLogCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::DEBUG {
+                let mut visitor = DebugMessageVisitor(None);
+                event.record(&mut visitor);
+                if let Some(msg) = visitor.0 {
+                    self.0.lock().unwrap().push(msg);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ts3_actor_survives_not_connected_and_keeps_consuming_until_shutdown() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(DebugLogCapture(Arc::clone(&captured)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let client = Arc::new(tsclient_rs::Client::new(
+            tsclient_rs::generate_identity(8),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            tsclient_rs::ClientOptions::default(),
         ));
+        let (audio_tx, audio_rx) = mpsc::channel(4);
+        let (control_tx, _) = broadcast::channel(8);
+        let (event_audio_tx, _) = broadcast::channel(8);
+        let shutdown_token = CancellationToken::new();
+        let bridge_state = crate::adapter::lifecycle::BridgeReadiness::default();
+        let playback_epoch = Arc::new(AtomicU64::new(0));
+
+        let handle = tokio::spawn(ts3_actor(
+            client,
+            audio_rx,
+            ActorEventChannels {
+                control_tx,
+                audio_tx: event_audio_tx,
+            },
+            shutdown_token.clone(),
+            bridge_state,
+            None,
+            playback_epoch,
+        ));
+
+        let pkt = |tag: u8| OutboundAudioPacket {
+            data: vec![tag, 1, 2],
+            codec: CODEC_OPUS_MUSIC,
+            epoch: 0,
+        };
+        for tag in 1..=3 {
+            audio_tx.send(pkt(tag)).await.unwrap();
+        }
+
+        // 等待 pacer 至少实际触发一次 client.send_voice -> Err(NotConnected)
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("dropping frames until reconnected"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("dropping frames until reconnected")),
+            "expected NotConnected debug log from ts3_actor"
+        );
+        assert!(!handle.is_finished());
+
+        // 继续发送多包，验证后续帧仍能被持续消费且 actor 不退出
+        for tag in 4..=8 {
+            audio_tx.send(pkt(tag)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!handle.is_finished());
+
+        shutdown_token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("ts3_actor must exit promptly on shutdown")
+            .unwrap();
+        assert!(result.is_ok());
     }
 
     #[test]

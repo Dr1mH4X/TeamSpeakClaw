@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use serde_json::json;
 use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{config_dir, AppConfig};
@@ -139,6 +140,20 @@ fn claim_session_setup(last_setup_session: &AtomicU64, session: u64) -> bool {
             Err(actual) => prev = actual,
         }
     }
+}
+
+/// 在会话态恢复失败时释放对 `failed_session` 的抢占标记，允许同一 session 再次恢复；
+/// 若期间已被更高 session 覆盖，则保持原值不倒退。
+fn release_failed_session_setup(last_setup_session: &AtomicU64, failed_session: u64) {
+    if failed_session == 0 {
+        return;
+    }
+    let _ = last_setup_session.compare_exchange(
+        failed_session,
+        failed_session.saturating_sub(1),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
 }
 
 /// 在独立任务中按 `session` 幂等派发恢复任务，不阻塞事件派发线程。
@@ -278,7 +293,11 @@ async fn apply_session_setup(
     if !claim_session_setup(last_setup_session, session) {
         return Ok(());
     }
-    execute_session_setup(client, session, config, all_channels_subscribed).await
+    let result = execute_session_setup(client, session, config, all_channels_subscribed).await;
+    if result.is_err() {
+        release_failed_session_setup(last_setup_session, session);
+    }
+    result
 }
 
 fn maybe_spawn_session_setup(
@@ -288,6 +307,7 @@ fn maybe_spawn_session_setup(
     last_setup_session: Arc<AtomicU64>,
 ) {
     let current_session = client.session();
+    let setup_session = Arc::clone(&last_setup_session);
     spawn_session_setup_if_needed(
         current_session,
         &last_setup_session,
@@ -301,6 +321,7 @@ fn maybe_spawn_session_setup(
             if let Err(error) =
                 execute_session_setup(&client, session, &config, &all_channels_subscribed).await
             {
+                release_failed_session_setup(&setup_session, session);
                 warn!(
                     session,
                     error = %error,
@@ -489,6 +510,54 @@ pub(crate) fn caller_auth_from_view(
     }))
 }
 
+/// 解析 `clientinfo` 返回的 `"client_servergroups"` 逗号分隔列表：
+/// 缺少该键返回 `Ok(None)`；存在且为空串 `""` 时合法解析为空 `Vec`。
+fn parse_client_server_groups(
+    info: &std::collections::HashMap<String, String>,
+) -> Result<Option<Vec<u32>>> {
+    let Some(raw) = info.get("client_servergroups") else {
+        return Ok(None);
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u32>()
+                .map_err(|error| anyhow!("invalid client_servergroups entry '{s}': {error}"))
+        })
+        .collect::<Result<Vec<u32>>>()
+        .map(Some)
+}
+
+fn target_server_groups_from_view(client: &tsclient_rs::ClientInfo) -> Option<Vec<u32>> {
+    client
+        .server_groups
+        .as_deref()
+        .map(|groups| convert_server_groups(Some(groups)))
+}
+
+fn target_server_groups_from_clientinfo(
+    info: &std::collections::HashMap<String, String>,
+) -> Result<Vec<u32>> {
+    parse_client_server_groups(info)?
+        .ok_or_else(|| anyhow!("clientinfo missing client_servergroups"))
+}
+
+async fn resolve_target_server_groups_with<F, Fut>(
+    cached: Option<&tsclient_rs::ClientInfo>,
+    fetch_client_info: F,
+) -> Result<Vec<u32>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<std::collections::HashMap<String, String>>>,
+{
+    if let Some(groups) = cached.and_then(target_server_groups_from_view) {
+        return Ok(groups);
+    }
+    let info = fetch_client_info().await?;
+    target_server_groups_from_clientinfo(&info)
+}
+
 fn caller_auth_from_clientinfo(
     info: &std::collections::HashMap<String, String>,
     clid: u32,
@@ -500,14 +569,8 @@ fn caller_auth_from_clientinfo(
         anyhow::bail!("caller {clid} identity changed while queued");
     }
     let channel_group_id = parse_client_channel_group_id(info)?;
-    let server_groups = info
-        .get("client_servergroups")
-        .map(|raw| {
-            raw.split(',')
-                .filter_map(|s| s.trim().parse::<u32>().ok())
-                .collect()
-        })
-        .unwrap_or_else(|| fallback_groups.to_vec());
+    let server_groups =
+        parse_client_server_groups(info)?.unwrap_or_else(|| fallback_groups.to_vec());
     Ok(CallerAuthSnapshot {
         uid,
         server_groups,
@@ -547,15 +610,42 @@ pub(crate) fn format_client_summary(c: &tsclient_rs::ClientInfo) -> serde_json::
     })
 }
 
+/// 停机取消或建连失败时的客户端清理超时：防止半初始化连接的断开流程卡死。
+const CLIENT_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn shutdown_connecting_client(client: &tsclient_rs::Client, closing: &AtomicBool) {
+    closing.store(true, Ordering::Release);
+    let _ = crate::adapter::reconnect::wait_with_timeout(
+        client.disconnect(),
+        CLIENT_DISCONNECT_TIMEOUT,
+    )
+    .await;
+}
+
 impl TsAdapter {
-    pub async fn connect(config: Arc<AppConfig>) -> Result<Arc<Self>> {
+    pub async fn connect(
+        config: Arc<AppConfig>,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<Arc<Self>>> {
+        let identity_file = config_dir().join("identity.json");
+        Self::connect_with_identity_path(config, &identity_file, shutdown).await
+    }
+
+    async fn connect_with_identity_path(
+        config: Arc<AppConfig>,
+        identity_file: &std::path::Path,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<Arc<Self>>> {
+        if shutdown.is_cancelled() {
+            return Ok(None);
+        }
+
         let hc = &config.headless;
         let host = &hc.server_address;
         let port = hc.server_port;
         let nickname = &config.bot.nickname;
 
-        let identity_file = config_dir().join("identity.json");
-        let mut identity = Self::load_or_create_identity(&identity_file, 8)?;
+        let mut identity = Self::load_or_create_identity(identity_file, 8)?;
         let addr = format!("{host}:{port}");
 
         let make_opts = || tsclient_rs::ClientOptions {
@@ -577,6 +667,10 @@ impl TsAdapter {
         let mut handshake_timeouts = 0u32;
 
         loop {
+            if shutdown.is_cancelled() {
+                return Ok(None);
+            }
+
             let opts = make_opts();
             let mut client =
                 tsclient_rs::Client::new(identity.clone(), addr.clone(), nickname.clone(), opts);
@@ -598,15 +692,24 @@ impl TsAdapter {
                 Arc::clone(&terminal_disconnect_error),
             );
 
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, client.connect()).await {
+            let connect_attempt = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => None,
+                res = tokio::time::timeout(HANDSHAKE_TIMEOUT, client.connect()) => Some(res),
+            };
+            let Some(connect_res) = connect_attempt else {
+                shutdown_connecting_client(&client, &closing).await;
+                return Ok(None);
+            };
+
+            match connect_res {
                 Ok(Ok(())) => {
                     closing.store(false, Ordering::Release);
                     let clid = client.client_id();
                     let bot_clid = match u32::try_from(clid) {
                         Ok(id) => id,
                         Err(_) => {
-                            closing.store(true, Ordering::Release);
-                            let _ = client.disconnect().await;
+                            shutdown_connecting_client(&client, &closing).await;
                             return Err(anyhow!("invalid TeamSpeak bot client ID: {clid}"));
                         }
                     };
@@ -618,18 +721,26 @@ impl TsAdapter {
                     );
 
                     // 等待欢迎流（channellistfinished）完成，确保 ViewStore 进入 Live 状态
-                    match tokio::time::timeout(VIEW_READY_TIMEOUT, client.wait_view_ready(None))
-                        .await
-                    {
+                    let view_ready = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => None,
+                        res = tokio::time::timeout(VIEW_READY_TIMEOUT, client.wait_view_ready(None)) => Some(res),
+                    };
+                    let Some(view_ready_res) = view_ready else {
+                        shutdown_connecting_client(&client, &closing).await;
+                        return Ok(None);
+                    };
+                    match view_ready_res {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => {
-                            closing.store(true, Ordering::Release);
-                            let _ = client.disconnect().await;
+                            shutdown_connecting_client(&client, &closing).await;
+                            if shutdown.is_cancelled() {
+                                return Ok(None);
+                            }
                             return Err(check_ts_error(e, "wait_view_ready"));
                         }
                         Err(_) => {
-                            closing.store(true, Ordering::Release);
-                            let _ = client.disconnect().await;
+                            shutdown_connecting_client(&client, &closing).await;
                             return Err(anyhow!(
                                 "wait_view_ready timed out after {VIEW_READY_TIMEOUT:?}"
                             ));
@@ -639,17 +750,30 @@ impl TsAdapter {
                     let client = Arc::new(client);
 
                     // 首次建连直接同步执行一次会话态恢复（记录 last_setup_session），避免与 on_view_ready 竞态重复
-                    if let Err(err) = apply_session_setup(
-                        &client,
-                        &config,
-                        &all_channels_subscribed,
-                        &last_setup_session,
-                    )
-                    .await
-                    {
-                        closing.store(true, Ordering::Release);
-                        let _ = client.disconnect().await;
+                    let setup = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => None,
+                        res = apply_session_setup(
+                            &client,
+                            &config,
+                            &all_channels_subscribed,
+                            &last_setup_session,
+                        ) => Some(res),
+                    };
+                    let Some(setup_res) = setup else {
+                        shutdown_connecting_client(&client, &closing).await;
+                        return Ok(None);
+                    };
+                    if let Err(err) = setup_res {
+                        shutdown_connecting_client(&client, &closing).await;
+                        if shutdown.is_cancelled() {
+                            return Ok(None);
+                        }
                         return Err(err);
+                    }
+                    if shutdown.is_cancelled() {
+                        shutdown_connecting_client(&client, &closing).await;
+                        return Ok(None);
                     }
 
                     // 注册原地重连视图就绪回调：仅在新 session 到达时通过独立任务异步恢复，绝不阻塞事件队列
@@ -683,31 +807,51 @@ impl TsAdapter {
                         })),
                     });
 
-                    return Ok(adapter);
+                    return Ok(Some(adapter));
                 }
                 Ok(Err(tsclient_rs::Error::ConnectionTimeout)) | Err(_) => {
-                    let _ = client.disconnect().await;
+                    shutdown_connecting_client(&client, &closing).await;
+                    if shutdown.is_cancelled() {
+                        return Ok(None);
+                    }
                     handshake_timeouts += 1;
                     if !should_upgrade_identity(handshake_timeouts) {
                         warn!(
                             "Handshake timed out after {HANDSHAKE_TIMEOUT:?} at identity level {current_level}; reconnecting"
                         );
-                        tokio::time::sleep(HANDSHAKE_RETRY_DELAY).await;
+                        let slept = tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => false,
+                            _ = tokio::time::sleep(HANDSHAKE_RETRY_DELAY) => true,
+                        };
+                        if !slept {
+                            return Ok(None);
+                        }
                         continue;
                     }
                     warn!(
                         "Handshake timed out {handshake_timeouts} times in a row at identity level {current_level}; assuming the server requires a higher identity level"
                     );
                     handshake_timeouts = 0;
-                    current_level = Self::upgrade_identity_and_save(
-                        &mut identity,
-                        current_level,
-                        &identity_file,
-                    )
-                    .await?;
+                    let upgraded = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => None,
+                        res = Self::upgrade_identity_and_save(
+                            &mut identity,
+                            current_level,
+                            identity_file,
+                        ) => Some(res),
+                    };
+                    let Some(upgraded_res) = upgraded else {
+                        return Ok(None);
+                    };
+                    current_level = upgraded_res?;
                 }
                 Ok(Err(e)) => {
-                    let _ = client.disconnect().await;
+                    shutdown_connecting_client(&client, &closing).await;
+                    if shutdown.is_cancelled() {
+                        return Ok(None);
+                    }
                     return Err(check_ts_error(e, "tsclient connect"));
                 }
             }
@@ -1028,6 +1172,14 @@ impl TsAdapter {
         caller_auth_from_clientinfo(&info, clid, expected_uid, event_groups)
     }
 
+    /// 解析管理操作目标的服务器组列表（用于目标保护校验）：
+    /// 优先从本地实时 `ViewStore` 零 IO 读取；快照缺失或 `server_groups` 为 `None` 时回退
+    /// `getClientInfo` RPC，缺少 `"client_servergroups"` 字段时 fail-closed 返回错误。
+    pub(crate) async fn resolve_target_server_groups(&self, clid: u32) -> Result<Vec<u32>> {
+        let cached = self.cached_client(clid);
+        resolve_target_server_groups_with(cached.as_ref(), || self.get_client_info(clid)).await
+    }
+
     /// 一次 clientinfo 同时取频道组与 UID：调用者的身份与频道组必须来自同一份快照，
     /// 分两次查就会在两次查询之间被 clid 复用掺进另一个人的频道组
     pub async fn get_client_channel_group_and_uid(&self, clid: u32) -> Result<(u32, String)> {
@@ -1044,6 +1196,23 @@ impl TsAdapter {
             .disconnect()
             .await
             .map_err(|e| anyhow!("disconnect failed: {e}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(client: Arc<tsclient_rs::Client>) -> Arc<Self> {
+        let (event_tx, event_rx) = broadcast::channel(16);
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+        Arc::new(Self {
+            client,
+            event_tx,
+            all_channels_subscribed: Arc::new(AtomicBool::new(false)),
+            terminal_disconnect_error: Arc::new(Mutex::new(None)),
+            closing: Arc::new(AtomicBool::new(false)),
+            main_subscriptions: Mutex::new(Some(MainSubscriptions {
+                events: event_rx,
+                disconnected: disconnect_rx,
+            })),
+        })
     }
 }
 
@@ -1093,14 +1262,17 @@ mod tests {
         check_ts_error, checked_channel_group_id, claim_session_setup, convert_server_groups,
         format_client_summary, handle_disconnected_event, handle_kicked_event,
         is_connection_fatal_error, is_insufficient_permissions_error, is_permanent_ts_error,
-        next_identity_level, parse_client_channel_group_id, parse_client_uid,
+        next_identity_level, parse_client_channel_group_id, parse_client_server_groups,
+        parse_client_uid, release_failed_session_setup, resolve_target_server_groups_with,
         should_upgrade_identity, spawn_session_setup_if_needed, target_channel_to_move,
-        test_client_info, write_identity_file, CallerAuthSnapshot, TsEvent,
+        target_server_groups_from_clientinfo, target_server_groups_from_view, test_client_info,
+        write_identity_file, CallerAuthSnapshot, TsEvent,
     };
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{broadcast, watch};
+    use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
     #[test]
@@ -1304,8 +1476,49 @@ mod tests {
         assert_eq!(target_channel_to_move("42", None), Some(42));
     }
 
+    #[derive(Clone, Default)]
+    struct WarnEvents(Arc<Mutex<Vec<String>>>);
+
+    struct WarnMessageVisitor(Option<String>);
+
+    impl tracing::field::Visit for WarnMessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = Some(value.to_string());
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut visitor = WarnMessageVisitor(None);
+                event.record(&mut visitor);
+                if let Some(msg) = visitor.0 {
+                    self.0.lock().unwrap().push(msg);
+                }
+            }
+        }
+    }
+
     #[test]
     fn kicked_event_only_logs_and_defers_disconnect_to_terminal_disconnected_event() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(WarnEvents(Arc::clone(&messages)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
         for reason_id in [4, 5, 6] {
             let ev = tsclient_rs::KickedEvent {
                 reason_id,
@@ -1317,6 +1530,24 @@ mod tests {
             };
             handle_kicked_event(&ev);
         }
+
+        let captured = messages.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert!(
+            captured[0].contains("keeping session alive"),
+            "unexpected channel kick warn: {}",
+            captured[0]
+        );
+        assert!(
+            captured[1].contains("server kicked"),
+            "unexpected server kick warn: {}",
+            captured[1]
+        );
+        assert!(
+            captured[2].contains("server banned"),
+            "unexpected server ban warn: {}",
+            captured[2]
+        );
     }
 
     #[test]
@@ -1410,6 +1641,39 @@ mod tests {
         assert_eq!(*seen_sessions.lock().unwrap(), vec![2, 3]);
     }
 
+    #[tokio::test]
+    async fn session_setup_latch_stays_idempotent_in_flight_and_releases_on_error() {
+        let last_setup_session = Arc::new(AtomicU64::new(0));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let release_inflight = Arc::new(tokio::sync::Notify::new());
+
+        // session=2 在飞期间保持幂等，同 session 并发抢占必须被拒绝
+        let latch = Arc::clone(&last_setup_session);
+        let notify = Arc::clone(&release_inflight);
+        let h2 = spawn_session_setup_if_needed(2, &last_setup_session, move |session| async move {
+            let _ = started_tx.send(());
+            notify.notified().await;
+            release_failed_session_setup(&latch, session);
+        })
+        .expect("session 2 should claim setup");
+        started_rx.await.unwrap();
+        assert!(!claim_session_setup(&last_setup_session, 2));
+
+        // 放行在飞任务并显式模拟失败释放：回退为 session-1，允许同一 session=2 再次恢复
+        release_inflight.notify_one();
+        h2.await.unwrap();
+        assert_eq!(last_setup_session.load(Ordering::Acquire), 1);
+        assert!(!claim_session_setup(&last_setup_session, 1));
+        assert!(claim_session_setup(&last_setup_session, 2));
+
+        // 若更高 session=3 已抢占，旧 session=2 失败释放不得倒退原子值
+        assert!(claim_session_setup(&last_setup_session, 3));
+        release_failed_session_setup(&last_setup_session, 2);
+        assert_eq!(last_setup_session.load(Ordering::Acquire), 3);
+        assert!(!claim_session_setup(&last_setup_session, 2));
+        assert!(!claim_session_setup(&last_setup_session, 3));
+    }
+
     #[test]
     fn caller_auth_from_view_resolves_complete_snapshot_and_checks_uid() {
         let complete = tsclient_rs::ClientInfo {
@@ -1484,6 +1748,71 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn target_server_groups_uses_view_snapshot_or_falls_back_fail_closed() {
+        // 1. 快照含 Some(groups)：零 IO 直接命中，不触发 RPC 回退
+        let cached_with_groups = tsclient_rs::ClientInfo {
+            server_groups: Some(vec![6, 9]),
+            ..test_client_info(7, "Admin", Some("admin-uid"), 1)
+        };
+        let fallback_called = AtomicBool::new(false);
+        let groups = resolve_target_server_groups_with(Some(&cached_with_groups), || async {
+            fallback_called.store(true, Ordering::SeqCst);
+            Ok(HashMap::new())
+        })
+        .await
+        .unwrap();
+        assert_eq!(groups, vec![6, 9]);
+        assert!(!fallback_called.load(Ordering::SeqCst));
+
+        // 2. 快照为 server_groups: None：必须触发 RPC 回退解析 client_servergroups
+        let cached_without_groups = tsclient_rs::ClientInfo {
+            server_groups: None,
+            ..test_client_info(7, "Admin", Some("admin-uid"), 1)
+        };
+        let fallback_called = AtomicBool::new(false);
+        let groups = resolve_target_server_groups_with(Some(&cached_without_groups), || async {
+            fallback_called.store(true, Ordering::SeqCst);
+            Ok(HashMap::from([(
+                "client_servergroups".to_string(),
+                "6, 12".to_string(),
+            )]))
+        })
+        .await
+        .unwrap();
+        assert!(fallback_called.load(Ordering::SeqCst));
+        assert_eq!(groups, vec![6, 12]);
+
+        // 3. clientinfo 中空串 "" 合法解析为空 Vec
+        let empty = HashMap::from([("client_servergroups".to_string(), String::new())]);
+        assert_eq!(
+            target_server_groups_from_clientinfo(&empty).unwrap(),
+            Vec::<u32>::new()
+        );
+        assert_eq!(parse_client_server_groups(&empty).unwrap(), Some(vec![]));
+
+        // 4. clientinfo 缺失 "client_servergroups" 键时 fail-closed 返回 Err 拒绝放行
+        assert!(target_server_groups_from_view(&cached_without_groups).is_none());
+        let missing_err =
+            resolve_target_server_groups_with(Some(&cached_without_groups), || async {
+                Ok(HashMap::from([(
+                    "client_unique_identifier".to_string(),
+                    "admin-uid".to_string(),
+                )]))
+            })
+            .await
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("client_servergroups"));
+
+        // 5. 本地快照缺失且 RPC 报错时按原错误返回
+        let rpc_err = resolve_target_server_groups_with(None, || async {
+            Err(anyhow::anyhow!("invalid clientID"))
+        })
+        .await
+        .unwrap_err();
+        assert!(rpc_err.to_string().contains("invalid clientID"));
+    }
+
     #[test]
     fn identity_upgrade_clamps_to_maximum() {
         assert_eq!(next_identity_level(28), Some(29));
@@ -1533,6 +1862,56 @@ mod tests {
         let error = write_identity_file(&path, "identity-data").unwrap_err();
 
         assert!(error.to_string().contains(&path.display().to_string()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_returns_none_immediately_when_shutdown_already_cancelled() {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        let result = super::TsAdapter::connect(
+            std::sync::Arc::new(crate::config::AppConfig::default()),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_cancels_cleanly_while_waiting_on_handshake() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+
+        let root = std::env::temp_dir().join(format!("tsclaw-connect-cancel-{}", Uuid::new_v4()));
+        let identity_file = root.join("identity.json");
+        let mut config = crate::config::AppConfig::default();
+        config.headless.server_address = "127.0.0.1".to_string();
+        config.headless.server_port = port;
+        let config = std::sync::Arc::new(config);
+
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let identity_for_task = identity_file.clone();
+        let handle = tokio::spawn(async move {
+            super::TsAdapter::connect_with_identity_path(config, &identity_for_task, &task_shutdown)
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!handle.is_finished());
+
+        shutdown.cancel();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("connect must cancel promptly without waiting for full handshake timeout")
+            .unwrap()
+            .unwrap();
+        assert!(outcome.is_none());
+
+        drop(udp);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

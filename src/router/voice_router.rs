@@ -711,6 +711,19 @@ async fn acquire_voice_turn_session(
     permit.acquire_session(llm, source, ticket).await
 }
 
+fn is_audio_session_valid_for(session: u64, last_session: u64, live_session: u64) -> bool {
+    if session == 0 {
+        return last_session == 0 && live_session == 0;
+    }
+    if last_session != 0 && session < last_session {
+        return false;
+    }
+    if live_session != 0 && session != live_session {
+        return false;
+    }
+    true
+}
+
 impl VoiceRouter {
     const STREAM_TTS_FIRST_MIN_CHARS: usize = 4;
     const STREAM_TTS_FIRST_WEAK_PUNCT_MIN_CHARS: usize = 12;
@@ -770,6 +783,27 @@ impl VoiceRouter {
 
     fn is_tts_effectively_enabled(&self) -> bool {
         self.config.headless.tts.enabled && self.speech_provider.is_some()
+    }
+
+    fn is_audio_session_valid(&self, session: u64) -> bool {
+        let last_session = self.last_audio_session.load(Ordering::Acquire);
+        let live_session = self.ts_adapter.get_client().session();
+        is_audio_session_valid_for(session, last_session, live_session)
+    }
+
+    fn ensure_audio_session_valid(&self, clid: u32, session: u64, stage: &'static str) -> bool {
+        if self.is_audio_session_valid(session) {
+            return true;
+        }
+        debug!(
+            clid,
+            chunk_session = session,
+            last_audio_session = self.last_audio_session.load(Ordering::Acquire),
+            live_session = self.ts_adapter.get_client().session(),
+            stage,
+            "dropping stale audio chunk from previous session"
+        );
+        false
     }
 
     pub async fn run(self, shutdown: CancellationToken) -> Result<()> {
@@ -913,6 +947,13 @@ impl VoiceRouter {
                             .unwrap_or_default()
                     };
                     for chunk in chunks {
+                        if !router.ensure_audio_session_valid(
+                            chunk.speaker_client_id,
+                            chunk.session,
+                            "drain_inactive",
+                        ) {
+                            continue;
+                        }
                         // drain 产物无原始 audio 事件，用 chunk 自身信息构造事件
                         let audio = voicev1::AudioFrameEvent {
                             from_client_id: chunk.speaker_client_id,
@@ -920,7 +961,7 @@ impl VoiceRouter {
                             codec: 4,
                             frame: Vec::new(),
                             seq: 0,
-                            session: 0,
+                            session: chunk.session,
                         };
                         let verdict = router.take_wake_verdict(chunk.speaker_client_id).await;
                         if let Err(error) = audio_chunk_tx.try_send((audio, chunk, verdict)) {
@@ -1182,11 +1223,11 @@ impl VoiceRouter {
         &self,
         audio: &voicev1::AudioFrameEvent,
     ) -> Result<Option<SttFrameOutcome>> {
+        if !self.is_audio_session_valid(audio.session) {
+            return Ok(None);
+        }
         if audio.session != 0 {
             let prev = self.last_audio_session.load(Ordering::Acquire);
-            if prev != 0 && audio.session < prev {
-                return Ok(None);
-            }
             if audio.session > prev {
                 self.last_audio_session
                     .store(audio.session, Ordering::Release);
@@ -1295,6 +1336,9 @@ impl VoiceRouter {
         turn_tasks: &mut JoinSet<()>,
     ) -> Result<()> {
         let clid = chunk.speaker_client_id;
+        if !self.ensure_audio_session_valid(clid, chunk.session, "admit_audio_chunk") {
+            return Ok(());
+        }
         // 唤醒门开启 = 存在插话机制：收帧路径的命中插话与第一道 busy 闸都由它提供。
         // 第二道闸据此决定产出中的旧回合交给谁取消，所以求值一次、两处共用
         let barge_in_available = self.wakeword.is_some();
@@ -1452,6 +1496,13 @@ impl VoiceRouter {
         audio: voicev1::AudioFrameEvent,
         chunk: SpeechChunk,
     ) -> Result<()> {
+        if !self.ensure_audio_session_valid(
+            chunk.speaker_client_id,
+            chunk.session,
+            "run_admitted_utterance",
+        ) {
+            return Ok(());
+        }
         let ctx = match cancellable_turn_step(
             &active.cancel,
             self.resolve_audio_chunk_caller(&audio, chunk.speaker_client_id, &chunk.speaker_name),
@@ -1471,9 +1522,25 @@ impl VoiceRouter {
             return Ok(());
         }
 
+        self.run_resolved_utterance(&channel, ctx, chunk, &active)
+            .await
+    }
+
+    async fn run_resolved_utterance(
+        &self,
+        channel: &VoiceChannel,
+        ctx: CallerContext,
+        chunk: SpeechChunk,
+        active: &Arc<ActiveTurn>,
+    ) -> Result<()> {
+        if !self.ensure_audio_session_valid(ctx.caller_id, chunk.session, "before_speech_dispatch")
+        {
+            return Ok(());
+        }
+
         if self.config.llm.omni_model {
             return self
-                .handle_omni_audio_chunk(&channel, ctx, chunk, &active)
+                .handle_omni_audio_chunk(channel, ctx, chunk, active)
                 .await;
         }
 
@@ -1507,6 +1574,9 @@ impl VoiceRouter {
             warn!(error = %error, caller_uid = %ctx.caller_uid, "voice message dropped for exceeding size limit");
             return Ok(());
         }
+        if !self.ensure_audio_session_valid(ctx.caller_id, chunk.session, "after_stt") {
+            return Ok(());
+        }
         let source = SessionSource::TeamSpeak {
             uid: ctx.caller_uid.clone(),
         };
@@ -1532,8 +1602,11 @@ impl VoiceRouter {
             );
             return Ok(());
         };
+        if !self.ensure_audio_session_valid(ctx.caller_id, chunk.session, "before_llm_turn") {
+            return Ok(());
+        }
         // STT 语音回合：挂工具调用提示音
-        self.handle_user_input(&channel, ctx, text, &active, true, session)
+        self.handle_user_input(channel, ctx, text, active, true, session)
             .await
     }
 
@@ -1587,6 +1660,9 @@ impl VoiceRouter {
             );
             return Ok(());
         };
+        if !self.ensure_audio_session_valid(ctx.caller_id, chunk.session, "before_omni_turn") {
+            return Ok(());
+        }
         let tts_runtime = if self.is_tts_effectively_enabled() {
             // omni 与 STT 同属语音回合：挂工具调用提示音，走 STT 路径同一块反馈基建
             Some(self.build_tts_callbacks(active, true).await?)
@@ -2984,6 +3060,7 @@ mod tests {
             speaker_client_id: 1,
             speaker_name: "a".to_string(),
             pcm16_mono_16k: Vec::new(),
+            session: 0,
         };
         tx.try_send((audio.clone(), chunk, WakeVerdict::default()))
             .unwrap();
@@ -2996,6 +3073,7 @@ mod tests {
                     speaker_client_id: 2,
                     speaker_name: "b".to_string(),
                     pcm16_mono_16k: Vec::new(),
+                    session: 0,
                 },
                 WakeVerdict::default(),
             ))
@@ -3484,5 +3562,193 @@ mod tests {
 
         assert!(chunker.push_token("###   \n> ").is_empty());
         assert!(chunker.finish().is_empty());
+    }
+
+    fn test_voice_router(stt_base_url: Option<String>, llm: Arc<LlmEngine>) -> Arc<VoiceRouter> {
+        let mut config = AppConfig::default();
+        if let Some(url) = stt_base_url {
+            config.headless.stt.enabled = true;
+            config.headless.stt.base_url = url;
+        }
+        let config = Arc::new(config);
+        let client = Arc::new(tsclient_rs::Client::new(
+            tsclient_rs::generate_identity(8),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            tsclient_rs::ClientOptions::default(),
+        ));
+        let ts_adapter = TsAdapter::for_test(client);
+        let bus = crate::adapter::headless::audio_output::AudioBus::new();
+        Arc::new(VoiceRouter::new(VoiceRouterHandles {
+            config,
+            gate: Arc::new(PermissionGate::new(crate::config::AclConfig::default())),
+            llm,
+            registry: Arc::new(ToolRegistry::default()),
+            ts_adapter,
+            bridge_state: BridgeReadiness::default(),
+            audio_output: bus.output,
+            voice_audio: crate::tools::VoiceAudioHandles::default(),
+            wakeword: None,
+            ui: Ui::new(crate::cli::UiMode::Plain),
+        }))
+    }
+
+    fn test_voice_channel() -> VoiceChannel {
+        let endpoint = format!("http://{}", INTERNAL_GRPC_ADDR);
+        let channel = Channel::from_shared(endpoint).unwrap().connect_lazy();
+        VoiceChannel::new(channel)
+    }
+
+    #[test]
+    fn audio_session_validity_blocks_stale_and_unsessioned_after_session_start() {
+        assert!(is_audio_session_valid_for(0, 0, 0));
+        assert!(!is_audio_session_valid_for(0, 1, 0));
+        assert!(!is_audio_session_valid_for(0, 0, 1));
+        assert!(!is_audio_session_valid_for(1, 2, 0));
+        assert!(!is_audio_session_valid_for(1, 1, 2));
+        assert!(is_audio_session_valid_for(2, 1, 2));
+        assert!(is_audio_session_valid_for(2, 2, 2));
+        assert!(!is_audio_session_valid_for(3, 2, 2));
+
+        let llm = Arc::new(LlmEngine::new(Arc::new(AppConfig::default())).unwrap());
+        let router = test_voice_router(None, llm);
+        assert!(router.is_audio_session_valid(0));
+        router.last_audio_session.store(2, Ordering::Release);
+        assert!(!router.is_audio_session_valid(0));
+        assert!(!router.is_audio_session_valid(1));
+        assert!(router.is_audio_session_valid(2));
+    }
+
+    #[tokio::test]
+    async fn stale_session_chunk_is_rejected_at_admission_and_execution() {
+        let llm = Arc::new(LlmEngine::new(Arc::new(AppConfig::default())).unwrap());
+        let router = test_voice_router(None, llm);
+        router.last_audio_session.store(2, Ordering::Release);
+
+        let producing = Arc::new(ActiveTurn::new());
+        router.turns.begin_turn(7, &producing);
+        producing.mark_producing();
+
+        let channel = test_voice_channel();
+        let audio = voicev1::AudioFrameEvent {
+            from_client_id: 7,
+            from_client_name: "caller".to_string(),
+            codec: 4,
+            frame: Vec::new(),
+            seq: 1,
+            session: 1,
+        };
+        let chunk = SpeechChunk {
+            speaker_client_id: 7,
+            speaker_name: "caller".to_string(),
+            pcm16_mono_16k: vec![100; 320],
+            session: 1,
+        };
+        let verdict = WakeVerdict {
+            open: true,
+            detected: true,
+            ..Default::default()
+        };
+
+        let mut turn_tasks = JoinSet::new();
+        router
+            .admit_audio_chunk(&channel, audio.clone(), chunk, verdict, &mut turn_tasks)
+            .await
+            .unwrap();
+        assert!(turn_tasks.is_empty());
+        assert_eq!(
+            router.audio_turn_slots.available_permits(),
+            AUDIO_MAX_IN_FLIGHT
+        );
+        assert!(!producing.cancel.is_cancelled());
+
+        let stale_chunk = SpeechChunk {
+            speaker_client_id: 7,
+            speaker_name: "caller".to_string(),
+            pcm16_mono_16k: vec![100; 320],
+            session: 1,
+        };
+        router
+            .clone()
+            .run_admitted_utterance(channel, Arc::new(ActiveTurn::new()), audio, stale_chunk)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_switch_during_stt_drops_chunk_before_llm_turn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let provider = Arc::new(ChatOrderProvider::default());
+        let llm = Arc::new(LlmEngine::with_provider(Box::new(provider.clone()), 8));
+        let router = test_voice_router(Some(format!("http://{addr}")), llm);
+        router.last_audio_session.store(1, Ordering::Release);
+
+        let router_for_server = Arc::clone(&router);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(end) = request.windows(4).position(|b| b == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    let len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            // 模拟 STT 请求等待期间发生了原地重连，session 推进到 2
+            router_for_server
+                .last_audio_session
+                .store(2, Ordering::Release);
+            let body = r#"{"text":"请帮我查询在线用户"}"#.as_bytes();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+
+        let ctx = CallerContext {
+            caller_id: 7,
+            caller_uid: "alice-uid".to_string(),
+            caller_name: "Alice".to_string(),
+            groups: vec![6],
+            channel_group_id: 8,
+            channel_id: 1,
+            reply_target_mode: 2,
+            reply_target_client_id: 0,
+        };
+        let chunk = SpeechChunk {
+            speaker_client_id: 7,
+            speaker_name: "Alice".to_string(),
+            pcm16_mono_16k: vec![0; 320],
+            session: 1,
+        };
+        let active = Arc::new(ActiveTurn::new());
+        router
+            .run_resolved_utterance(&test_voice_channel(), ctx, chunk, &active)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert!(
+            provider.messages.lock().unwrap().is_empty(),
+            "stale transcript after session switch must not enter LLM turn"
+        );
     }
 }

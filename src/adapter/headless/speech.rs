@@ -18,6 +18,7 @@ pub struct SpeechChunk {
     pub speaker_client_id: u32,
     pub speaker_name: String,
     pub pcm16_mono_16k: Vec<i16>,
+    pub session: u64,
 }
 
 /// 单帧音频的处理产物：唤醒门要在收帧路径上实时喂入，所以这里同时给出
@@ -41,6 +42,7 @@ struct SpeakerState {
     silence_ms: u64,
     last_seen: Instant,
     name: String,
+    session: u64,
 }
 
 pub(crate) const VAD_ENERGY_THRESHOLD: f32 = 0.015;
@@ -88,7 +90,11 @@ impl OpusSttPipeline {
         event: &voicev1::AudioFrameEvent,
         now: Instant,
     ) -> Result<Option<SttFrameOutcome>> {
-        if event.session != 0 {
+        if event.session == 0 {
+            if self.current_session != 0 {
+                return Ok(None);
+            }
+        } else {
             if self.current_session != 0 && event.session < self.current_session {
                 return Ok(None);
             }
@@ -137,6 +143,7 @@ impl OpusSttPipeline {
                 silence_ms: 0,
                 last_seen: now,
                 name: event.from_client_name.clone(),
+                session: self.current_session,
             });
         }
         let state = self
@@ -146,6 +153,7 @@ impl OpusSttPipeline {
 
         state.last_seen = now;
         state.name = event.from_client_name.clone();
+        state.session = self.current_session;
 
         let decoded_frames = match state.decoder.push(seq, &event.frame, now) {
             Ok(frames) => frames,
@@ -205,6 +213,7 @@ impl OpusSttPipeline {
                     speaker_client_id: event.from_client_id,
                     speaker_name: event.from_client_name.clone(),
                     pcm16_mono_16k: std::mem::take(&mut state.pcm16_mono_16k),
+                    session: state.session,
                 };
                 state.speaking = false;
                 state.speech_ms = 0;
@@ -248,6 +257,7 @@ impl OpusSttPipeline {
                     speaker_client_id: *client_id,
                     speaker_name: state.name.clone(),
                     pcm16_mono_16k: std::mem::take(&mut state.pcm16_mono_16k),
+                    session: state.session,
                 });
             } else {
                 // 过短突发：视为噪音，丢弃并复位
@@ -1247,13 +1257,16 @@ mod tests {
             silence_ms: 0,
             last_seen: Instant::now(),
             name: "speaker-a".to_string(),
+            session: 0,
         }
     }
 
     #[test]
     fn drain_inactive_flushes_long_tail_utterance() {
         let mut pipeline = OpusSttPipeline::new();
-        pipeline.speakers = HashMap::from([(1, speaker_state(800, true, true))]);
+        let mut state = speaker_state(800, true, true);
+        state.session = 3;
+        pipeline.speakers = HashMap::from([(1, state)]);
         // 空闲超过断句端点且语音长度达到 400ms 最短阈值 → 冲刷为完整 utterance
         let now = Instant::now() + Duration::from_millis(VAD_SILENCE_MS + 100);
 
@@ -1262,6 +1275,51 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].speaker_client_id, 1);
         assert_eq!(chunks[0].speaker_name, "speaker-a");
+        assert_eq!(chunks[0].session, 3);
+    }
+
+    #[test]
+    fn process_and_drain_preserve_frame_session_on_flushed_chunks() {
+        let mut pipeline = OpusSttPipeline::new();
+        let speech_pkt = opus_frame_bytes(0.9);
+        let silence_pkt = opus_frame_bytes(0.0);
+        let mut now = Instant::now();
+
+        // 喂入 25 帧活跃语音（500ms >= 400ms MIN_CHUNK_MS），session=2
+        for seq in 0..25 {
+            let mut ev = audio_event(seq, speech_pkt.clone());
+            ev.session = 2;
+            pipeline.process_audio_frame_at(&ev, now).unwrap();
+            now += Duration::from_millis(20);
+        }
+
+        // drain_inactive 必须保留原帧的 session=2
+        let drained = pipeline.drain_inactive(now + Duration::from_millis(VAD_SILENCE_MS + 50));
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].session, 2);
+
+        // 再喂入一段完整语音并通过帧内静音冲刷，flushed_chunk 同样携带 session=2
+        now += Duration::from_secs(2);
+        for seq in 25..50 {
+            let mut ev = audio_event(seq, speech_pkt.clone());
+            ev.session = 2;
+            pipeline.process_audio_frame_at(&ev, now).unwrap();
+            now += Duration::from_millis(20);
+        }
+        let mut flushed = None;
+        for seq in 50..120 {
+            let mut ev = audio_event(seq, silence_pkt.clone());
+            ev.session = 2;
+            if let Some(outcome) = pipeline.process_audio_frame_at(&ev, now).unwrap() {
+                if let Some(chunk) = outcome.chunk {
+                    flushed = Some(chunk);
+                    break;
+                }
+            }
+            now += Duration::from_millis(20);
+        }
+        let chunk = flushed.expect("silence frames must flush speech chunk");
+        assert_eq!(chunk.session, 2);
     }
 
     #[test]
