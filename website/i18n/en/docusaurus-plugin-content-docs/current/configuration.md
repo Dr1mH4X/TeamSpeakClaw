@@ -152,6 +152,7 @@ Controls which user groups can use which features. **All matching rules' allowed
 | `get_client_info` | Get detailed user info |
 | `music_control` | Music control |
 | `web_search` | Search the web for current information |
+| `web_fetch` | Fetch the body of a specified public HTTP(S) URL as Markdown |
 | `voice_replay` | Voice window replay via `!replay [N] [@Name]`; per-speaker is more sensitive |
 
 ### NapCat and Cross-platform Behavior Notes

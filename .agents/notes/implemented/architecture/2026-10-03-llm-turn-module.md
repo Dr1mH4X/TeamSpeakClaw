@@ -4,37 +4,19 @@ Status: implemented
 
 ## Problem
 
-四个调用点各写一遍回合骨架：`ts_router::handle_message`（`src/router/ts_router.rs`）、`nc_router::handle_text`（`src/router/nc_router.rs`）、`voice_router::handle_omni_audio_chunk` 与 `voice_router::handle_user_input`（`src/router/voice_router.rs`）。门禁顺序、消息装配分支、体积类失败自愈、失败说明、`save_turn` 时机、错误上报各自复制一份。
-
-旧结构把重复压成两个入口：`run_llm_turn`（`source` 为 `None`、不做自愈）与 `run_llm_turn_with_audio_recovery`，两者只差一个 `Option<&SessionSource>`；`TurnLoopSpec` 的存在只为让带自愈的入口参数个数落在 clippy 阈值内，而保留逐项签名的代价写在当时的注释里——nc 按原样调用，于是 NapCat 拿不到体积自愈。
-
-后果之一是可见的不一致：nc 的 `run_llm` 把失败说明当正常回复返回，`handle_text` 随后把它落进上下文；ts 与 voice 在失败回合都不落上下文。
+TeamSpeak 文本、NapCat、语音 STT 与语音 omni 四处调用点曾各自复制一套回合驱动逻辑，导致门禁获取、消息拼装、网关 413 音频收缩自愈、错误提示与历史落库行为分叉（例如 NapCat 缺失音频自愈，且曾将后端报错文案当成正常助手回复写入上下文历史）。
 
 ## Decision
 
-- 新增 `src/router/turn.rs`，模块拥有回合的全部策略：容量占位（`TurnPermit::reserve`，在事件循环里同步取，满即丢消息不 spawn）、同会话到达顺序票据（`LlmEngine::enqueue_turn_ticket`，同样在事件循环里同步取）与会话串行锁（`TurnPermit::acquire_session` 内先等前一条同会话回合结束再取，见[同会话回合按到达顺序取锁](../../implemented/bug-fix/2026-10-04-turn-arrival-order-tickets.md)）、工具白名单与工具循环、请求被拒后的收缩重试（`MAX_SHRINK_RETRIES = 1`）、失败说明的送达（`fail_with_notice`），以及「只有送达成功才落上下文」（`deliver`）。
-- 失败说明在模型调用失败时经 `TurnSink` 送达同一条回复落点：`src/router/turn.rs` 的 `fail_with_notice` 组装文案并落点，四条入站路径共用这一条路径。两种失败不发说明：插话取消（`TurnError::Cancelled`）与正文投递失败（`TurnError::ReplyFailed`，此时回退补发只会把另一条消息推给同一个已经失败的落点）。失败说明本身送不出去时只记一条 warn，回合仍以 `TurnError::Failed` 交回调用点。
-- 调用点提供回合请求（`TurnRequest`，定义在 `src/router/turn.rs`：llm / registry / source / user_ctx / allowed_tools / `TurnInput` / callbacks / cancel）、一个 `UnifiedExecutionContext` 构造闭包，和一个回复落点 `TurnSink`（`src/router/turn.rs`）：TS 文本（`TsTextSink`，`src/router/ts_router.rs`）、NapCat 发送（`NcReplySink`，`src/router/nc_router.rs`）、语音桥通知（`VoiceNoticeSink`，`src/router/voice_router.rs`）。
-- `TurnInput::{Text, Audio}` 一个分支同时决定消息装配（`build_messages` / `build_omni_messages`，`messages` 在 `src/router/turn.rs`）与落库（`save_turn` / `save_omni_turn`），两处不可能再错配。
-- 门禁句柄不再对外暴露：`src/llm.rs` 的 `TurnCapacityPermit` / `TurnSessionGuard` re-export 删除，只能经 `TurnPermit` 与 `TurnRequest::run` 使用。
-- 失败分三类（`TurnError`，`src/router/turn.rs`）：`Cancelled`（插话，不回文案不落库）、`Failed`（后端失败，失败说明已尽力送达）、`ReplyFailed`（投递失败，未落库）。调用点按各自既有语义处理：ts/nc 记日志，voice 向上抛给外层 `voice turn failed` 日志。
-- TTS 收尾留在 voice 调用点（`result.is_ok()` → `finish`，否则 `abort`），不给 module 加 settle 钩子。
-- 输入体积预检（`check_user_text_bounds`）与其余同步准入判断（bot 自身与音乐 bot 的消息、桥接文本、未触发文本、空文本）在调用点、且都在容量占位与排队之前完成（ts/nc 的 `precheck_text_turn`）；voice 必须在预检之后才 `build_tts_callbacks` + `mark_producing`，否则超限消息会先登记成「正在产出」，可能顶掉同 clid 的后续语音。
+新增 `src/router/turn.rs` 统一承载回合策略：调用点在事件循环内完成同步预检后，用 `TurnPermit::reserve` 占全局容量并领到达顺序票据（见 [同会话回合按到达顺序取锁](../../implemented/bug-fix/2026-10-04-turn-arrival-order-tickets.md)）；`TurnRequest::run` 统一负责提示词渲染、基于 `TurnInput::{Text, Audio}` 的消息装配与成对落库、工具循环、体积拒绝单次收缩重试，以及经 `TurnSink` 发送失败说明（仅 `TurnError::Cancelled` 与 `TurnError::ReplyFailed` 不补发说明）。TTS 流收尾保留在 `VoiceRouter` 调用侧，不为单一调用方扩大回合模块接口。
 
 ## Alternatives considered
 
-- **只抽回复与落库策略、保留两个入口**：两个入口的差别只是 `source`，留下它就得继续维护 `Option<&SessionSource>` 分支与 `TurnLoopSpec` 这层纯为参数计数的包装；合并成一处不需要额外实体。
-- **`TurnSink` 改成交互式回调或通道枚举**：module 就要知道每家的目标语义（TS 的 `reply_mode`/`target`、NapCat 的 @ 段与群/私聊分支、语音桥的 `target_mode`/`client_id`），等于把三家 adapter 细节搬进 module；sink 让「怎么送达」留在 adapter 侧。
-- **把执行上下文当值传入，或让调用点自己实现 `ToolExecutor`**：原 `TurnExecutor` 就是为消灭各家薄包装而存在；保留内部 executor + 一次闭包注入，调用点仍只提供一处上下文构造。
-- **module 兼管体积预检**：预检与 TTS 副作用（`build_tts_callbacks` / `mark_producing`）的先后顺序是 voice 语义的一部分，见上；预检留在调用点（三处各一行），module 只管预检之后的事。
-- **为 TTS 收尾加 settle 钩子（成功回调 / 失败清理）**：只有 voice 一家需要，播放取消位是回合级资源，钩子会为单一调用方扩大 module 接口。
-- **`ReplyFailed` 并入 `Failed`**：投递失败不是后端失败；合并后 ts 的「静默跳过落库」、nc 的 `error!`、voice 的向上抛必须共用一种语义，且日志会把投递失败标成 LLM 错误。一个变体换三者语义不变更便宜。
+- **仅抽取落库函数、保留带/不带自愈的双入口**：仍需维护冗余参数包装，且让不同适配器在自愈能力上继续分裂。
+- **用平台枚举替代 `TurnSink` trait**：会把 TS 目标模式、NapCat 群/@ 格式与语音桥 gRPC 通知细节反向耦合进通用回合层。
+- **将输入体积预检与 TTS settle 钩子一并塞入 `turn.rs`**：语音路径必须在预检通过后才能 `mark_producing` 与初始化 TTS 回调，前置预检留在各路由入口更清晰，TTS 钩子则属单调用方过度抽象。
+- **将 `ReplyFailed` 合并进 `Failed`**：投递失败并非模型故障，合并会扭曲各适配器的日志级别与上游错误归因。
 
 ## Consequences
 
-- 所得：回合骨架一处实现，调用点只剩「准备提示 + 组装请求 + 定义 sink + 处理错误」；NapCat 拿到与 ts/voice 相同的自愈入口（其会话不存音频时 `LlmEngine::shrink_for_rejection_retry` 返回 `None`、回合立即失败，不产生额外请求）；`src/llm.rs` 不再导出两个门禁句柄。
-- 行为变化（有意，共四处）：① nc 后端失败不再把失败说明落进上下文，与 ts/voice 对齐；② 投递失败一律不落上下文，ts/nc 各记一条 warn（ts 原先静默跳过）；③ 未归类的空回复（有 `finish_reason` 但零 token）不发送也不写入历史，ts/voice 原本就是跳过、nc 原先会发一条空消息并把空 assistant 轮落进上下文（`TurnRequest::run` 的 `!result.content.is_empty()` 分支）；④ voice 后端失败的顺序改为「先送错误文案、再 abort TTS 流」（原先 abort 在前），语音桥通知与 replay 回执共用 `send_notice`。
-- 代价：`TurnRequest` 有 9 个字段，是一个请求对象而非 adapter，调用点仍需逐字段填一次；`TurnError` 要求调用点 match 一次；`TurnPermit` 的字段只为把占位持有到回合结束（容量释放靠 Drop）。
-- 验证：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --all-targets --locked`（317 用例全绿）。`src/router/turn.rs` 的 12 个用例用 `RecordingSink` 与脚本化 `FakeProvider` 覆盖：文本轮落库、音频轮落库、投递失败不落库且不再补发兜底、后端失败回失败说明且不落库、说明也送不出去时仍以 `Failed` 交回调用点、未归类的空回复不发不落、非体积类失败不收缩历史、取消不回不落、体积收缩丢最早音频轮并重试一次、重试后请求体变小、重试上限 1 次、无音频可丢不重试。实机需确认 voice 的 TTS 收尾时序与失败说明的送达。
-
-相关：[音频历史的线上体积预算](../../implemented/feature/2026-10-03-omni-audio-history-wire-budget.md) 记录的体积自愈归属在 `src/router/turn.rs`；[模型调用失败按分类路由](../../implemented/architecture/2026-10-15-llm-failure-taxonomy.md) 定义回合骨架消费的失败分类。
+四条入站路径共享同一套不变量：空回复与投递失败均不写入历史，模型失败统一向用户投递分类说明且不污染上下文。相关体积预算与失败分类见 [omni 音频历史的 wire 体积预算与会话自愈](../../implemented/feature/2026-10-03-omni-audio-history-wire-budget.md) 与 [模型调用失败按分类路由](../../implemented/architecture/2026-10-15-llm-failure-taxonomy.md)。

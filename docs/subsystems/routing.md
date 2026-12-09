@@ -1,34 +1,27 @@
 # 事件路由与回合准入
 
-事件路由与回合准入是入站事件到 LLM 回合之间的唯一入口层：三条入站路径（TeamSpeak 文本、NapCat OneBot 11、语音桥文本与音频）在这里完成触发判定、丢弃与回合门禁，随后把回合交给 `LlmEngine`。组合循环在 `router.rs` 的 `run_routers()`，触发策略在 `router/trigger.rs`，回合骨架与门禁在 `router/turn.rs`。
+负责将 TeamSpeak 文本、NapCat 消息与语音桥事件过滤准入、分配全局容量与同会话到达顺序票据，并统一交由回合骨架驱动模型与落点投递（入口：`src/router.rs`、`src/router/{turn,trigger}.rs`）。
 
 ## 职责
 
-- 组合路由循环：`run_routers()` 并发运行 `EventRouter`（TS 文本）与 `NcRouter`（QQ），并按关闭、TS 断线、NC 异常退出裁决会话结束原因。
-- TS 触发策略：`resolve_ts_inbound()` 计算是否触发 LLM、剥离前缀后的文本与回复目标，`EventRouter`、`UnifiedInboundEvent` 与语音桥文本共用这一份判定。
-- NapCat 准入：私聊按可信用户、群聊按 `listen_groups`、可信群与 @ 或触发前缀命中决定是否进入回合。
-- 回合门禁：事件循环里同步占全局容量（`TurnPermit::reserve()`）并生成到达顺序票据（`LlmEngine::enqueue_turn_ticket()`），任务内先等前驱再取同会话串行锁（`TurnPermit::acquire_session()`）。
-- 回合骨架：`TurnRequest` 提供输入与执行，`TurnSink` 提供回复落点；门禁之后的提示词装配、工具循环、失败分类与「送达成功才落上下文」由 `router/turn.rs` 承担。
-- 调用者身份键：`ts_caller_admission_uid()` 与 `ts_caller_session_uid()` 区分准入键与会话历史键，三条入口共用。
+- `run_routers()` 并发运行 `EventRouter` 与 `NcRouter`，汇总停机或适配器不可恢复退出的原因。
+- `trigger.rs` 统一 TS 入站触发判定、前缀剥离与回复目标解析；`turn.rs` 统一容量占位、到达顺序票据、同会话串行锁、提示词与工具循环调用、失败通知及上下文落库。
+- 提供 `ts_caller_admission_uid()` 与 `ts_caller_session_uid()` 分离同步准入键与真实会话历史键。
 
 ## 关键路径与序列
 
-1. `EventRouter::run()` 从 TS 事件流取事件，`precheck_text_turn()` 同步丢弃 bot 自身与音乐 bot 的消息、bridge 就绪且语音特性开启时交给语音桥的文本、未触发文本、空文本与超出用户文本上限的文本；其余消息先 `TurnPermit::reserve()` 占容量（满则丢弃且不派发任务），再 `enqueue_turn_ticket()` 发票据，任务内取到 `TurnSession` 后进入 `handle_message()`。
-2. `NcRouter::run()` 先按可信用户、`listen_groups` 与群触发条件过滤，再做同一套 `precheck_text_turn()` 预检，经 `spawn_handle()` 占容量、发票据、取锁后进入 `handle_text()`。
-3. 语音桥文本在事件循环里由 `prepare_chat()` 完成同类预检，随后占容量、发票据并在派发任务前登记回合；任务内 `ChatTurnAdmission::prepare()` 先取会话锁，再查询 caller 与在线名单，两次快照里的非空 UID 都必须与事件一致，最后进入文本回合。
-4. 三条路径都以 `TurnRequest`（`source`、`user_ctx`、`allowed_tools`、`TurnInput::{Text, Audio}`、`callbacks`、`cancel`）加各自的 `TurnSink` 调用 `TurnRequest::run()`：文本经 `build_messages` / `save_turn`，音频经 `build_omni_messages` / `save_omni_turn`，回复由 sink 送达，只有送达成功才落上下文。
+1. 事件循环内同步执行预检（过滤机器人自身与音乐 bot、语音桥已接管的 TS 文本、未触发消息及超长输入），通过后在事件循环内同步调 `TurnPermit::reserve()`（满则当场丢弃不派发任务）与 `enqueue_turn_ticket()`。
+2. 异步任务内先按票据等待同会话前驱回合结束并取得会话锁，再解析在线快照并经 `TurnRequest::run()` 驱动模型，最后由各平台 `TurnSink` 投递回复。
 
 ## 不变量
 
-- 准入判定与容量占位都在事件循环里同步完成，不需要回合的消息不得先占容量再排队等锁，否则等待中的回合会耗尽全局容量，把其他会话的有效消息挤成丢弃。
-- 同会话的回合不得并发超过一条，且取锁顺序等于事件循环里的到达顺序；票据必须与容量占位在同一处取得，漏发即退化为任务调度顺序。
-- 容量占位、会话锁与票据由 `TurnSession` 一起持有到回复落库完成，释放顺序为容量、锁、票据。
-- 准入键只能取自事件本身（事件 UID，缺失时退到 `clid:<id>`），语音桥文本的准入键不等待 caller 解析结果；会话与历史键用解析出的真实 UID，因为 `clid` 会被复用，准入键不得当历史键，两者也都不得落空串。
-- 回复未送达的回合不落上下文，被取消的回合既不回复也不落库。
-- 失败原因以文本送达用户：后端失败时 sink 收到以 `AI backend failure` 开头的失败说明，可识别的失败给出类别与细节（`LlmFailure::user_text`），其余给出原始错误链；网关响应体正文不进这句说明。
+- 过滤预检、全局容量占位与到达顺序票据必须在事件循环内同步完成；无需响应的消息绝不占容量等锁，防止耗尽全局并发槽位。
+- 同会话同时最多运行一条回合，取锁顺序严格等于事件循环到达顺序；`TurnSession` 按「容量 → 会话锁 → 票据」顺序释放。
+- 准入键仅依赖事件字段（缺失 UID 时回退 `clid:<id>`）；历史键优先采用解析出的真实 UID（防 `clid` 复用串历史），两者均不得落为空串。
+- 只有回复投递成功的回合才写入上下文历史；被插话取消的回合不发错误文案也不落库。
 
 ## 相关决策
 
-- [LLM 回合骨架收敛为 `router/turn.rs` 单一归属](../../.agents/notes/implemented/architecture/2026-10-03-llm-turn-module.md) — 回合策略、失败分类与回复落点在三处的分工。
-- [同会话回合按到达顺序取锁（到达顺序票据）](../../.agents/notes/implemented/bug-fix/2026-10-04-turn-arrival-order-tickets.md) — 票据链与准入同步门在事件循环里的位置。
-- [TS 调用者身份键：准入键与会话键分离](../../.agents/notes/implemented/bug-fix/2026-10-15-ts-caller-identity-keys.md) — 三枚身份键函数与各入口的用法。
+- [LLM 回合骨架收敛为 `router/turn.rs` 单一归属](../../.agents/notes/implemented/architecture/2026-10-03-llm-turn-module.md)
+- [同会话回合按到达顺序取锁（到达顺序票据）](../../.agents/notes/implemented/bug-fix/2026-10-04-turn-arrival-order-tickets.md)
+- [TS 调用者身份键：准入键与会话键分离](../../.agents/notes/implemented/bug-fix/2026-10-15-ts-caller-identity-keys.md)

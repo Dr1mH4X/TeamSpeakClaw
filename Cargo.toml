@@ -62,3 +62,16 @@ tokio = { version = "1", features = ["full", "test-util"] }
 [build-dependencies]
 tonic-build = "0.11"
 protoc-bin-vendored = "3"
+
+[lints.rust]
+dead_code = "deny"
+unused = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"
+disallowed_methods = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+

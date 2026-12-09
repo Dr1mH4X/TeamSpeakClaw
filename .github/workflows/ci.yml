@@ -9,35 +9,53 @@ on:
       - main
       - master
     paths:
+      - ".agents/**"
       - ".github/workflows/**"
       - ".dockerignore"
+      - "AGENTS.md"
+      - "CONTRIBUTING.md"
       - "Dockerfile"
-      - "proto/**"
-      - "src/**"
-      - "tests/**"
-      - "models/**"
-      - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "build.rs"
+      - "clippy.toml"
+      - "docs/**"
+      - "examples/**"
+      - "models/**"
+      - "proto/**"
       - "rust-toolchain"
       - "rust-toolchain.toml"
+      - "src/**"
+      - "tests/**"
+      - "website/AGENTS.md"
+      - "website/docs/**"
+      - "website/i18n/**"
   pull_request:
     branches:
       - main
       - master
     paths:
+      - ".agents/**"
       - ".github/workflows/**"
       - ".dockerignore"
+      - "AGENTS.md"
+      - "CONTRIBUTING.md"
       - "Dockerfile"
-      - "proto/**"
-      - "src/**"
-      - "tests/**"
-      - "models/**"
-      - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "build.rs"
+      - "clippy.toml"
+      - "docs/**"
+      - "examples/**"
+      - "models/**"
+      - "proto/**"
       - "rust-toolchain"
       - "rust-toolchain.toml"
+      - "src/**"
+      - "tests/**"
+      - "website/AGENTS.md"
+      - "website/docs/**"
+      - "website/i18n/**"
   workflow_dispatch:
 
 permissions:
@@ -49,9 +67,35 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      build_binaries: ${{ steps.changes.outputs.build_binaries }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Detect binary build inputs
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "build_binaries=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+            base="origin/${{ github.base_ref }}"
+          else
+            base="HEAD~1"
+          fi
+          if git diff --name-only "$base" HEAD -- \
+            .github/workflows/ .dockerignore Dockerfile proto/ src/ models/ \
+            build.rs Cargo.toml Cargo.lock clippy.toml rust-toolchain rust-toolchain.toml \
+            examples/config/ | grep -v 'AGENTS\.md$' | grep -q .; then
+            echo "build_binaries=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_binaries=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -77,6 +121,7 @@ jobs:
 
   build:
     needs: [quality, meta]
+    if: needs.quality.outputs.build_binaries == 'true'
     uses: ./.github/workflows/reusable-build.yml
     with:
       version: ${{ needs.meta.outputs.version }}

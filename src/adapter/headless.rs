@@ -20,8 +20,12 @@ use crate::ui::Ui;
 
 pub mod tsbot {
     pub mod voice {
-        // tonic 生成代码：Status 变体过大来自库签名，手写层无法改根因
-        #[allow(clippy::result_large_err)]
+        #[allow(
+            clippy::allow_attributes_without_reason,
+            clippy::result_large_err,
+            clippy::unwrap_used,
+            reason = "tonic/prost 自动生成的 protobuf 代码，手写层无法改根因"
+        )]
         pub mod v1 {
             tonic::include_proto!("tsbot.voice.v1");
         }

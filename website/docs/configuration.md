@@ -152,6 +152,7 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 | `get_client_info` | 获取用户详细信息 |
 | `music_control` | 音乐控制 |
 | `web_search` | 搜索最新网络信息 |
+| `web_fetch` | 抓取指定公网 HTTP(S) URL 的正文并转为 Markdown |
 | `voice_replay` | 语音窗口回放：可对窗内说话人执行 `!replay [N] [@Name]`；单人回放更敏感 |
 
 ### NapCat 与跨平台行为说明

@@ -1,9 +1,3 @@
-# AGENTS.md — 归档的 Agent Note
+# AGENTS.md — 归档决策记录
 
-归档目录下的笔记是冻结的历史快照，不是当前行为的权威依据。不要编辑、重新格式化、翻译、修复、删除或移动已封存的文件；新的决策与事实写在活跃笔记或当前文档里。
-
-归档一个变更只允许：把整篇文件从 `implemented/{class}/` 移到 `archived/{class}/`、在 `Status: implemented` 下方插入一行 `Archived: YYYY-MM-DD`、修复或删除指向它的入站链接。正文其余部分一字不改。
-
-不要从归档笔记向外核查或修复链接：那些链接属于它被写下时的仓库状态。
-
-本仓库没有归档校验脚本（无 TypeScript 工具链），封存后不再改动这件事靠人工保证。
+本目录存放永久冻结的历史决策快照，不作为当前代码行为依据，归档后不再编辑、重排或检查其出站历史链接。归档操作仅允许将 `implemented/<class>/<file>.md` 移至 `archived/<class>/<file>.md`、在 `Status: implemented` 下插入 `Archived: YYYY-MM-DD`（由 `tests/repo_rules.rs` 校验头部）并清理活跃树中的入站链接。

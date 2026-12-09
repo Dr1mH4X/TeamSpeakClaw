@@ -2,33 +2,20 @@
 
 ## 常用命令
 
-- 构建发布版：`cargo build --release`
-- 快速检查：`cargo check`
-- 静态检查：`cargo clippy --all-targets --locked -- -D warnings`
-- 测试：`cargo test --all-targets --locked`
-- 格式化：`cargo fmt`（CI 另跑 `cargo fmt --check`）
-- 清理：`cargo clean`
+- 快速检查与定向单测：`cargo check`、`cargo test --locked <模块或测试名>`
+- 仓库架构与文档静态门禁：`cargo test --test repo_rules --locked`
+- 全量质量门（与 CI 一致）：`cargo fmt --check`、`cargo test --all-targets --locked`、`cargo clippy --all-targets --locked -- -D warnings`
+- 发布构建：`cargo build --release`
 
-## 构建依赖
+## 构建前置
 
-`build.rs` 用 `protoc-bin-vendored` 定位 protoc 并交给 `tonic_build` 编译 `proto/voice.proto`，本机无需预装 protoc。Opus 编解码由纯 Rust `rusty-opus` 在 Cargo 内完成编译。
+`proto/voice.proto` 与 Opus 编解码均随 Cargo 内置依赖构建，本机无需安装 `protoc` 或 `libopus`；仅需系统基础 C 编译器（供 `ring` 与 `tract-linalg` 编译），启用 TTS 解码时运行环境需具备 `ffmpeg`。
 
-系统编译器与运行时依赖：Linux/macOS 使用系统自带 `gcc`/`clang`（供 `ring` 与 `tract-linalg` 的 `cc` 构建使用）；Docker 构建在 `rust:alpine` 内安装 `musl-dev gcc protoc` 并显式设置 `ENV PROTOC=/usr/bin/protoc`，运行时镜像基于 `alpine:3.20` 并安装 `ca-certificates ffmpeg tzdata`。具体构建流程见 [ci-cd.md](ci-cd.md)。
+## 编码与测试习惯
 
-## 开发流程
+- 只改动当前任务涉及的代码，不顺手给无关函数补注释或重排格式；中文注释只在意图不直观的约束处书写，不复述代码字面动作。
+- 按变更面跑最小相关测试集：改单个子模块跑对应单测，改文档、规则、配置模板或发版说明跑 `cargo test --test repo_rules --locked`（涉及配置或工具名时加跑 `config` / `tools` 单测）。
 
-动手前先读完相关文件与全部需求；只修改当前任务涉及的文件，不给未改动的代码补 docstring 或类型注解，避免无谓 diff。
+## Git 提交
 
-注释与文档用中文（代码标识符除外），注释尽量少，只在逻辑不清晰处添加，不写行间散文。新增文件时与 `src/` 现有模块组织保持一致；临时文件用后及时删除。
-
-## 测试约定
-
-单测与实现同文件，放在尾部 `#[cfg(test)] mod tests { use super::*; }` 块中，测试名称用描述性的英文 `snake_case`。同步测试用 `#[test]`，异步测试用 `#[tokio::test]`，断言只用 `assert!` / `assert_eq!`。
-
-提交改动时按变更面选最小测试集：跑改动所在模块及其直接依赖即可，只改文档或配置时不重跑整套测试。CI 的 `quality` 门跑 `cargo fmt --check`、`cargo test --all-targets --locked` 与 `cargo clippy --all-targets --locked -- -D warnings`，见 [ci-cd.md](ci-cd.md)。
-
-## git 约定
-
-提交用 Conventional Commits 格式，类型取自 `feat / fix / docs / style / refactor / perf / test / chore / ci`，可选 scope。示例：`feat: add poke_client skill`、`docs: align AGENTS.md with current architecture`、`fix: serialize TTS turns in voice router`。发版日志按这些提交归纳，规则见 [release/AGENTS.md](release/AGENTS.md)。
-
-编码准则（FAILFAST、YAGNI、DRY、禁警告压制、类型安全优先）见 [defensive-patterns.md](defensive-patterns.md)。
+采用 Conventional Commits（`feat` / `fix` / `docs` / `style` / `refactor` / `perf` / `test` / `chore` / `ci`，可选 scope），不附加无意义的模板化尾注。

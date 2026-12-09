@@ -24,7 +24,7 @@ pub(crate) fn reconnect_delay(attempt: u32) -> Duration {
         RECONNECT_DELAYS_MS
             .get(attempt as usize)
             .copied()
-            .unwrap_or(*RECONNECT_DELAYS_MS.last().unwrap()),
+            .unwrap_or(RECONNECT_DELAYS_MS[RECONNECT_DELAYS_MS.len() - 1]),
     )
 }
 

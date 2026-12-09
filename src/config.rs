@@ -322,4 +322,88 @@ window_secs = 15
         config.headless.stt.enabled = true;
         config.validate().unwrap();
     }
+
+    fn collect_toml_keys(
+        value: &toml::Value,
+        prefix: &str,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        match value {
+            toml::Value::Table(table) => {
+                for (key, child) in table {
+                    let path = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    out.insert(path.clone());
+                    collect_toml_keys(child, &path, out);
+                }
+            }
+            toml::Value::Array(items) => {
+                for item in items {
+                    if matches!(item, toml::Value::Table(_)) {
+                        collect_toml_keys(item, prefix, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn shipped_example_configs_validate_and_cover_every_schema_key() {
+        let raw_settings = include_str!("../examples/config/settings.toml");
+        let parsed_settings: AppConfig =
+            toml::from_str(raw_settings).expect("examples/config/settings.toml must parse");
+        parsed_settings
+            .validate()
+            .expect("examples/config/settings.toml must pass AppConfig::validate");
+
+        let uncommented_settings = raw_settings.replace("# base_url =", "base_url =");
+        let example_value: toml::Value =
+            toml::from_str(&uncommented_settings).expect("uncommented settings.toml must parse");
+        let full_schema = AppConfig {
+            music_backend: Some(MusicBackendConfig {
+                backend: "ts3audiobot".to_string(),
+                base_url: String::new(),
+                musicbot_name: "TS3AudioBot".to_string(),
+            }),
+            ..AppConfig::default()
+        };
+        let schema_value =
+            toml::Value::try_from(full_schema).expect("AppConfig must serialize to TOML");
+
+        let mut example_keys = std::collections::BTreeSet::new();
+        let mut schema_keys = std::collections::BTreeSet::new();
+        collect_toml_keys(&example_value, "", &mut example_keys);
+        collect_toml_keys(&schema_value, "", &mut schema_keys);
+        assert_eq!(
+            example_keys, schema_keys,
+            "examples/config/settings.toml keys drifted from AppConfig fields"
+        );
+
+        let raw_acl = include_str!("../examples/config/acl.toml");
+        let example_acl_val: toml::Value =
+            toml::from_str(raw_acl).expect("examples/config/acl.toml must parse");
+        let acl_schema = AclConfig {
+            rules: vec![acl::AclRule {
+                server_group_ids: vec![6],
+                channel_group_ids: vec![],
+                allowed_tools: vec!["*".to_string()],
+                can_target_admins: true,
+            }],
+            acl: acl::AclSettings::default(),
+        };
+        let acl_schema_val =
+            toml::Value::try_from(acl_schema).expect("AclConfig must serialize to TOML");
+        let mut example_acl_keys = std::collections::BTreeSet::new();
+        let mut schema_acl_keys = std::collections::BTreeSet::new();
+        collect_toml_keys(&example_acl_val, "", &mut example_acl_keys);
+        collect_toml_keys(&acl_schema_val, "", &mut schema_acl_keys);
+        assert_eq!(
+            example_acl_keys, schema_acl_keys,
+            "examples/config/acl.toml keys drifted from AclConfig fields"
+        );
+    }
 }

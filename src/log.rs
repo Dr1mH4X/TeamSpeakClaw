@@ -340,7 +340,7 @@ impl DailyFileAppender {
         dir.join(format!("{prefix}-{date_key}.log"))
     }
 
-    fn ensure_open(inner: &mut Inner, dir: &Path, prefix: &str) -> io::Result<()> {
+    fn ensure_open<'a>(inner: &'a mut Inner, dir: &Path, prefix: &str) -> io::Result<&'a mut File> {
         let today = Local::now().format("%Y-%m-%d").to_string();
         if inner.date_key != today || inner.file.is_none() {
             let path = Self::file_path(dir, prefix, &today);
@@ -348,7 +348,10 @@ impl DailyFileAppender {
             inner.file = Some(file);
             inner.date_key = today;
         }
-        Ok(())
+        inner
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Daily log file unavailable after open"))
     }
 }
 
@@ -358,8 +361,7 @@ impl Write for DailyFileAppender {
             .inner
             .lock()
             .map_err(|_| io::Error::other("Log lock poisoned"))?;
-        Self::ensure_open(&mut inner, &self.dir, &self.prefix)?;
-        inner.file.as_mut().unwrap().write(buf)
+        Self::ensure_open(&mut inner, &self.dir, &self.prefix)?.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {

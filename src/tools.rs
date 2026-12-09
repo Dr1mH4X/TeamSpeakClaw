@@ -410,4 +410,70 @@ mod tests {
         let ctx = unified_context(Platform::TeamSpeak);
         assert!(unified_ts_adapter(&ctx).is_err());
     }
+
+    #[test]
+    fn default_tools_match_factory_names_acl_and_bilingual_docs() {
+        let ctx = ToolContext {
+            config: Arc::new(AppConfig {
+                music_backend: Some(MusicBackendConfig {
+                    backend: "ts3audiobot".to_string(),
+                    base_url: String::new(),
+                    musicbot_name: "TS3AudioBot".to_string(),
+                }),
+                ..AppConfig::default()
+            }),
+            voice_audio: VoiceAudioHandles::default(),
+        };
+        let acl_example = include_str!("../examples/config/acl.toml");
+        let zh_config_doc = include_str!("../website/docs/configuration.md");
+        let en_config_doc = include_str!(
+            "../website/i18n/en/docusaurus-plugin-content-docs/current/configuration.md"
+        );
+        let zh_skill_table = zh_config_doc
+            .split("### 可用技能名称")
+            .nth(1)
+            .and_then(|rest| rest.split("\n### ").next())
+            .expect("website/docs/configuration.md missing '### 可用技能名称' section");
+        let en_skill_table = en_config_doc
+            .split("### Available Skill Names")
+            .nth(1)
+            .and_then(|rest| rest.split("\n### ").next())
+            .expect("English configuration.md missing '### Available Skill Names' section");
+
+        let mut seen = std::collections::BTreeSet::new();
+        for (key, factory) in DEFAULT_TOOLS {
+            assert!(
+                seen.insert(*key),
+                "duplicate tool key '{key}' in DEFAULT_TOOLS"
+            );
+            let tool = factory(&ctx);
+            assert_eq!(
+                *key,
+                tool.name(),
+                "DEFAULT_TOOLS key '{key}' must match Tool::name()"
+            );
+            assert!(
+                !tool.description().trim().is_empty(),
+                "Tool '{key}' must provide a non-empty description"
+            );
+            assert_eq!(
+                tool.parameters().get("type").and_then(Value::as_str),
+                Some("object"),
+                "Tool '{key}' parameters schema root must have type=\"object\""
+            );
+            assert!(
+                acl_example.contains(key),
+                "examples/config/acl.toml must document tool '{key}'"
+            );
+            let table_cell = format!("| `{key}` |");
+            assert!(
+                zh_skill_table.contains(&table_cell),
+                "website/docs/configuration.md '可用技能名称' table missing `{key}`"
+            );
+            assert!(
+                en_skill_table.contains(&table_cell),
+                "English configuration.md 'Available Skill Names' table missing `{key}`"
+            );
+        }
+    }
 }

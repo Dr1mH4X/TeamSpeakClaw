@@ -1,0 +1,5 @@
+allow-unwrap-in-tests = true
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "异步代码用 tokio::time::sleep，测试用 start_paused 或确定性序号，禁止阻塞线程休眠" },
+  { path = "std::env::current_dir", reason = "配置与模型路径统一由 config::exe_dir / config_dir / models_dir 解析，禁止依赖当前工作目录" },
+]

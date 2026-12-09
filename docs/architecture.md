@@ -1,66 +1,40 @@
 # 架构
 
-TeamSpeakClaw 是 Rust 编写的单二进制 `teamspeakclaw` 聊天机器人，集成 TeamSpeak 无头客户端与 NapCat OneBot 11（QQ）两族入站适配器，通过 OpenAI 兼容接口驱动 LLM 工具调用。
+TeamSpeakClaw 是单二进制 `teamspeakclaw` 机器人，连接 TeamSpeak 无头客户端与可选的 NapCat OneBot 11（QQ）适配器，经 OpenAI 兼容接口驱动工具调用。子系统级跨文件契约见 `docs/subsystems/`，设计取舍见 [.agents/notes/](../.agents/notes/AGENTS.md)。
 
-本文是索引与拓扑：分层规则、入口流、子系统一览与组件图。每个子系统的契约、关键序列与不变量见其专页；取舍的理由与代价见 [.agents/notes/](../.agents/notes/AGENTS.md)，目录级规则只出现在模块 `AGENTS.md` 中。
+## 分层与数据流
 
-## 分层规范
+- `main.rs` 只负责配置加载、核心依赖装配与停机信号监听；`adapter/` 负责连接建立、状态恢复与退避生命周期；`router/` 只消费事件并驱动回合，不持有连接重连状态（分层边界由 `tests/repo_rules.rs` 校验）。
+- 语音特性启用且 `BridgeReadiness`（Service、Stream、Actor 全就绪）成立时，TeamSpeak 文本由 `VoiceRouter` 接管以与语音共享回合取消和 TTS 出声；未就绪或未启用语音时回退至 `EventRouter`。三条入站路径（`EventRouter`、`NcRouter`、`VoiceRouter`）统一经 `router/turn.rs` 进入 `LlmEngine`、`ToolRegistry` 与 `PermissionGate`。
 
-- `main.rs` 只做初始化与装配，不含业务逻辑。
-- 适配器层（`adapter/`）负责连接生命周期：建连、断连检测、重连。
-- 路由层（`router/`）只做事件路由，不感知连接状态。
+## 子系统索引
 
-## 入口流
-
-`main.rs` 装配 `AppConfig`、`PermissionGate`、`ToolRegistry` 与 `LlmEngine`，随后调用 `adapter::run()` 进入会话循环并监听 Ctrl-C / SIGTERM 优雅关闭。
-
-`adapter::run()` 先按需加载唤醒模型，再建 TeamSpeak 连接，按需启动 NapCat 与 headless 运行时，最后经 `router::run_routers()` 并发运行 `EventRouter` 与 `NcRouter`。
-
-voice bridge 就绪时 TS 文本经 `VoiceRouter` 而非 `EventRouter` 路由；三条入站路径的回合最终都由 `LlmEngine` 处理，工具调用经 `ToolRegistry` 过 `PermissionGate`。细节见[会话生命周期与重连](subsystems/lifecycle.md)、[事件路由与回合准入](subsystems/routing.md)。
-
-## 子系统
-
-| 子系统 | 拥有 | 代码入口 |
+| 子系统 | 职责边界 | 代码入口 |
 |---|---|---|
-| [会话生命周期与重连](subsystems/lifecycle.md) | 装配、连接生命周期、重连退避、就绪与关闭 | `main.rs`、`adapter.rs`、`adapter/lifecycle.rs` |
-| [TeamSpeak 无头客户端](subsystems/ts-client.md) | 客户端封装、身份、事件、音频发送、文本分片 | `adapter/headless.rs`、`adapter/headless/` |
-| [唤醒门](subsystems/wakeword.md) | OpenWakeWord 判定、说话人状态、插话触发 | `adapter/headless/wakeword.rs`、`adapter/headless/wakeword/` |
-| [语音回合与 gRPC 语音桥](subsystems/voice-turns.md) | 进程内 gRPC 语音服务、文本接管、STT/TTS 流水线、回合准入与出站音频 | `adapter/headless/voice_service.rs`、`proto/voice.proto`、`router/voice_router.rs`、`router/voice_turns.rs` |
-| [NapCat OneBot 11 适配器](subsystems/napcat.md) | WebSocket 连接、动作调用、上行事件解析 | `adapter/napcat.rs`、`adapter/napcat/` |
-| [事件路由与回合准入](subsystems/routing.md) | 路由循环、触发策略、回合骨架与门禁 | `router.rs`、`router/turn.rs`、`router/trigger.rs` |
-| [LLM 引擎与上下文](subsystems/llm.md) | provider、上下文与音频预算、工具循环 | `llm.rs`、`llm/` |
-| [模型可见提示词装配](subsystems/prompt.md) | 有序段落、变量解析、运行期上下文快照 | `prompt.rs`、`prompt/` |
-| [工具系统与权限门](subsystems/tools.md) | Tool 注册表、执行上下文、ACL 判定 | `tools.rs`、`tools/`、`permission.rs` |
-| [配置加载与日志](subsystems/config.md) | 配置文件与目录约定、日志初始化 | `config.rs`、`config/`、`log.rs` |
+| [会话生命周期与重连](subsystems/lifecycle.md) | 外层会话重试退避、语音桥就绪聚合、资源回收 | `main.rs`、`adapter.rs`、`adapter/lifecycle.rs` |
+| [TeamSpeak 无头客户端](subsystems/ts-client.md) | 连接与原地重连恢复、音频节拍发送、消息分片、OpenProtocol | `adapter/headless.rs`、`adapter/headless/` |
+| [唤醒门](subsystems/wakeword.md) | OpenWakeWord 流式推理、开门窗口与插话触发 | `adapter/headless/wakeword.rs`、`adapter/headless/wakeword/` |
+| [语音回合与 gRPC 语音桥](subsystems/voice-turns.md) | 进程内 gRPC 桥、STT/TTS 流水线、活跃回合取消、出站音频总线 | `adapter/headless/voice_service.rs`、`proto/voice.proto`、`router/voice_router.rs`、`router/voice_turns.rs` |
+| [NapCat OneBot 11 适配器](subsystems/napcat.md) | QQ WebSocket 重连、echo 动作匹配、上行事件解析 | `adapter/napcat.rs`、`adapter/napcat/` |
+| [事件路由与回合准入](subsystems/routing.md) | 触发判定、同步准入占位、到达顺序票据与回合骨架 | `router.rs`、`router/turn.rs`、`router/trigger.rs` |
+| [LLM 引擎与上下文](subsystems/llm.md) | 流式补全、wire 音频体积预算、工具循环与失败分类收缩 | `llm.rs`、`llm/` |
+| [模型可见提示词装配](subsystems/prompt.md) | 编译期有序段落渲染、严格变量插值、运行期上下文快照 | `prompt.rs`、`prompt/` |
+| [工具系统与权限门](subsystems/tools.md) | 工具注册与 schema 过滤、ACL 目标保护、外部网页安全清洗 | `tools.rs`、`tools/`、`permission.rs` |
+| [配置加载与日志](subsystems/config.md) | 可执行文件同级配置解析校验、按日轮转日志与第三方降噪 | `config.rs`、`config/`、`log.rs` |
 
-## 新行为放哪里
-
-| 目标 | 归属 |
-|---|---|
-| 新增或修改模型可调用的工具 | `tools/` 下对应分组，注册表在 `tools.rs` |
-| 新增模型可见的提示词内容 | `prompt/sections.rs` 的段落常量 |
-| 新增配置项 | `config/` 下对应子模块，示例同步 `examples/config/` |
-| 新增 TeamSpeak 侧行为 | `adapter/headless/` 的对应子模块 |
-| 新增 QQ 侧动作或事件 | `adapter/napcat/` 的 `api` / `event` |
-| 改动回合的准入、取消或落库 | `router/turn.rs` 与 `llm/context.rs` |
-| 改动唤醒判定 | `adapter/headless/wakeword.rs` 与唤醒门的说话人状态 |
-| 新增跨适配器的协调逻辑 | `adapter/lifecycle.rs` |
-| 新增终端活动区、连接状态或运行时状态栏 | `ui.rs`；控制台日志接线在 `log.rs` |
-
-## 组件图
+## 组件拓扑
 
 ```mermaid
 flowchart TD
-    main["main.rs：装配 config / gate / registry / llm"] --> adapt["adapter::run()"]
+    main["main.rs：装配与信号监听"] --> adapt["adapter::run()"]
     adapt --> ts["TeamSpeak 无头客户端"]
     adapt --> nc["NapCat OneBot 11（可选）"]
-    ts --> er["EventRouter（TS 文本）"]
-    ts --> ncr["NcRouter（QQ 文本）"]
-    ts --> hl["headless 运行时"]
-    hl --> vs["gRPC 语音服务 127.0.0.1:50051"]
-    vs --> vr["VoiceRouter（语音就绪时接管文本）"]
-    er --> llm["LlmEngine"]
-    ncr --> llm
-    vr --> llm
-    llm --> tools["ToolRegistry"] --> gate["PermissionGate"]
+    ts --> er["EventRouter（TS 文本回退）"]
+    nc --> ncr["NcRouter（QQ 文本）"]
+    ts --> hl["headless 运行时 + gRPC 127.0.0.1:50051"]
+    hl --> vr["VoiceRouter（语音与就绪期 TS 文本）"]
+    er --> turn["router/turn.rs → LlmEngine"]
+    ncr --> turn
+    vr --> turn
+    turn --> tools["ToolRegistry → PermissionGate"]
 ```

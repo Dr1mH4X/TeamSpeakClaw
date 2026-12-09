@@ -1,9 +1,11 @@
 //! 语音回合准入：唤醒门动作表与 per-clid 活跃回合注册表（只持 `Weak<ActiveTurn>`，支持同 clid 多活回合）。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+
+static NEXT_ADMISSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use tokio_util::sync::CancellationToken;
 
@@ -57,10 +59,11 @@ pub(crate) struct ActiveTurn {
     playback_cancel: Arc<AtomicBool>,
     /// 是否已进入 LLM 回合。准入的「忙」只看它，避免解析与 STT 期间挡住同说话人的后续语音
     producing: AtomicBool,
-    /// 准入时刻：`producing_turns` 据此升序返回，插话按同一顺序逐条取消。
+    /// 准入时刻与严格递增序号：`producing_turns` 按 `(started_at, admission_seq)` 升序返回。
     /// 出站 FIFO 的真实先后由入队时刻（`open_tts_session*` / `enqueue_clip_job`）决定，
     /// 与准入时刻未必一致，所以插话取消整条产出集合而不是只挑最早准入的一条
     pub(crate) started_at: Instant,
+    admission_seq: u64,
 }
 
 impl ActiveTurn {
@@ -70,6 +73,7 @@ impl ActiveTurn {
             playback_cancel: Arc::new(AtomicBool::new(false)),
             producing: AtomicBool::new(false),
             started_at: Instant::now(),
+            admission_seq: NEXT_ADMISSION_SEQ.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -142,7 +146,7 @@ impl TurnRegistry {
             }
         }
         turns.retain(|_, entries| !entries.is_empty());
-        producing.sort_by_key(|(_, turn)| turn.started_at);
+        producing.sort_by_key(|(_, turn)| (turn.started_at, turn.admission_seq));
         producing
     }
 
@@ -350,8 +354,6 @@ mod tests {
     fn producing_turns_returns_every_producing_turn_in_admission_order() {
         let registry = TurnRegistry::default();
         let first = Arc::new(ActiveTurn::new());
-        // 准入时刻必须可区分，否则本测试无法断言定序规则
-        std::thread::sleep(std::time::Duration::from_millis(2));
         let second = Arc::new(ActiveTurn::new());
         registry.begin_turn(1, &first);
         registry.begin_turn(2, &second);

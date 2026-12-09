@@ -2215,7 +2215,9 @@ fn find_overlength_split_byte(buf: &str, max_chars: usize) -> Option<usize> {
             tier4_oversized = Some(pos);
             continue;
         }
-        let prev = prefix.chars().next_back().unwrap();
+        let Some(prev) = prefix.chars().next_back() else {
+            continue;
+        };
         let next = buf[pos..].chars().next();
         let is_tier1 = prev.is_whitespace() || matches!(prev, '、' | '，' | ',' | '：' | ':');
         if is_tier1 {
@@ -3090,7 +3092,6 @@ mod tests {
     fn barge_in_cancels_every_producing_turn_of_one_clid() {
         let turns = TurnRegistry::default();
         let first = Arc::new(ActiveTurn::new());
-        std::thread::sleep(std::time::Duration::from_millis(2));
         let second = Arc::new(ActiveTurn::new());
         let first_playback = first.playback_cancel();
         let second_playback = second.playback_cancel();

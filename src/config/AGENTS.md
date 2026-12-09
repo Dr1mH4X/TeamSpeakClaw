@@ -1,5 +1,4 @@
 # AGENTS.md — `config` 目录
 
-- 用户设置遵循“少即是多”：只暴露用户真正需要且关心的设置项，不提供用户不需要或不理解的配置
-- 为每个设置项提供合理默认值，用户无需修改也能正常使用
-- 新增或改动用户可见的设置项时，按 [website/AGENTS.md](../../website/AGENTS.md) 的同步清单执行
+- 只暴露终端用户确实需要调整的设置，内部参数保持源码常量，并为每项设置提供可用默认值。
+- 用户可见配置语义变更时，同步更新 [website/docs/configuration.md](../../website/docs/configuration.md) 及英文镜像。
