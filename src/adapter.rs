@@ -105,6 +105,13 @@ async fn connect_ts(
     }
 }
 
+fn format_terminal_disconnect_error(cause: Option<tsclient_rs::Error>) -> anyhow::Error {
+    match cause {
+        Some(err) => anyhow::anyhow!("TeamSpeak session terminated permanently: {err}"),
+        None => anyhow::anyhow!("TeamSpeak session terminated permanently"),
+    }
+}
+
 pub async fn run(
     config: Arc<AppConfig>,
     gate: Arc<PermissionGate>,
@@ -139,6 +146,12 @@ pub async fn run(
         let (kind, failure) = match connect_ts(context.config.clone(), &shutdown, &ui).await {
             ConnectOutcome::Shutdown => return Ok(()),
             ConnectOutcome::Failed { kind, failure } => {
+                if headless::is_permanent_ts_error(&failure) {
+                    error!(
+                        "TeamSpeak connection rejected permanently; exiting without retry: {failure}"
+                    );
+                    return Err(failure);
+                }
                 ui.reconnect_started();
                 (kind, failure)
             }
@@ -147,6 +160,7 @@ pub async fn run(
                 event_rx,
                 disconnect_rx,
             } => {
+                let adapter_ref = Arc::clone(&adapter);
                 let session = run_connected_session(
                     context.clone(),
                     adapter,
@@ -162,9 +176,6 @@ pub async fn run(
                     entered_running,
                     result,
                 } = session;
-                if !shutdown.is_cancelled() {
-                    ui.reconnect_started();
-                }
                 if entered_running {
                     reconnect.record_session_started();
                 }
@@ -172,13 +183,25 @@ pub async fn run(
                 match result {
                     Ok(RouterExit::Shutdown) => return Ok(()),
                     Ok(RouterExit::TeamSpeakDisconnected) => {
-                        warn!("TeamSpeak session disconnected; reconnecting");
-                        (
-                            FailureKind::Running,
-                            anyhow::anyhow!("TeamSpeak session disconnected"),
-                        )
+                        if shutdown.is_cancelled() {
+                            return Ok(());
+                        }
+                        let reason = format_terminal_disconnect_error(
+                            adapter_ref.terminal_disconnect_error(),
+                        );
+                        error!("{reason}; exiting without outer reconnect");
+                        return Err(reason);
                     }
                     Err(error) => {
+                        if headless::is_permanent_ts_error(&error) {
+                            error!(
+                                "TeamSpeak session hit permanent failure; exiting without retry: {error}"
+                            );
+                            return Err(error);
+                        }
+                        if !shutdown.is_cancelled() {
+                            ui.reconnect_started();
+                        }
                         if entered_running {
                             warn!("Running session failed: {error}; reconnecting");
                             (FailureKind::Running, error)
@@ -354,7 +377,7 @@ async fn run_connected_session(
         result = &mut routers => result,
         nc_exit = wait_nc_supervisor_failure(nc_supervisor_status) => {
             warn!("NapCat supervisor exited unexpectedly ({nc_exit:?}); ending session to trigger reconnection");
-            Ok(RouterExit::TeamSpeakDisconnected)
+            Err(anyhow::anyhow!("NapCat supervisor exited unexpectedly ({nc_exit:?})"))
         }
         component = wait_headless_failure(headless_runtime.failure_receiver()) => {
             error!("Headless component {component} failed; ending session to trigger reconnection");
@@ -519,8 +542,8 @@ async fn disconnect_adapter(adapter: &TsAdapter) {
 #[cfg(test)]
 mod tests {
     use super::{
-        load_wakeword_models, wait_for_initialization, wait_headless_failure,
-        wait_nc_supervisor_failure, wait_with_timeout, InitializationWait,
+        format_terminal_disconnect_error, load_wakeword_models, wait_for_initialization,
+        wait_headless_failure, wait_nc_supervisor_failure, wait_with_timeout, InitializationWait,
     };
     use crate::adapter::napcat::ConnectionExit;
     use crate::config::AppConfig;
@@ -612,5 +635,22 @@ mod tests {
         let component = wait_headless_failure(rx).await;
 
         assert_eq!(component, "headless service");
+    }
+
+    #[test]
+    fn terminal_disconnect_error_includes_cause_when_present() {
+        let with_cause = format_terminal_disconnect_error(Some(tsclient_rs::Error::Removed(
+            tsclient_rs::RemovedError::new(5, "bye".into(), "Mod".into(), None),
+        )));
+        assert!(with_cause
+            .to_string()
+            .contains("TeamSpeak session terminated permanently"));
+        assert!(with_cause.to_string().contains("kicked from server"));
+
+        let without_cause = format_terminal_disconnect_error(None);
+        assert_eq!(
+            without_cause.to_string(),
+            "TeamSpeak session terminated permanently"
+        );
     }
 }

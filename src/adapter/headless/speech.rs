@@ -52,12 +52,14 @@ const MAX_CHUNK_MS: u64 = 12000;
 
 pub struct OpusSttPipeline {
     speakers: HashMap<u32, SpeakerState>,
+    current_session: u64,
 }
 
 impl OpusSttPipeline {
     pub fn new() -> Self {
         Self {
             speakers: HashMap::new(),
+            current_session: 0,
         }
     }
 
@@ -86,6 +88,21 @@ impl OpusSttPipeline {
         event: &voicev1::AudioFrameEvent,
         now: Instant,
     ) -> Result<Option<SttFrameOutcome>> {
+        if event.session != 0 {
+            if self.current_session != 0 && event.session < self.current_session {
+                return Ok(None);
+            }
+            if self.current_session != 0 && event.session > self.current_session {
+                debug!(
+                    previous = self.current_session,
+                    current = event.session,
+                    "STT pipeline session switched; clearing speaker decoders and buffers"
+                );
+                self.speakers.clear();
+            }
+            self.current_session = event.session;
+        }
+
         self.evict_idle_speakers(now, event.from_client_id);
 
         // TS3 协议 codec: 4=OPUS_VOICE, 5=OPUS_MUSIC
@@ -1366,6 +1383,41 @@ mod tests {
         assert_eq!(recovered.mono_16k.len(), 320 * 4);
     }
 
+    #[test]
+    fn stt_pipeline_resets_speaker_state_on_session_increment_and_drops_stale_session() {
+        let mut pipeline = OpusSttPipeline::new();
+        let pkt = opus_frame_bytes(0.5);
+        let t0 = Instant::now();
+
+        let mut ev_s1 = audio_event(10, pkt.clone());
+        ev_s1.session = 1;
+        assert!(pipeline
+            .process_audio_frame_at(&ev_s1, t0)
+            .unwrap()
+            .is_some());
+        assert_eq!(pipeline.speakers.len(), 1);
+
+        // session 递增到 2：清空旧 session 残留的说话人缓冲，新帧（序号重置为 0）正常解码
+        let mut ev_s2 = audio_event(0, pkt.clone());
+        ev_s2.session = 2;
+        ev_s2.from_client_name = "speaker-b".to_string();
+        assert!(pipeline
+            .process_audio_frame_at(&ev_s2, t0 + Duration::from_millis(20))
+            .unwrap()
+            .is_some());
+        assert_eq!(pipeline.speakers.get(&7).unwrap().name, "speaker-b");
+
+        // 滞后的 session=1 旧帧直接丢弃，不污染 session=2 状态
+        let mut stale = audio_event(11, pkt);
+        stale.session = 1;
+        stale.from_client_name = "speaker-a".to_string();
+        assert!(pipeline
+            .process_audio_frame_at(&stale, t0 + Duration::from_millis(40))
+            .unwrap()
+            .is_none());
+        assert_eq!(pipeline.speakers.get(&7).unwrap().name, "speaker-b");
+    }
+
     fn audio_event(seq: u32, frame: Vec<u8>) -> voicev1::AudioFrameEvent {
         voicev1::AudioFrameEvent {
             from_client_id: 7,
@@ -1373,6 +1425,7 @@ mod tests {
             codec: 4,
             frame,
             seq,
+            session: 0,
         }
     }
 

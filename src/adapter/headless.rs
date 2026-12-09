@@ -46,7 +46,11 @@ use crate::tools::voice_audio::{VoiceAudioHandles, VoiceAudioRuntime};
 use audio_output::{AudioBus, AudioOutput, PcmClipPayload};
 use speaker_ring::ReplayFilter;
 
-pub(crate) use self::event::{parse_server_groups, MainSubscriptions};
+#[cfg(test)]
+pub(crate) use self::event::test_client_info;
+pub(crate) use self::event::{
+    checked_channel_group_id, convert_server_groups, is_permanent_ts_error, MainSubscriptions,
+};
 pub use self::event::{TextMessageEvent, TextMessageTarget, TsAdapter, TsEvent};
 pub use self::speaker_ring::SpeakerRings;
 

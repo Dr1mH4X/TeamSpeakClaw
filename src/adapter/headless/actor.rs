@@ -1,14 +1,14 @@
-//! TS3 actor：音频发送（唯一 pacer）+ 客户端目录（唯一写者，经命令通道）。
+//! TS3 actor：音频发送（唯一 pacer）与语音/聊天事件桥接。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::audio_output::{OutboundAudioPacket, CODEC_OPUS_MUSIC};
 use super::tsbot::voice::v1 as voicev1;
@@ -20,38 +20,6 @@ const OUT_BUF_MAX: usize = 400;
 const VOICE_FRAME_MS: u64 = 20;
 /// 落后超过该值则重定位发送时刻，禁止倾泻
 const PACER_RELOCATE_LAG: Duration = Duration::from_millis(200);
-/// 目录命令通道容量
-const DIR_CMD_CAPACITY: usize = 64;
-
-struct DirEntry {
-    name: String,
-    /// 本地写入序号；快照 merge 时用于保留更新的 enter/upsert
-    seq: u64,
-}
-
-#[derive(Default)]
-struct DirectoryState {
-    clients: HashMap<i32, DirEntry>,
-    /// 离开墓碑：clid → Remove 时的 seq，阻止陈旧 Snapshot 回填
-    removed: HashMap<i32, u64>,
-}
-
-type ClientDirectory = Arc<Mutex<DirectoryState>>;
-
-/// 目录变更命令：actor 是唯一写者
-enum DirCmd {
-    Upsert {
-        clid: i32,
-        name: String,
-    },
-    Remove {
-        clid: i32,
-    },
-    Snapshot {
-        clients: Vec<(i32, String)>,
-        started_seq: u64,
-    },
-}
 
 /// actor 事件输出通道：控制事件与音频事件分离
 pub struct ActorEventChannels {
@@ -188,8 +156,13 @@ impl OutboundAudioState {
     }
 }
 
-fn should_record_speaker(hook: &SpeakerRecordHook, clid: u32, name: &str) -> bool {
-    if hook.bot_clid != 0 && clid == hook.bot_clid {
+fn should_record_speaker_with_bot_clid(
+    hook: &SpeakerRecordHook,
+    bot_clid: u32,
+    clid: u32,
+    name: &str,
+) -> bool {
+    if bot_clid != 0 && clid == bot_clid {
         return false;
     }
     if !hook.musicbot_name.is_empty()
@@ -202,148 +175,85 @@ fn should_record_speaker(hook: &SpeakerRecordHook, clid: u32, name: &str) -> boo
     true
 }
 
-fn read_dir_name(directory: &ClientDirectory, clid: i32) -> String {
-    directory
-        .lock()
-        .expect("client directory poisoned")
-        .clients
-        .get(&clid)
-        .map(|e| e.name.clone())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
-fn read_dir_name_from_state(state: &DirectoryState, clid: i32) -> String {
-    state
-        .clients
-        .get(&clid)
-        .map(|e| e.name.clone())
-        .unwrap_or_default()
+fn should_record_speaker(hook: &SpeakerRecordHook, clid: u32, name: &str) -> bool {
+    should_record_speaker_with_bot_clid(hook, hook.bot_clid, clid, name)
 }
 
-/// 目录命令投递结果：Closed（actor 已退出/shutdown）与 Full（队列满）须区分
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirEnqueueOutcome {
-    Queued,
-    Full,
-    Closed,
+enum VoiceSessionAction {
+    Same,
+    Initialized,
+    Switched { previous: u64, current: u64 },
+    Stale,
 }
 
-fn classify_dir_enqueue(
-    result: Result<(), mpsc::error::TrySendError<DirCmd>>,
-) -> DirEnqueueOutcome {
+/// 跟踪入站音频的 `VoiceData.session` 演进：首次非零仅记录，递增时通知上层清理旧会话残留，旧值直接丢弃。
+fn advance_voice_session(last_session: &AtomicU64, incoming: u64) -> VoiceSessionAction {
+    if incoming == 0 {
+        return VoiceSessionAction::Same;
+    }
+    let mut prev = last_session.load(Ordering::Acquire);
+    loop {
+        if incoming == prev {
+            return VoiceSessionAction::Same;
+        }
+        if incoming < prev {
+            return VoiceSessionAction::Stale;
+        }
+        match last_session.compare_exchange_weak(
+            prev,
+            incoming,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return if prev == 0 {
+                    VoiceSessionAction::Initialized
+                } else {
+                    VoiceSessionAction::Switched {
+                        previous: prev,
+                        current: incoming,
+                    }
+                };
+            }
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// 处理出站语音帧发送结果：在 SDK 原地重连窗口内遇到 `Error::NotConnected` 时仅丢帧保活（边沿节流日志），
+/// 严禁退出 `ts3_actor` 循环；返回 `true` 表示继续保持协程运行。
+fn handle_send_voice_result(
+    result: std::result::Result<(), tsclient_rs::Error>,
+    not_connected_logged: &mut bool,
+) -> bool {
     match result {
-        Ok(()) => DirEnqueueOutcome::Queued,
-        Err(mpsc::error::TrySendError::Full(_)) => DirEnqueueOutcome::Full,
-        Err(mpsc::error::TrySendError::Closed(_)) => DirEnqueueOutcome::Closed,
-    }
-}
-
-/// 回调侧投递：Full 告警；Closed 为 shutdown 预期路径，静默
-fn enqueue_dir_cmd(
-    tx: &mpsc::Sender<DirCmd>,
-    cmd: DirCmd,
-    op: &'static str,
-    clid: i32,
-) -> DirEnqueueOutcome {
-    let outcome = classify_dir_enqueue(tx.try_send(cmd));
-    match outcome {
-        DirEnqueueOutcome::Queued => {}
-        DirEnqueueOutcome::Full => warn!(clid, op, "directory cmd enqueue full"),
-        DirEnqueueOutcome::Closed => {}
-    }
-    outcome
-}
-
-/// actor 唯一写者：应用目录命令；快照 merge，不覆盖 started_seq 之后的本地事件
-fn apply_dir_cmd(state: &mut DirectoryState, cmd: DirCmd, seq: &AtomicU64) {
-    match cmd {
-        DirCmd::Upsert { clid, name } => {
-            let s = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            state.removed.remove(&clid);
-            state.clients.insert(clid, DirEntry { name, seq: s });
-        }
-        DirCmd::Remove { clid } => {
-            let s = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            state.clients.remove(&clid);
-            state.removed.insert(clid, s);
-        }
-        DirCmd::Snapshot {
-            clients,
-            started_seq,
-        } => {
-            let snap_ids: HashSet<i32> = clients.iter().map(|(id, _)| *id).collect();
-            for (id, name) in clients {
-                // started_seq 之后本地 Remove 过的 id：不得被陈旧快照回填
-                if state
-                    .removed
-                    .get(&id)
-                    .is_some_and(|remove_seq| *remove_seq > started_seq)
-                {
-                    continue;
-                }
-                match state.clients.entry(id) {
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        if e.get().seq <= started_seq {
-                            e.get_mut().name = name;
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        v.insert(DirEntry { name, seq: 0 });
-                    }
-                }
+        Ok(()) => {
+            if *not_connected_logged {
+                *not_connected_logged = false;
+                debug!("TS outbound voice resumed after reconnect");
             }
-            state
-                .clients
-                .retain(|id, e| snap_ids.contains(id) || e.seq > started_seq);
-            // 墓碑：已不在快照且不比 started_seq 新的可丢弃
-            state
-                .removed
-                .retain(|id, remove_seq| *remove_seq > started_seq && snap_ids.contains(id));
+            true
+        }
+        Err(tsclient_rs::Error::NotConnected) => {
+            if !*not_connected_logged {
+                *not_connected_logged = true;
+                debug!(
+                    "TS client disconnected while sending voice; dropping frames until reconnected"
+                );
+            }
+            true
+        }
+        Err(tsclient_rs::Error::VoiceFrameTooLarge { size, max_size }) => {
+            warn!(size, max_size, "dropping oversized outbound voice frame");
+            true
+        }
+        Err(error) => {
+            warn!(%error, "failed to send outbound voice frame");
+            true
         }
     }
-}
-
-async fn fetch_clients(client: &tsclient_rs::Client) -> Result<Vec<(i32, String)>> {
-    let clients = tsclient_rs::listClients(client)
-        .await
-        .map_err(|e| anyhow::anyhow!("listClients failed: {e}"))?;
-    Ok(clients.into_iter().map(|c| (c.id, c.nickname)).collect())
-}
-
-/// 周期 listClients：独立 task，结果经 DirCmd 交给 actor，不占用发送分支
-fn spawn_directory_refresher(
-    client: Arc<tsclient_rs::Client>,
-    dir_tx: mpsc::Sender<DirCmd>,
-    seq: Arc<AtomicU64>,
-    shutdown: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = tick.tick() => {}
-            }
-            let started_seq = seq.load(Ordering::SeqCst);
-            match fetch_clients(&client).await {
-                Ok(clients) => {
-                    if dir_tx
-                        .send(DirCmd::Snapshot {
-                            clients,
-                            started_seq,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(e) => warn!("refresh client directory failed: {e}"),
-            }
-        }
-    });
 }
 
 pub(crate) async fn ts3_actor(
@@ -390,63 +300,10 @@ pub(crate) async fn ts3_actor(
 
     bridge_state.set_up(crate::adapter::lifecycle::BridgeComponent::Actor);
 
-    let client_directory: ClientDirectory = Arc::new(Mutex::new(DirectoryState::default()));
-    let dir_seq = Arc::new(AtomicU64::new(0));
-    let (dir_tx, mut dir_rx) = mpsc::channel::<DirCmd>(DIR_CMD_CAPACITY);
-
-    // bootstrap 在注册任何回调之前应用：此刻无并发写者，voice 不会读到空目录
-    match fetch_clients(&client).await {
-        Ok(clients) => {
-            let mut state = client_directory.lock().expect("client directory poisoned");
-            apply_dir_cmd(
-                &mut state,
-                DirCmd::Snapshot {
-                    clients,
-                    started_seq: 0,
-                },
-                &dir_seq,
-            );
-        }
-        Err(e) => warn!("init client directory failed: {e}"),
-    }
-    spawn_directory_refresher(
-        client.clone(),
-        dir_tx.clone(),
-        dir_seq.clone(),
-        shutdown_token.clone(),
-    );
-
-    // enter/leave 只发命令，不直接写目录
-    {
-        let enter_tx = dir_tx.clone();
-        client.on_client_enter(Arc::new(move |event: tsclient_rs::Event| {
-            if let tsclient_rs::Event::ClientEnter(ref info) = event {
-                enqueue_dir_cmd(
-                    &enter_tx,
-                    DirCmd::Upsert {
-                        clid: info.id,
-                        name: info.nickname.clone(),
-                    },
-                    "Upsert",
-                    info.id,
-                );
-            }
-        }));
-        let leave_tx = dir_tx.clone();
-        client.on_client_leave(Arc::new(move |event: tsclient_rs::Event| {
-            if let tsclient_rs::Event::ClientLeave(ref info) = event {
-                enqueue_dir_cmd(
-                    &leave_tx,
-                    DirCmd::Remove { clid: info.id },
-                    "Remove",
-                    info.id,
-                );
-            }
-        }));
-    }
-
     let audio_tx_v = channels.audio_tx.clone();
-    let voice_directory = client_directory.clone();
+    // 回调注册在 client 内部，用 Weak 避免 Arc<Client> <-> EventHandler 引用环在重连时泄漏。
+    let voice_client = Arc::downgrade(&client);
+    let last_voice_session = Arc::new(AtomicU64::new(client.session()));
     client.on_voice_data(Arc::new(move |event: tsclient_rs::Event| {
         if let tsclient_rs::Event::VoiceData(ref vd) = event {
             let Ok(from_client_id) = u32::try_from(vd.client_id) else {
@@ -456,10 +313,41 @@ pub(crate) async fn ts3_actor(
                 );
                 return;
             };
-            let from_client_name = read_dir_name(&voice_directory, vd.client_id);
+            let Some(client) = voice_client.upgrade() else {
+                return;
+            };
+            if vd.session != client.session() {
+                return;
+            }
+            match advance_voice_session(&last_voice_session, vd.session) {
+                VoiceSessionAction::Stale => return,
+                VoiceSessionAction::Switched { previous, current } => {
+                    debug!(
+                        previous,
+                        current, "voice session switched; resetting speaker ring buffers"
+                    );
+                    if let Some(hook) = record_hook.as_ref() {
+                        hook.rings.reset_session();
+                    }
+                }
+                VoiceSessionAction::Same | VoiceSessionAction::Initialized => {}
+            }
+            let from_client_name = client
+                .client(vd.client_id)
+                .map(|c| c.nickname)
+                .unwrap_or_default();
             if let Some(hook) = record_hook.as_ref() {
+                let live_bot_clid = u32::try_from(client.client_id())
+                    .ok()
+                    .filter(|&id| id != 0)
+                    .unwrap_or(hook.bot_clid);
                 if matches!(vd.codec, 4 | 5)
-                    && should_record_speaker(hook, from_client_id, &from_client_name)
+                    && should_record_speaker_with_bot_clid(
+                        hook,
+                        live_bot_clid,
+                        from_client_id,
+                        &from_client_name,
+                    )
                 {
                     let _ = hook.rings.push_opus_frame(
                         from_client_id,
@@ -478,25 +366,27 @@ pub(crate) async fn ts3_actor(
                     codec: vd.codec,
                     frame: vd.data.to_vec(),
                     seq: u32::from(vd.seq),
+                    session: vd.session,
                 })),
             });
         }
     }));
 
+    let mut not_connected_logged = false;
     loop {
         tokio::select! {
             _ = shutdown_token.cancelled() => {
                 break;
             }
 
-            Some(cmd) = dir_rx.recv() => {
-                let mut state = client_directory.lock().expect("client directory poisoned");
-                apply_dir_cmd(&mut state, cmd, &dir_seq);
-            }
-
             pkt = audio_rx.recv(), if outbound.can_recv() => {
                 if let Some(p) = pkt {
-                    let mut send = |data, codec| client.send_voice(data, codec);
+                    let mut send = |data, codec| {
+                        handle_send_voice_result(
+                            client.send_voice(data, codec),
+                            &mut not_connected_logged,
+                        );
+                    };
                     outbound.on_recv(p, &mut send);
                 } else {
                     break;
@@ -505,7 +395,12 @@ pub(crate) async fn ts3_actor(
 
             _ = send_interval.tick() => {
                 let now = Instant::now();
-                let mut send = |data, codec| client.send_voice(data, codec);
+                let mut send = |data, codec| {
+                    handle_send_voice_result(
+                        client.send_voice(data, codec),
+                        &mut not_connected_logged,
+                    );
+                };
                 outbound.on_tick(now, &mut audio_rx, &mut send);
             }
         }
@@ -579,153 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_merge_keeps_local_upsert_after_started_seq() {
-        let seq = AtomicU64::new(0);
-        let mut state = DirectoryState::default();
-        apply_dir_cmd(
-            &mut state,
-            DirCmd::Snapshot {
-                clients: vec![(1, "old".into())],
-                started_seq: 0,
-            },
-            &seq,
-        );
-        apply_dir_cmd(
-            &mut state,
-            DirCmd::Upsert {
-                clid: 2,
-                name: "newcomer".into(),
-            },
-            &seq,
-        );
-        let started = seq.load(Ordering::SeqCst);
-        apply_dir_cmd(
-            &mut state,
-            DirCmd::Snapshot {
-                clients: vec![(1, "old".into())],
-                started_seq: started.saturating_sub(1),
-            },
-            &seq,
-        );
-        assert_eq!(read_dir_name_from_state(&state, 2), "newcomer");
-        assert_eq!(read_dir_name_from_state(&state, 1), "old");
-    }
-
-    #[test]
-    fn snapshot_merge_drops_stale_absent_clients() {
-        let seq = AtomicU64::new(0);
-        let mut state = DirectoryState::default();
-        apply_dir_cmd(
-            &mut state,
-            DirCmd::Upsert {
-                clid: 9,
-                name: "ghost".into(),
-            },
-            &seq,
-        );
-        apply_dir_cmd(
-            &mut state,
-            DirCmd::Snapshot {
-                clients: vec![(1, "alice".into())],
-                started_seq: seq.load(Ordering::SeqCst),
-            },
-            &seq,
-        );
-        assert_eq!(read_dir_name_from_state(&state, 9), "");
-        assert_eq!(read_dir_name_from_state(&state, 1), "alice");
-    }
-
-    #[tokio::test]
-    async fn dir_enqueue_closed_is_expected_on_shutdown() {
-        let (tx, rx) = mpsc::channel::<DirCmd>(4);
-        drop(rx);
-        let outcome = enqueue_dir_cmd(&tx, DirCmd::Remove { clid: 837 }, "Remove", 837);
-        assert_eq!(outcome, DirEnqueueOutcome::Closed);
-    }
-
-    #[tokio::test]
-    async fn dir_enqueue_full_is_classified() {
-        let (tx, _rx) = mpsc::channel::<DirCmd>(1);
-        let first = enqueue_dir_cmd(
-            &tx,
-            DirCmd::Upsert {
-                clid: 1,
-                name: "a".into(),
-            },
-            "Upsert",
-            1,
-        );
-        assert_eq!(first, DirEnqueueOutcome::Queued);
-        let second = enqueue_dir_cmd(
-            &tx,
-            DirCmd::Upsert {
-                clid: 2,
-                name: "b".into(),
-            },
-            "Upsert",
-            2,
-        );
-        assert_eq!(second, DirEnqueueOutcome::Full);
-    }
-
-    #[test]
-    fn classify_dir_enqueue_maps_try_send_error() {
-        let (tx, rx) = mpsc::channel::<DirCmd>(1);
-        assert_eq!(
-            classify_dir_enqueue(tx.try_send(DirCmd::Remove { clid: 1 })),
-            DirEnqueueOutcome::Queued
-        );
-        assert_eq!(
-            classify_dir_enqueue(tx.try_send(DirCmd::Remove { clid: 2 })),
-            DirEnqueueOutcome::Full
-        );
-        drop(rx);
-        assert_eq!(
-            classify_dir_enqueue(tx.try_send(DirCmd::Remove { clid: 3 })),
-            DirEnqueueOutcome::Closed
-        );
-    }
-
-    #[test]
-    fn snapshot_does_not_resurrect_client_removed_after_started_seq() {
-        let seq = AtomicU64::new(0);
-        let mut state = DirectoryState::default();
-        // 快照捕获时列表含 B
-        apply_dir_cmd(
-            &mut state,
-            DirCmd::Snapshot {
-                clients: vec![(1, "alice".into()), (2, "bob".into())],
-                started_seq: 0,
-            },
-            &seq,
-        );
-        let started = seq.load(Ordering::SeqCst);
-        // listClients 进行中 B 离开
-        apply_dir_cmd(&mut state, DirCmd::Remove { clid: 2 }, &seq);
-        // 陈旧快照仍含 B → 不得回填
-        apply_dir_cmd(
-            &mut state,
-            DirCmd::Snapshot {
-                clients: vec![(1, "alice".into()), (2, "bob".into())],
-                started_seq: started,
-            },
-            &seq,
-        );
-        assert_eq!(read_dir_name_from_state(&state, 2), "");
-        assert_eq!(read_dir_name_from_state(&state, 1), "alice");
-        // 后续 upsert（重新进房）应恢复
-        apply_dir_cmd(
-            &mut state,
-            DirCmd::Upsert {
-                clid: 2,
-                name: "bob".into(),
-            },
-            &seq,
-        );
-        assert_eq!(read_dir_name_from_state(&state, 2), "bob");
-    }
-
-    #[test]
     fn epoch_bump_purges_expired_frames_emits_eos_and_sends_new_epoch_immediately() {
         let playback_epoch = Arc::new(AtomicU64::new(0));
         let mut outbound = OutboundAudioState::new(playback_epoch.clone());
@@ -789,5 +537,58 @@ mod tests {
 
         assert!(sent.is_empty(), "never started sending, must not emit EOS");
         assert!(outbound.out_buf.is_empty());
+    }
+
+    #[test]
+    fn send_voice_result_keeps_actor_alive_on_not_connected_and_oversized_frame() {
+        let mut logged = false;
+        assert!(handle_send_voice_result(Ok(()), &mut logged));
+        assert!(!logged);
+
+        // 重连窗口内遇到 NotConnected 仅丢帧保活，且仅首次打 debug 日志
+        assert!(handle_send_voice_result(
+            Err(tsclient_rs::Error::NotConnected),
+            &mut logged
+        ));
+        assert!(logged);
+        assert!(handle_send_voice_result(
+            Err(tsclient_rs::Error::NotConnected),
+            &mut logged
+        ));
+        assert!(logged);
+
+        // 重连恢复成功后清除节流标记
+        assert!(handle_send_voice_result(Ok(()), &mut logged));
+        assert!(!logged);
+
+        assert!(handle_send_voice_result(
+            Err(tsclient_rs::Error::VoiceFrameTooLarge {
+                size: 600,
+                max_size: 484,
+            }),
+            &mut logged
+        ));
+    }
+
+    #[test]
+    fn voice_session_tracker_switches_on_increment_and_drops_stale_frames() {
+        let tracker = AtomicU64::new(0);
+        assert_eq!(
+            advance_voice_session(&tracker, 1),
+            VoiceSessionAction::Initialized
+        );
+        assert_eq!(advance_voice_session(&tracker, 1), VoiceSessionAction::Same);
+        assert_eq!(
+            advance_voice_session(&tracker, 2),
+            VoiceSessionAction::Switched {
+                previous: 1,
+                current: 2
+            }
+        );
+        assert_eq!(
+            advance_voice_session(&tracker, 1),
+            VoiceSessionAction::Stale
+        );
+        assert_eq!(advance_voice_session(&tracker, 2), VoiceSessionAction::Same);
     }
 }

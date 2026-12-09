@@ -9,7 +9,7 @@ pub mod web_search;
 
 mod http;
 
-use crate::adapter::headless::{parse_server_groups, TsAdapter};
+use crate::adapter::headless::{convert_server_groups, TsAdapter};
 use crate::adapter::napcat::NapCatAdapter;
 use crate::config::AppConfig;
 use crate::config::MusicBackendConfig;
@@ -57,7 +57,7 @@ pub(crate) async fn resolve_ts_client(
         .into_iter()
         .find(|c| u32::try_from(c.id).ok() == Some(clid))
         .ok_or_else(|| anyhow::anyhow!("Client {} is not online or does not exist", clid))?;
-    let groups = parse_server_groups(&client.server_groups);
+    let groups = convert_server_groups(client.server_groups.as_deref());
     Ok((client, groups))
 }
 

@@ -17,7 +17,9 @@ use crate::adapter::headless::speech::{
 };
 use crate::adapter::headless::tsbot::voice::v1 as voicev1;
 use crate::adapter::headless::wakeword::{WakeFrame, WakeVerdict, WakewordGate, WakewordModels};
-use crate::adapter::headless::{parse_server_groups, TsAdapter, INTERNAL_GRPC_ADDR};
+use crate::adapter::headless::{
+    checked_channel_group_id, convert_server_groups, TsAdapter, INTERNAL_GRPC_ADDR,
+};
 use crate::adapter::lifecycle::{BridgeComponent, BridgeReadiness};
 use crate::adapter::reconnect::{abort_managed_tasks, now_unix_ms};
 use crate::config::{reply_target_mode, AppConfig};
@@ -90,6 +92,71 @@ fn check_chat_caller_identity(chat: &voicev1::ChatEvent, online_uid: &str) -> Re
     Ok(())
 }
 
+/// ViewStore 零 IO 快路径：单份 `ClientInfo` 快照同时携带非空 UID、服务器组与频道组时，
+/// 一次完成身份交叉校验与 `CallerContext` 构造；缺字段返回 `None` 交由 RPC 回退。
+fn resolve_chat_caller_from_view(
+    chat: &voicev1::ChatEvent,
+    reply_target_mode: i32,
+    reply_target_client_id: u32,
+    caller: &tsclient_rs::ClientInfo,
+) -> Option<Result<CallerContext>> {
+    let uid = caller.uid.as_deref().filter(|u| !u.is_empty())?;
+    if let Err(err) = check_chat_caller_identity(chat, uid) {
+        return Some(Err(err));
+    }
+    let channel_group_id = caller.channel_group_id?;
+    let server_groups = caller.server_groups.as_deref()?;
+    let channel_group_id = match checked_channel_group_id(channel_group_id) {
+        Ok(id) => id,
+        Err(err) => return Some(Err(err)),
+    };
+    debug!(
+        "Resolved chat caller '{}' from ViewStore: clid={}",
+        chat.invoker_name, caller.id
+    );
+    let admission_uid = ts_caller_admission_uid(&chat.invoker_unique_id, chat.invoker_client_id);
+    Some(Ok(CallerContext {
+        caller_id: chat.invoker_client_id,
+        caller_uid: ts_caller_session_uid(uid, &admission_uid),
+        caller_name: chat.invoker_name.clone(),
+        groups: convert_server_groups(Some(server_groups)),
+        channel_group_id,
+        channel_id: caller.channel_id,
+        reply_target_mode,
+        reply_target_client_id,
+    }))
+}
+
+/// 音频说话人 ViewStore 零 IO 快路径：单份 `ClientInfo` 同时携带非空 UID、服务器组与频道组时直接完成鉴权上下文构造。
+fn resolve_audio_caller_from_view(
+    audio: &voicev1::AudioFrameEvent,
+    reply_target_mode: i32,
+    reply_target_client_id: u32,
+    caller: &tsclient_rs::ClientInfo,
+) -> Option<Result<CallerContext>> {
+    let uid = caller.uid.as_deref().filter(|u| !u.is_empty())?;
+    let channel_group_id = caller.channel_group_id?;
+    let server_groups = caller.server_groups.as_deref()?;
+    let channel_group_id = match checked_channel_group_id(channel_group_id) {
+        Ok(id) => id,
+        Err(err) => return Some(Err(err)),
+    };
+    debug!(
+        "Resolved audio caller '{}' from ViewStore: clid={}",
+        audio.from_client_name, caller.id
+    );
+    Some(Ok(CallerContext {
+        caller_id: audio.from_client_id,
+        caller_uid: ts_caller_session_uid(uid, &ts_caller_clid_uid(audio.from_client_id)),
+        caller_name: caller.nickname.clone(),
+        groups: convert_server_groups(Some(server_groups)),
+        channel_group_id,
+        channel_id: caller.channel_id,
+        reply_target_mode,
+        reply_target_client_id,
+    }))
+}
+
 /// 由排队聊天的两次在线快照解析调用者：`online` 是列表快照，`clientinfo_uid` 与
 /// `channel_group_id` 出自同一次 clientinfo 查询。
 ///
@@ -114,8 +181,15 @@ fn resolve_chat_caller(
                 chat.invoker_client_id
             )
         })?;
-    check_chat_caller_identity(chat, &caller.uid)?;
+    let online_uid = caller.uid.as_deref().unwrap_or("");
+    check_chat_caller_identity(chat, online_uid)?;
     check_chat_caller_identity(chat, clientinfo_uid)?;
+    if !online_uid.is_empty() && !clientinfo_uid.is_empty() && online_uid != clientinfo_uid {
+        anyhow::bail!(
+            "chat caller {} identity changed between online list and clientinfo",
+            chat.invoker_client_id
+        );
+    }
     debug!(
         "Resolved chat caller '{}' from online list: clid={}",
         chat.invoker_name, caller.id
@@ -125,7 +199,7 @@ fn resolve_chat_caller(
         caller_id: chat.invoker_client_id,
         caller_uid: ts_caller_session_uid(clientinfo_uid, &admission_uid),
         caller_name: chat.invoker_name.clone(),
-        groups: parse_server_groups(&caller.server_groups),
+        groups: convert_server_groups(caller.server_groups.as_deref()),
         channel_group_id,
         channel_id: caller.channel_id,
         reply_target_mode,
@@ -502,6 +576,8 @@ pub struct VoiceRouter {
     /// 唤醒门：`[headless.wakeword]` 启用时 Some；per-clid 会话状态（含本条 utterance 的
     /// 命中与命令尾累计）只在事件循环任务里访问（收帧路径喂门、收尾路径取裁决）
     wakeword: Option<Mutex<WakewordGate>>,
+    /// 最近处理的音频会话号，用于 SDK 原地重连后重置唤醒门按 clid 索引的状态
+    last_audio_session: AtomicU64,
     /// per-clid 活跃回合：准入判断「忙」与插话取消目标
     turns: TurnRegistry,
     /// 预生成短反馈音频：工具调用提示音与唤醒确认音共用；TTS provider 不可用时为 None
@@ -685,6 +761,7 @@ impl VoiceRouter {
             audio_output,
             voice_audio,
             wakeword,
+            last_audio_session: AtomicU64::new(0),
             turns: TurnRegistry::default(),
             feedback,
             ui,
@@ -843,6 +920,7 @@ impl VoiceRouter {
                             codec: 4,
                             frame: Vec::new(),
                             seq: 0,
+                            session: 0,
                         };
                         let verdict = router.take_wake_verdict(chunk.speaker_client_id).await;
                         if let Err(error) = audio_chunk_tx.try_send((audio, chunk, verdict)) {
@@ -879,6 +957,17 @@ impl VoiceRouter {
         reply_target_mode: i32,
         reply_target_client_id: u32,
     ) -> Result<CallerContext> {
+        if let Some(cached) = self.ts_adapter.cached_client(chat.invoker_client_id) {
+            if let Some(result) = resolve_chat_caller_from_view(
+                chat,
+                reply_target_mode,
+                reply_target_client_id,
+                &cached,
+            ) {
+                return result;
+            }
+        }
+
         let clients = self
             .ts_adapter
             .list_clients()
@@ -914,6 +1003,18 @@ impl VoiceRouter {
         } else {
             0
         };
+
+        if let Some(cached) = self.ts_adapter.cached_client(audio.from_client_id) {
+            if let Some(result) = resolve_audio_caller_from_view(
+                audio,
+                reply_target_mode,
+                reply_target_client_id,
+                &cached,
+            ) {
+                return result;
+            }
+        }
+
         let clients = self
             .ts_adapter
             .list_clients()
@@ -928,9 +1029,9 @@ impl VoiceRouter {
                     audio.from_client_id
                 )
             })?;
-        let channel_group_id = self
+        let (channel_group_id, clientinfo_uid) = self
             .ts_adapter
-            .get_client_channel_group_id(audio.from_client_id)
+            .get_client_channel_group_and_uid(audio.from_client_id)
             .await
             .map_err(|error| {
                 anyhow::anyhow!(
@@ -938,7 +1039,15 @@ impl VoiceRouter {
                     audio.from_client_id
                 )
             })?;
-        let groups = parse_server_groups(&caller.server_groups);
+        if let Some(list_uid) = caller.uid.as_deref().filter(|u| !u.is_empty()) {
+            if list_uid != clientinfo_uid {
+                anyhow::bail!(
+                    "audio caller {} identity changed while resolving ACL",
+                    audio.from_client_id
+                );
+            }
+        }
+        let groups = convert_server_groups(caller.server_groups.as_deref());
         debug!(
             "Resolved audio caller '{}' from online list: clid={}",
             audio.from_client_name, caller.id
@@ -946,7 +1055,7 @@ impl VoiceRouter {
         Ok(CallerContext {
             caller_id: audio.from_client_id,
             caller_uid: ts_caller_session_uid(
-                &caller.uid,
+                &clientinfo_uid,
                 &ts_caller_clid_uid(audio.from_client_id),
             ),
             caller_name: caller.nickname.clone(),
@@ -1073,6 +1182,22 @@ impl VoiceRouter {
         &self,
         audio: &voicev1::AudioFrameEvent,
     ) -> Result<Option<SttFrameOutcome>> {
+        if audio.session != 0 {
+            let prev = self.last_audio_session.load(Ordering::Acquire);
+            if prev != 0 && audio.session < prev {
+                return Ok(None);
+            }
+            if audio.session > prev {
+                self.last_audio_session
+                    .store(audio.session, Ordering::Release);
+                if prev != 0 {
+                    if let Some(gate) = &self.wakeword {
+                        gate.lock().await.reset_session();
+                    }
+                }
+            }
+        }
+
         let bot_clid = self.ts_adapter.get_bot_clid();
         if bot_clid != 0 && audio.from_client_id == bot_clid {
             return Ok(None);
@@ -2505,18 +2630,73 @@ mod tests {
 
     fn online_chat_caller(uid: &str) -> tsclient_rs::ClientInfo {
         tsclient_rs::ClientInfo {
-            nickname: "caller".to_string(),
-            uid: uid.to_string(),
-            server_groups: vec!["6".to_string(), "not-a-number".to_string()],
-            channel_id: 3,
-            r#type: 0,
-            id: 7,
-            away: None,
-            away_message: None,
-            input_muted: None,
-            output_muted: None,
-            channel_commander: None,
+            server_groups: Some(vec![6, u64::from(u32::MAX) + 1]),
+            ..crate::adapter::headless::test_client_info(
+                7,
+                "caller",
+                (!uid.is_empty()).then_some(uid),
+                3,
+            )
         }
+    }
+
+    #[test]
+    fn view_chat_resolution_uses_single_snapshot_and_falls_back_when_incomplete() {
+        let chat = chat_event("hello");
+        let full = tsclient_rs::ClientInfo {
+            channel_group_id: Some(42),
+            ..online_chat_caller("chat-user")
+        };
+        let ctx = resolve_chat_caller_from_view(&chat, 2, 9, &full)
+            .expect("complete ViewStore entry should resolve without RPC")
+            .unwrap();
+        assert_eq!(ctx.caller_id, 7);
+        assert_eq!(ctx.caller_uid, "chat-user");
+        assert_eq!(ctx.groups, vec![6]);
+        assert_eq!(ctx.channel_group_id, 42);
+        assert_eq!(ctx.channel_id, 3);
+
+        // UID 不匹配立刻拒收，不回退 RPC
+        let replaced = tsclient_rs::ClientInfo {
+            channel_group_id: Some(42),
+            ..online_chat_caller("replacement-user")
+        };
+        assert!(resolve_chat_caller_from_view(&chat, 1, 7, &replaced)
+            .expect("mismatched uid must fail fast")
+            .is_err());
+
+        // 缺少 channel_group_id 时返回 None 交由 getClientInfo 回退
+        let missing_cgid = online_chat_caller("chat-user");
+        assert!(resolve_chat_caller_from_view(&chat, 1, 7, &missing_cgid).is_none());
+    }
+
+    #[test]
+    fn view_audio_resolution_uses_single_snapshot_and_falls_back_when_incomplete() {
+        let audio = voicev1::AudioFrameEvent {
+            from_client_id: 7,
+            from_client_name: "caller".to_string(),
+            codec: 4,
+            frame: Vec::new(),
+            seq: 1,
+            session: 1,
+        };
+        let full = tsclient_rs::ClientInfo {
+            channel_group_id: Some(15),
+            ..online_chat_caller("audio-user")
+        };
+        let ctx = resolve_audio_caller_from_view(&audio, 2, 0, &full)
+            .expect("complete ViewStore entry should resolve without RPC")
+            .unwrap();
+        assert_eq!(ctx.caller_id, 7);
+        assert_eq!(ctx.caller_uid, "audio-user");
+        assert_eq!(ctx.caller_name, "caller");
+        assert_eq!(ctx.groups, vec![6]);
+        assert_eq!(ctx.channel_group_id, 15);
+        assert_eq!(ctx.channel_id, 3);
+
+        // 缺少 channel_group_id 时返回 None 交由 getClientInfo 回退
+        let missing_cgid = online_chat_caller("audio-user");
+        assert!(resolve_audio_caller_from_view(&audio, 2, 0, &missing_cgid).is_none());
     }
 
     /// 排队消息的调用者解析走两次快照：列表里的 UID 与事件不一致就拒收
@@ -2548,7 +2728,7 @@ mod tests {
         assert_eq!(ctx.caller_id, 7);
         assert_eq!(ctx.caller_uid, "chat-user");
         assert_eq!(ctx.caller_name, "caller");
-        // 无法解析的 server group 项被忽略
+        // 越界的 server group 项被忽略
         assert_eq!(ctx.groups, vec![6]);
         assert_eq!(ctx.channel_group_id, 42);
         assert_eq!(ctx.channel_id, 3);

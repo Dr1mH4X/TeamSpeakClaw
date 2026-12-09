@@ -70,4 +70,5 @@ message AudioFrameEvent {
   Codec codec = 3;
   bytes frame = 5;
   uint32 seq = 6;
+  uint64 session = 7;
 }

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +17,8 @@ const IDENTITY_UPGRADE_STEP: i32 = 5;
 const HANDSHAKE_TIMEOUTS_BEFORE_IDENTITY_UPGRADE: u32 = 3;
 /// 握手超时后重连前的等待时间
 const HANDSHAKE_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// 握手完成后等待欢迎流（channellistfinished）的最长时间
+const VIEW_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn next_identity_level(current_level: i32) -> Option<i32> {
     (current_level < IDENTITY_MAX_LEVEL)
@@ -44,20 +47,394 @@ fn write_identity_file(path: &std::path::Path, serialized: &str) -> Result<()> {
         .map_err(|error| anyhow!("write identity file {} failed: {error}", path.display()))
 }
 
-/// 检查 TS 错误，如果是权限问题则额外提示用户。
-fn check_ts_error(err: tsclient_rs::Error, op: &str) -> anyhow::Error {
-    let is_perm = matches!(&err,
-        tsclient_rs::Error::ServerError { id, .. }
-        if id == "2568" || id == "2569" || id.contains("permission") || id.contains("insufficient")
-    );
-    if is_perm {
+fn is_insufficient_permissions_error(err: &tsclient_rs::Error) -> bool {
+    matches!(
+        err.error_code(),
+        Some(
+            tsclient_rs::ErrorCode::PermissionsClientInsufficient
+                | tsclient_rs::ErrorCode::PermissionsInsufficientGroupPower
+                | tsclient_rs::ErrorCode::PermissionsInsufficientPermissionPower
+                | tsclient_rs::ErrorCode::Permissions
+        )
+    )
+}
+
+fn is_connection_fatal_error(err: &tsclient_rs::Error) -> bool {
+    matches!(
+        err,
+        tsclient_rs::Error::NotConnected
+            | tsclient_rs::Error::Removed(_)
+            | tsclient_rs::Error::ConnectionTimeout
+            | tsclient_rs::Error::ConnectionStalled
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{op} failed: {source}")]
+struct TsOpError {
+    op: &'static str,
+    #[source]
+    source: tsclient_rs::Error,
+}
+
+/// 判断错误链中是否包含 `tsclient-rs` 判定为永久拒绝的错误（如密码错误、封禁、非法地址、服务器踢出）。
+pub(crate) fn is_permanent_ts_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tsclient_rs::Error>())
+        .is_some_and(|ts_err| !tsclient_rs::default_should_retry(ts_err))
+}
+
+/// 检查 TS 错误，如果是权限问题或被服务端踢出/封禁则额外提示用户；
+/// 保留原始 `tsclient_rs::Error` 供上层按 `default_should_retry` 区分临时故障与永久拒绝。
+fn check_ts_error(err: tsclient_rs::Error, op: &'static str) -> anyhow::Error {
+    if is_insufficient_permissions_error(&err) {
         error!("{op} failed: insufficient permissions. Grant the bot Server Admin permissions");
+    } else if let tsclient_rs::Error::Removed(ref removed) = err {
+        warn!(
+            reason_id = removed.reason_id,
+            invoker_name = %removed.invoker_name,
+            ban_duration_ms = ?removed.ban_duration_ms,
+            reason_msg = %removed.reason_msg,
+            "{op} failed because the bot was removed from the server"
+        );
     }
-    anyhow!("{op} failed: {err}")
+    anyhow::Error::from(TsOpError { op, source: err })
+}
+
+fn build_ban_client_options(time_secs: u64, reason: &str) -> Result<tsclient_rs::BanClientOptions> {
+    let duration_ms = if time_secs == 0 {
+        None
+    } else {
+        Some(
+            time_secs
+                .checked_mul(1_000)
+                .ok_or_else(|| anyhow!("TeamSpeak ban duration out of range: {time_secs}s"))?,
+        )
+    };
+    let reason = (!reason.is_empty()).then(|| reason.to_string());
+    Ok(tsclient_rs::BanClientOptions {
+        duration_ms,
+        reason,
+    })
+}
+
+/// 原子抢占指定 `session` 的恢复所有权，保证同一 session 最多执行一次会话态恢复。
+fn claim_session_setup(last_setup_session: &AtomicU64, session: u64) -> bool {
+    if session == 0 {
+        return false;
+    }
+    let mut prev = last_setup_session.load(Ordering::Acquire);
+    loop {
+        if session <= prev {
+            return false;
+        }
+        match last_setup_session.compare_exchange_weak(
+            prev,
+            session,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// 在独立任务中按 `session` 幂等派发恢复任务，不阻塞事件派发线程。
+fn spawn_session_setup_if_needed<F, Fut>(
+    current_session: u64,
+    last_setup_session: &AtomicU64,
+    run: F,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    F: FnOnce(u64) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    if !claim_session_setup(last_setup_session, current_session) {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        run(current_session).await;
+    }))
+}
+
+/// 解析默认频道配置，仅在配置了合法频道 ID 且本端不在目标频道时返回目标频道 ID。
+fn target_channel_to_move(
+    configured_channel_id: &str,
+    current_channel_id: Option<u64>,
+) -> Option<u64> {
+    if configured_channel_id.is_empty() {
+        return None;
+    }
+    let cid = configured_channel_id.trim();
+    let Ok(cid_u64) = cid.parse::<u64>() else {
+        warn!(
+            channel_id = %configured_channel_id,
+            "invalid channel_id, must be a numeric ID"
+        );
+        return None;
+    };
+    if current_channel_id == Some(cid_u64) {
+        return None;
+    }
+    Some(cid_u64)
+}
+
+async fn execute_session_setup(
+    client: &tsclient_rs::Client,
+    session: u64,
+    config: &AppConfig,
+    all_channels_subscribed: &AtomicBool,
+) -> Result<()> {
+    if client.session() != session {
+        return Ok(());
+    }
+
+    // ① 订阅全服频道以获得跨频道实时视野；2568/3331 等非断连错误降级回退 clientlist RPC
+    match tsclient_rs::subscribe_all_channels(client).await {
+        Ok(()) => {
+            if client.session() != session {
+                return Ok(());
+            }
+            if client.status() == tsclient_rs::ClientStatus::Connected {
+                all_channels_subscribed.store(true, Ordering::Release);
+                debug!(session, "Subscribed to all TeamSpeak channels");
+            }
+        }
+        Err(e) => {
+            all_channels_subscribed.store(false, Ordering::Release);
+            if client.session() != session {
+                return Ok(());
+            }
+            if is_connection_fatal_error(&e) {
+                return Err(check_ts_error(e, "subscribe_all_channels"));
+            }
+            warn!(
+                session,
+                code = ?e.server_error_code(),
+                error = %e,
+                "subscribe_all_channels failed; falling back to clientlist RPC for cross-channel queries"
+            );
+        }
+    }
+
+    if client.session() != session {
+        return Ok(());
+    }
+
+    // ② 按语音功能配置（STT/TTS/omni/回放）强类型同步静音与硬件状态
+    {
+        let flags = super::voice_mute_flags(config);
+        let props = tsclient_rs::ClientUpdateProperties {
+            input_muted: Some(flags.input_muted),
+            input_hardware: Some(flags.input_hardware_on),
+            output_muted: Some(flags.output_muted),
+            output_hardware: Some(flags.output_hardware_on),
+            ..Default::default()
+        };
+        if let Err(e) = tsclient_rs::update_client(client, &props).await {
+            if client.session() != session {
+                return Ok(());
+            }
+            if is_connection_fatal_error(&e) {
+                return Err(check_ts_error(e, "update_client"));
+            }
+            warn!(session, error = %e, "set mute/hardware state failed");
+        }
+    }
+
+    if client.session() != session {
+        return Ok(());
+    }
+
+    // ③ 若配置了默认频道且当前不在目标频道，使用明文密码移动到目标频道（tsclient-rs 内部统一哈希）
+    let current_cid = client.self_client().map(|me| me.channel_id);
+    if let Some(cid_u64) = target_channel_to_move(&config.headless.channel_id, current_cid) {
+        let clid = client.client_id();
+        if clid > 0 {
+            if let Err(e) =
+                tsclient_rs::client_move(client, clid, cid_u64, &config.headless.channel_password)
+                    .await
+            {
+                if client.session() == session {
+                    warn!(session, channel_id = cid_u64, error = %e, "join channel failed");
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 幂等恢复指定会话的订阅、静音/硬件状态与默认频道（供首次建连与 SDK 原地重连共用）。
+async fn apply_session_setup(
+    client: &tsclient_rs::Client,
+    config: &AppConfig,
+    all_channels_subscribed: &AtomicBool,
+    last_setup_session: &AtomicU64,
+) -> Result<()> {
+    let session = client.session();
+    if !claim_session_setup(last_setup_session, session) {
+        return Ok(());
+    }
+    execute_session_setup(client, session, config, all_channels_subscribed).await
+}
+
+fn maybe_spawn_session_setup(
+    client: Arc<tsclient_rs::Client>,
+    config: Arc<AppConfig>,
+    all_channels_subscribed: Arc<AtomicBool>,
+    last_setup_session: Arc<AtomicU64>,
+) {
+    let current_session = client.session();
+    spawn_session_setup_if_needed(
+        current_session,
+        &last_setup_session,
+        move |session| async move {
+            info!(
+                session,
+                bot_clid = client.client_id(),
+                bot_uid = %client.uid(),
+                "TeamSpeak reconnected; restoring session state"
+            );
+            if let Err(error) =
+                execute_session_setup(&client, session, &config, &all_channels_subscribed).await
+            {
+                warn!(
+                    session,
+                    error = %error,
+                    "TeamSpeak reconnect session setup aborted"
+                );
+            }
+        },
+    );
+}
+
+/// 记录被踢/封禁告警；频道踢（4）保持在线，服务器踢（5）与封禁（6）的断线信号统一收敛给
+/// 紧随其后的 `DisconnectedEvent { will_reconnect: false }` 单次触发。
+fn handle_kicked_event(ev: &tsclient_rs::KickedEvent) {
+    match tsclient_rs::Reason::from_code(ev.reason_id) {
+        Some(tsclient_rs::Reason::KickChannel) => {
+            warn!(
+                reason_id = ev.reason_id,
+                invoker_name = %ev.invoker_name,
+                reason_msg = %ev.reason_msg,
+                "TeamSpeak bot was kicked from channel; keeping session alive"
+            );
+        }
+        Some(tsclient_rs::Reason::KickServerBan) => {
+            warn!(
+                reason_id = ev.reason_id,
+                invoker_name = %ev.invoker_name,
+                ban_duration_ms = ?ev.ban_duration_ms,
+                reason_msg = %ev.reason_msg,
+                "TeamSpeak server banned the bot; awaiting terminal Disconnected event"
+            );
+        }
+        Some(tsclient_rs::Reason::KickServer) => {
+            warn!(
+                reason_id = ev.reason_id,
+                invoker_name = %ev.invoker_name,
+                reason_msg = %ev.reason_msg,
+                "TeamSpeak server kicked the bot; awaiting terminal Disconnected event"
+            );
+        }
+        _ => {
+            warn!(
+                reason_id = ev.reason_id,
+                invoker_name = %ev.invoker_name,
+                ban_duration_ms = ?ev.ban_duration_ms,
+                reason_msg = %ev.reason_msg,
+                "TeamSpeak kick notification received"
+            );
+        }
+    }
+}
+
+fn handle_disconnected_event(
+    ev: &tsclient_rs::DisconnectedEvent,
+    closing: &AtomicBool,
+    all_channels_subscribed: &AtomicBool,
+    terminal_error: &Mutex<Option<tsclient_rs::Error>>,
+    tx: &broadcast::Sender<TsEvent>,
+    disconnect_tx: &watch::Sender<bool>,
+) {
+    all_channels_subscribed.store(false, Ordering::Release);
+
+    if ev.will_reconnect {
+        if !closing.load(Ordering::Acquire) {
+            match ev.error.as_ref() {
+                Some(reason) => {
+                    warn!(
+                        will_reconnect = true,
+                        reason = %reason,
+                        "TeamSpeak connection dropped; SDK is reconnecting in-place"
+                    );
+                }
+                None => {
+                    warn!(
+                        will_reconnect = true,
+                        "TeamSpeak connection dropped; SDK is reconnecting in-place"
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    // 本进程主动关闭（正常退出或握手失败后的清理）不算掉线，不报警。
+    if !closing.load(Ordering::Acquire) {
+        if let Ok(mut guard) = terminal_error.lock() {
+            *guard = ev.error.clone();
+        }
+        match ev.error.as_ref() {
+            Some(tsclient_rs::Error::Removed(removed)) => {
+                warn!(
+                    reason_id = removed.reason_id,
+                    reason_msg = %removed.reason_msg,
+                    invoker_name = %removed.invoker_name,
+                    ban_duration_ms = ?removed.ban_duration_ms,
+                    will_reconnect = false,
+                    reason = %removed,
+                    "TeamSpeak server removed the bot; session terminated permanently"
+                );
+            }
+            Some(reason) => {
+                warn!(
+                    will_reconnect = false,
+                    reason = %reason,
+                    "TeamSpeak connection dropped permanently by the client library"
+                );
+            }
+            None => {
+                warn!(
+                    will_reconnect = false,
+                    "TeamSpeak connection ended permanently without an error detail"
+                );
+            }
+        }
+    }
+    let _ = tx.send(TsEvent::Disconnected);
+    disconnect_tx.send_replace(true);
 }
 
 fn checked_client_id(clid: u32) -> Result<i32> {
     i32::try_from(clid).map_err(|_| anyhow!("TeamSpeak client ID out of range: {clid}"))
+}
+
+/// 将频道组 ID（u64）安全转换为 u32。
+pub(crate) fn checked_channel_group_id(cgid: u64) -> Result<u32> {
+    u32::try_from(cgid).map_err(|_| anyhow!("TeamSpeak channel group ID out of range: {cgid}"))
+}
+
+/// 将强类型服务器组 ID（u64）安全转换为 u32，忽略越界项。
+pub(crate) fn convert_server_groups(groups: Option<&[u64]>) -> Vec<u32> {
+    groups
+        .into_iter()
+        .flatten()
+        .filter_map(|&g| u32::try_from(g).ok())
+        .collect()
 }
 
 fn parse_client_channel_group_id(info: &std::collections::HashMap<String, String>) -> Result<u32> {
@@ -78,9 +455,64 @@ fn parse_client_uid(info: &std::collections::HashMap<String, String>) -> Result<
         .ok_or_else(|| anyhow!("clientinfo missing client_unique_identifier"))
 }
 
-/// 把客户端 server_groups 字符串 ID 列表解析为 u32，忽略无法解析的项
-pub(crate) fn parse_server_groups(groups: &[String]) -> Vec<u32> {
-    groups.iter().filter_map(|g| g.parse().ok()).collect()
+/// RBAC 鉴权与会话标识所需的调用者身份快照（同一来源保证原子一致）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallerAuthSnapshot {
+    pub(crate) uid: String,
+    pub(crate) server_groups: Vec<u32>,
+    pub(crate) channel_group_id: u32,
+}
+
+/// 从单份 ViewStore `ClientInfo` 快照完成 UID 交叉校验与组 ID 提取；
+/// 缺字段时返回 `None` 交由 `getClientInfo` RPC 回退。
+pub(crate) fn caller_auth_from_view(
+    client: &tsclient_rs::ClientInfo,
+    expected_uid: &str,
+) -> Option<Result<CallerAuthSnapshot>> {
+    let uid = client.uid.as_deref().filter(|u| !u.is_empty())?;
+    if !expected_uid.is_empty() && expected_uid != uid {
+        return Some(Err(anyhow!(
+            "caller {} identity changed while queued",
+            client.id
+        )));
+    }
+    let channel_group_id = client.channel_group_id?;
+    let server_groups = client.server_groups.as_deref()?;
+    let channel_group_id = match checked_channel_group_id(channel_group_id) {
+        Ok(id) => id,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(Ok(CallerAuthSnapshot {
+        uid: uid.to_string(),
+        server_groups: convert_server_groups(Some(server_groups)),
+        channel_group_id,
+    }))
+}
+
+fn caller_auth_from_clientinfo(
+    info: &std::collections::HashMap<String, String>,
+    clid: u32,
+    expected_uid: &str,
+    fallback_groups: &[u32],
+) -> Result<CallerAuthSnapshot> {
+    let uid = parse_client_uid(info)?;
+    if !expected_uid.is_empty() && expected_uid != uid {
+        anyhow::bail!("caller {clid} identity changed while queued");
+    }
+    let channel_group_id = parse_client_channel_group_id(info)?;
+    let server_groups = info
+        .get("client_servergroups")
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_else(|| fallback_groups.to_vec());
+    Ok(CallerAuthSnapshot {
+        uid,
+        server_groups,
+        channel_group_id,
+    })
 }
 
 /// 封装 tsclient-rs::Client，提供管理命令和事件订阅。
@@ -88,10 +520,13 @@ pub(crate) fn parse_server_groups(groups: &[String]) -> Vec<u32> {
 pub struct TsAdapter {
     client: Arc<tsclient_rs::Client>,
     event_tx: broadcast::Sender<TsEvent>,
-    bot_clid: std::sync::atomic::AtomicU32,
+    /// 全服频道订阅是否处于有效状态（跨原地重连共享）；为真且 ViewStore 处于 Live 时走零 IO 快照，否则回退 clientlist RPC。
+    all_channels_subscribed: Arc<AtomicBool>,
+    /// 不可恢复断线（`will_reconnect == false`）的错误详情，供外层日志与退出原因使用。
+    terminal_disconnect_error: Arc<Mutex<Option<tsclient_rs::Error>>>,
     /// 本进程是否主动关闭了这条连接（正常退出或握手失败后的清理）。
     /// 用来把"我们自己关的"与"服务端/网络断的"区分开，后者才是需要报警的掉线。
-    closing: Arc<std::sync::atomic::AtomicBool>,
+    closing: Arc<AtomicBool>,
     main_subscriptions: Mutex<Option<MainSubscriptions>>,
 }
 
@@ -124,6 +559,11 @@ impl TsAdapter {
         let addr = format!("{host}:{port}");
 
         let make_opts = || tsclient_rs::ClientOptions {
+            // max_attempts: 0 表示无次数上限，should_retry: None 使用 SDK 默认 default_should_retry
+            reconnect: Some(tsclient_rs::ReconnectOptions {
+                max_attempts: 0,
+                ..Default::default()
+            }),
             server_password: if hc.server_password.is_empty() {
                 None
             } else {
@@ -143,65 +583,99 @@ impl TsAdapter {
 
             let (event_tx, event_rx) = broadcast::channel::<TsEvent>(256);
             let (disconnect_tx, disconnect_rx) = watch::channel(false);
-            let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let all_channels_subscribed = Arc::new(AtomicBool::new(false));
+            let last_setup_session = Arc::new(AtomicU64::new(0));
+            let terminal_disconnect_error = Arc::new(Mutex::new(None));
+            // 握手完成前先置为 true，避免超时取消或握手失败触发重复的掉线告警。
+            let closing = Arc::new(AtomicBool::new(true));
             super::open_protocol::attach_open_protocol(&client, &config);
             Self::register_event_handlers(
                 &client,
                 event_tx.clone(),
                 disconnect_tx,
                 Arc::clone(&closing),
+                Arc::clone(&all_channels_subscribed),
+                Arc::clone(&terminal_disconnect_error),
             );
 
-            client
-                .connect()
-                .await
-                .map_err(|e| anyhow!("tsclient connect failed: {e}"))?;
-
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, client.wait_connected(None)).await {
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, client.connect()).await {
                 Ok(Ok(())) => {
-                    // 根据语音功能配置（STT/TTS/omni/回放）设置 mute/硬件状态
-                    {
-                        let flags = super::voice_mute_flags(&config);
-                        let cmd = format!(
-                            "clientupdate client_input_muted={} client_input_hardware={} client_output_muted={} client_output_hardware={}",
-                            if flags.input_muted { 1 } else { 0 },
-                            if flags.input_hardware_on { 1 } else { 0 },
-                            if flags.output_muted { 1 } else { 0 },
-                            if flags.output_hardware_on { 1 } else { 0 },
-                        );
-                        if let Err(e) = client.send_command_no_wait(&cmd).await {
-                            warn!("set mute/hardware state failed: {e}");
-                        }
-                    }
-
-                    // 加入指定频道
-                    if !hc.channel_id.is_empty() {
-                        let cid = hc.channel_id.trim();
-                        if let Ok(cid_u64) = cid.parse::<u64>() {
-                            let pw = &hc.channel_password;
-                            let clid = client.client_id();
-                            if let Err(e) =
-                                tsclient_rs::clientMove(&client, clid, cid_u64, pw).await
-                            {
-                                warn!("join channel failed: {e}");
-                            }
-                        } else {
-                            warn!(
-                                channel_id = %hc.channel_id,
-                                "invalid channel_id, must be a numeric ID"
-                            );
-                        }
-                    }
-
+                    closing.store(false, Ordering::Release);
                     let clid = client.client_id();
-                    let bot_clid = u32::try_from(clid)
-                        .map_err(|_| anyhow!("invalid TeamSpeak bot client ID: {clid}"))?;
+                    let bot_clid = match u32::try_from(clid) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            closing.store(true, Ordering::Release);
+                            let _ = client.disconnect().await;
+                            return Err(anyhow!("invalid TeamSpeak bot client ID: {clid}"));
+                        }
+                    };
+                    debug!(
+                        bot_clid,
+                        bot_uid = %client.uid(),
+                        session = client.session(),
+                        "TeamSpeak handshake completed"
+                    );
+
+                    // 等待欢迎流（channellistfinished）完成，确保 ViewStore 进入 Live 状态
+                    match tokio::time::timeout(VIEW_READY_TIMEOUT, client.wait_view_ready(None))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            closing.store(true, Ordering::Release);
+                            let _ = client.disconnect().await;
+                            return Err(check_ts_error(e, "wait_view_ready"));
+                        }
+                        Err(_) => {
+                            closing.store(true, Ordering::Release);
+                            let _ = client.disconnect().await;
+                            return Err(anyhow!(
+                                "wait_view_ready timed out after {VIEW_READY_TIMEOUT:?}"
+                            ));
+                        }
+                    }
+
                     let client = Arc::new(client);
+
+                    // 首次建连直接同步执行一次会话态恢复（记录 last_setup_session），避免与 on_view_ready 竞态重复
+                    if let Err(err) = apply_session_setup(
+                        &client,
+                        &config,
+                        &all_channels_subscribed,
+                        &last_setup_session,
+                    )
+                    .await
+                    {
+                        closing.store(true, Ordering::Release);
+                        let _ = client.disconnect().await;
+                        return Err(err);
+                    }
+
+                    // 注册原地重连视图就绪回调：仅在新 session 到达时通过独立任务异步恢复，绝不阻塞事件队列
+                    Self::register_view_ready_handler(
+                        &client,
+                        Arc::clone(&config),
+                        Arc::clone(&closing),
+                        Arc::clone(&all_channels_subscribed),
+                        Arc::clone(&last_setup_session),
+                    );
+                    if !closing.load(Ordering::Acquire)
+                        && client.view_status() == tsclient_rs::ViewStatus::Live
+                    {
+                        maybe_spawn_session_setup(
+                            Arc::clone(&client),
+                            Arc::clone(&config),
+                            Arc::clone(&all_channels_subscribed),
+                            Arc::clone(&last_setup_session),
+                        );
+                    }
 
                     let adapter = Arc::new(Self {
                         client,
                         event_tx,
-                        bot_clid: std::sync::atomic::AtomicU32::new(bot_clid),
+                        all_channels_subscribed,
+                        terminal_disconnect_error,
                         closing,
                         main_subscriptions: Mutex::new(Some(MainSubscriptions {
                             events: event_rx,
@@ -211,13 +685,7 @@ impl TsAdapter {
 
                     return Ok(adapter);
                 }
-                Ok(Err(e)) => {
-                    closing.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let _ = client.disconnect().await;
-                    return Err(anyhow!("wait_connected failed: {e:?}"));
-                }
-                Err(_) => {
-                    closing.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(Err(tsclient_rs::Error::ConnectionTimeout)) | Err(_) => {
                     let _ = client.disconnect().await;
                     handshake_timeouts += 1;
                     if !should_upgrade_identity(handshake_timeouts) {
@@ -238,15 +706,48 @@ impl TsAdapter {
                     )
                     .await?;
                 }
+                Ok(Err(e)) => {
+                    let _ = client.disconnect().await;
+                    return Err(check_ts_error(e, "tsclient connect"));
+                }
             }
         }
+    }
+
+    fn register_view_ready_handler(
+        client: &Arc<tsclient_rs::Client>,
+        config: Arc<AppConfig>,
+        closing: Arc<AtomicBool>,
+        all_channels_subscribed: Arc<AtomicBool>,
+        last_setup_session: Arc<AtomicU64>,
+    ) {
+        let weak_client = Arc::downgrade(client);
+        client.on_view_ready(Arc::new(move |event: tsclient_rs::Event| {
+            if !matches!(event, tsclient_rs::Event::ViewReady(_)) {
+                return;
+            }
+            if closing.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(client) = weak_client.upgrade() else {
+                return;
+            };
+            maybe_spawn_session_setup(
+                client,
+                Arc::clone(&config),
+                Arc::clone(&all_channels_subscribed),
+                Arc::clone(&last_setup_session),
+            );
+        }));
     }
 
     fn register_event_handlers(
         client: &tsclient_rs::Client,
         tx: broadcast::Sender<TsEvent>,
         disconnect_tx: watch::Sender<bool>,
-        closing: Arc<std::sync::atomic::AtomicBool>,
+        closing: Arc<AtomicBool>,
+        all_channels_subscribed: Arc<AtomicBool>,
+        terminal_disconnect_error: Arc<Mutex<Option<tsclient_rs::Error>>>,
     ) {
         {
             let tx = tx.clone();
@@ -276,7 +777,7 @@ impl TsAdapter {
                         invoker_name: msg.invoker_name.clone(),
                         invoker_uid: msg.invoker_uid.clone(),
                         invoker_id,
-                        invoker_groups: msg.invoker_groups.clone(),
+                        invoker_groups: convert_server_groups(msg.invoker_groups.as_deref()),
                         message: msg.message.clone(),
                     }));
                 }
@@ -284,32 +785,23 @@ impl TsAdapter {
         }
 
         {
-            let tx_kick = tx.clone();
             let tx_dc = tx.clone();
-            let disconnect_tx_kick = disconnect_tx.clone();
             client.on_kicked(Arc::new(move |event: tsclient_rs::Event| {
-                if let tsclient_rs::Event::Kicked(reason) = &event {
-                    warn!(reason = %reason, "TeamSpeak server kicked the bot off the server");
+                if let tsclient_rs::Event::Kicked(ref ev) = event {
+                    handle_kicked_event(ev);
                 }
-                let _ = tx_kick.send(TsEvent::Disconnected);
-                disconnect_tx_kick.send_replace(true);
             }));
             client.on_disconnected(Arc::new(move |event: tsclient_rs::Event| {
-                // 本进程主动关闭（正常退出或握手失败后的清理）不算掉线，不报警。
-                if !closing.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let tsclient_rs::Event::Disconnected(Some(reason)) = &event {
-                        warn!(
-                            reason = %reason,
-                            "TeamSpeak connection dropped by the client library"
-                        );
-                    } else {
-                        warn!(
-                            "TeamSpeak connection dropped without an error detail (server closed the session or the socket ended)"
-                        );
-                    }
+                if let tsclient_rs::Event::Disconnected(ref ev) = event {
+                    handle_disconnected_event(
+                        ev,
+                        &closing,
+                        &all_channels_subscribed,
+                        &terminal_disconnect_error,
+                        &tx_dc,
+                        &disconnect_tx,
+                    );
                 }
-                let _ = tx_dc.send(TsEvent::Disconnected);
-                disconnect_tx.send_replace(true);
             }));
         }
     }
@@ -351,13 +843,13 @@ impl TsAdapter {
                 .map_err(|e| anyhow!("read identity file failed: {e}"))?;
             let s = s.trim();
             if !s.is_empty() {
-                if let Ok(id) = tsclient_rs::identityFromString(s) {
+                if let Ok(id) = tsclient_rs::identity_from_string(s) {
                     info!("Loaded existing identity");
                     return Ok(id);
                 }
             }
         }
-        let identity = tsclient_rs::generateIdentity(level as i32);
+        let identity = tsclient_rs::generate_identity(level as i32);
         let s = identity.to_string();
         write_identity_file(path, &s)?;
         info!("Generated new identity at level {level}");
@@ -365,7 +857,15 @@ impl TsAdapter {
     }
 
     pub fn get_bot_clid(&self) -> u32 {
-        self.bot_clid.load(std::sync::atomic::Ordering::Relaxed)
+        u32::try_from(self.client.client_id()).unwrap_or(0)
+    }
+
+    /// 返回不可恢复断线（`will_reconnect == false`）的错误详情（若有）。
+    pub(crate) fn terminal_disconnect_error(&self) -> Option<tsclient_rs::Error> {
+        self.terminal_disconnect_error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TsEvent> {
@@ -392,47 +892,89 @@ impl TsAdapter {
     pub async fn poke(&self, clid: u32, msg: &str) -> Result<()> {
         tsclient_rs::poke(&self.client, checked_client_id(clid)?, msg)
             .await
-            .map_err(|e| anyhow!("poke failed: {e}"))
+            .map_err(|e| check_ts_error(e, "poke"))
     }
 
     pub async fn kick(&self, clid: u32, reason: &str) -> Result<()> {
-        tsclient_rs::clientKick(
+        tsclient_rs::client_kick(
             &self.client,
             checked_client_id(clid)?,
             tsclient_rs::KickReason::Server,
             reason,
         )
         .await
-        .map_err(|e| anyhow!("clientKick failed: {e}"))
+        .map_err(|e| check_ts_error(e, "client_kick"))
     }
 
     pub async fn ban(&self, clid: u32, time_secs: u64, reason: &str) -> Result<()> {
-        tsclient_rs::banClient(&self.client, checked_client_id(clid)?, time_secs, reason)
+        let options = build_ban_client_options(time_secs, reason)?;
+        let ban_ids = tsclient_rs::ban_client(&self.client, checked_client_id(clid)?, &options)
             .await
-            .map_err(|e| anyhow!("banClient failed: {e}"))
+            .map_err(|e| check_ts_error(e, "ban_client"))?;
+        if !ban_ids.is_empty() {
+            debug!(clid, ?ban_ids, "Created TeamSpeak ban rules");
+        }
+        Ok(())
     }
 
     pub async fn move_client(&self, clid: u32, channel_id: u32) -> Result<()> {
-        tsclient_rs::clientMove(
+        tsclient_rs::client_move(
             &self.client,
             checked_client_id(clid)?,
             u64::from(channel_id),
             "",
         )
         .await
-        .map_err(|e| anyhow!("clientMove failed: {e}"))
+        .map_err(|e| check_ts_error(e, "client_move"))
+    }
+
+    /// 从本地实时 ViewStore 读取指定 clid 的客户端快照（零 IO）；仅在视图处于 Live 时返回。
+    pub fn cached_client(&self, clid: u32) -> Option<tsclient_rs::ClientInfo> {
+        if self.client.view_status() != tsclient_rs::ViewStatus::Live {
+            return None;
+        }
+        let clid_i32 = i32::try_from(clid).ok()?;
+        self.client.client(clid_i32)
     }
 
     pub async fn list_channels(&self) -> Result<Vec<tsclient_rs::ChannelInfo>> {
-        tsclient_rs::listChannels(&self.client)
-            .await
-            .map_err(|e| check_ts_error(e, "listChannels"))
+        if self.client.view_status() == tsclient_rs::ViewStatus::Live {
+            return Ok(self.client.channels());
+        }
+        tsclient_rs::list_channels(
+            &self.client,
+            tsclient_rs::ChannelListOptions {
+                topic: true,
+                flags: true,
+                voice: true,
+                limits: true,
+                icon: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| check_ts_error(e, "list_channels"))
     }
 
     pub async fn list_clients(&self) -> Result<Vec<tsclient_rs::ClientInfo>> {
-        tsclient_rs::listClients(&self.client)
-            .await
-            .map_err(|e| check_ts_error(e, "listClients"))
+        if self.all_channels_subscribed.load(Ordering::Acquire)
+            && self.client.view_status() == tsclient_rs::ViewStatus::Live
+        {
+            return Ok(self.client.clients());
+        }
+        tsclient_rs::list_clients(
+            &self.client,
+            tsclient_rs::ClientListOptions {
+                uid: true,
+                away: true,
+                voice: true,
+                groups: true,
+                info: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| check_ts_error(e, "list_clients"))
     }
 
     /// 在线客户端摘要 JSON（LLM 上下文用）与调用者所在频道 ID（同一快照）。
@@ -444,7 +986,7 @@ impl TsAdapter {
                     clients.iter().map(format_client_summary).collect();
                 let caller_channel = clients
                     .iter()
-                    .find(|c| c.id as u32 == caller_clid)
+                    .find(|c| u32::try_from(c.id).ok() == Some(caller_clid))
                     .map(|c| c.channel_id)
                     .unwrap_or(0);
                 debug!("Fetched {} online clients for LLM context", clients.len());
@@ -464,14 +1006,26 @@ impl TsAdapter {
         &self,
         clid: u32,
     ) -> Result<std::collections::HashMap<String, String>> {
-        tsclient_rs::getClientInfo(&self.client, checked_client_id(clid)?)
+        tsclient_rs::get_client_info(&self.client, checked_client_id(clid)?)
             .await
-            .map_err(|e| anyhow!("getClientInfo failed: {e}"))
+            .map_err(|e| check_ts_error(e, "get_client_info"))
     }
 
-    pub async fn get_client_channel_group_id(&self, clid: u32) -> Result<u32> {
+    /// 优先从本地 ViewStore 零 IO 解析文本调用者鉴权信息；
+    /// 目标不在本地视图或缺少频道组/UID/服务器组时回退 `getClientInfo` RPC。
+    pub(crate) async fn resolve_text_caller_auth(
+        &self,
+        clid: u32,
+        expected_uid: &str,
+        event_groups: &[u32],
+    ) -> Result<CallerAuthSnapshot> {
+        if let Some(client) = self.cached_client(clid) {
+            if let Some(result) = caller_auth_from_view(&client, expected_uid) {
+                return result;
+            }
+        }
         let info = self.get_client_info(clid).await?;
-        parse_client_channel_group_id(&info)
+        caller_auth_from_clientinfo(&info, clid, expected_uid, event_groups)
     }
 
     /// 一次 clientinfo 同时取频道组与 UID：调用者的身份与频道组必须来自同一份快照，
@@ -485,8 +1039,7 @@ impl TsAdapter {
     }
 
     pub async fn quit(&self) -> Result<()> {
-        self.closing
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.closing.store(true, Ordering::Release);
         self.client
             .disconnect()
             .await
@@ -506,8 +1059,24 @@ pub struct TextMessageEvent {
     pub invoker_name: String,
     pub invoker_uid: String,
     pub invoker_id: u32,
-    pub invoker_groups: Vec<String>,
+    pub invoker_groups: Vec<u32>,
     pub message: String,
+}
+
+#[cfg(test)]
+pub(crate) fn test_client_info(
+    id: i32,
+    nickname: &str,
+    uid: Option<&str>,
+    channel_id: u64,
+) -> tsclient_rs::ClientInfo {
+    tsclient_rs::ClientInfo {
+        id,
+        nickname: nickname.to_string(),
+        uid: uid.map(str::to_string),
+        channel_id,
+        ..Default::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -520,10 +1089,18 @@ pub enum TextMessageTarget {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_client_summary, next_identity_level, parse_client_channel_group_id,
-        parse_client_uid, should_upgrade_identity, write_identity_file,
+        build_ban_client_options, caller_auth_from_clientinfo, caller_auth_from_view,
+        check_ts_error, checked_channel_group_id, claim_session_setup, convert_server_groups,
+        format_client_summary, handle_disconnected_event, handle_kicked_event,
+        is_connection_fatal_error, is_insufficient_permissions_error, is_permanent_ts_error,
+        next_identity_level, parse_client_channel_group_id, parse_client_uid,
+        should_upgrade_identity, spawn_session_setup_if_needed, target_channel_to_move,
+        test_client_info, write_identity_file, CallerAuthSnapshot, TsEvent,
     };
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{broadcast, watch};
     use uuid::Uuid;
 
     #[test]
@@ -572,17 +1149,13 @@ mod tests {
     #[test]
     fn format_client_summary_includes_all_status_fields() {
         let client = tsclient_rs::ClientInfo {
-            nickname: "Alice".to_string(),
-            uid: "alice_uid".to_string(),
-            server_groups: vec!["6".to_string()],
-            channel_id: 3,
-            r#type: 0,
-            id: 7,
+            server_groups: Some(vec![6]),
             away: Some(true),
             away_message: Some("brb".to_string()),
             input_muted: Some(true),
             output_muted: Some(false),
             channel_commander: Some(true),
+            ..test_client_info(7, "Alice", Some("alice_uid"), 3)
         };
 
         let summary = format_client_summary(&client);
@@ -596,17 +1169,8 @@ mod tests {
         assert_eq!(summary["channel_commander"], true);
 
         let default_client = tsclient_rs::ClientInfo {
-            nickname: "Bob".to_string(),
-            uid: "bob_uid".to_string(),
-            server_groups: vec![],
-            channel_id: 1,
-            r#type: 0,
-            id: 8,
-            away: None,
-            away_message: None,
-            input_muted: None,
-            output_muted: None,
-            channel_commander: None,
+            server_groups: Some(vec![]),
+            ..test_client_info(8, "Bob", Some("bob_uid"), 1)
         };
         let summary_def = format_client_summary(&default_client);
         assert_eq!(summary_def.get("away"), Some(&serde_json::Value::Null));
@@ -622,6 +1186,301 @@ mod tests {
         assert_eq!(
             summary_def.get("channel_commander"),
             Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn convert_server_groups_filters_out_of_range_ids() {
+        assert_eq!(convert_server_groups(None), Vec::<u32>::new());
+        assert_eq!(
+            convert_server_groups(Some(&[6, u64::from(u32::MAX) + 1, 9])),
+            vec![6, 9]
+        );
+    }
+
+    #[test]
+    fn checked_channel_group_id_rejects_overflow() {
+        assert_eq!(checked_channel_group_id(42).unwrap(), 42);
+        assert!(checked_channel_group_id(u64::from(u32::MAX) + 1).is_err());
+    }
+
+    #[test]
+    fn error_classifiers_recognize_permission_and_removed_errors() {
+        let insuff = tsclient_rs::Error::ServerError {
+            id: "2568".to_string(),
+            server_message: "insufficient client permissions".to_string(),
+            extra_message: None,
+        };
+        assert!(is_insufficient_permissions_error(&insuff));
+
+        let perm_generic = tsclient_rs::Error::ServerError {
+            id: "2572".to_string(),
+            server_message: "permissions".to_string(),
+            extra_message: None,
+        };
+        assert!(is_insufficient_permissions_error(&perm_generic));
+
+        let group_mod = tsclient_rs::Error::ServerError {
+            id: "2569".to_string(),
+            server_message: "insufficient group modify power".to_string(),
+            extra_message: None,
+        };
+        assert!(is_insufficient_permissions_error(&group_mod));
+
+        let other = tsclient_rs::Error::ServerError {
+            id: "512".to_string(),
+            server_message: "invalid clientID".to_string(),
+            extra_message: None,
+        };
+        assert!(!is_insufficient_permissions_error(&other));
+
+        let removed = tsclient_rs::Error::Removed(tsclient_rs::RemovedError::new(
+            6,
+            "spam".into(),
+            "Admin".into(),
+            Some(60_000),
+        ));
+        assert!(is_connection_fatal_error(&removed));
+        assert!(is_connection_fatal_error(&tsclient_rs::Error::NotConnected));
+        assert!(!is_connection_fatal_error(&insuff));
+        let wrapped = check_ts_error(removed, "list_clients");
+        assert!(wrapped.to_string().contains("list_clients failed"));
+        assert!(wrapped.to_string().contains("banned from server"));
+        assert!(is_permanent_ts_error(&wrapped));
+
+        let bad_pw = check_ts_error(
+            tsclient_rs::Error::ServerError {
+                id: "1028".to_string(),
+                server_message: "invalid server password".to_string(),
+                extra_message: None,
+            },
+            "tsclient connect",
+        );
+        assert!(is_permanent_ts_error(&bad_pw));
+
+        let invalid_addr = check_ts_error(
+            tsclient_rs::Error::InvalidAddress(tsclient_rs::InvalidAddressError::new(
+                "127.0.0.1:0",
+                "invalid port",
+            )),
+            "tsclient connect",
+        );
+        assert!(is_permanent_ts_error(&invalid_addr));
+
+        let transient = check_ts_error(tsclient_rs::Error::ConnectionTimeout, "tsclient connect");
+        assert!(!is_permanent_ts_error(&transient));
+
+        let server_stopped = check_ts_error(
+            tsclient_rs::Error::Removed(tsclient_rs::RemovedError::new(
+                7,
+                "server stopped".into(),
+                String::new(),
+                None,
+            )),
+            "tsclient connect",
+        );
+        assert!(!is_permanent_ts_error(&server_stopped));
+    }
+
+    #[test]
+    fn ban_client_options_converts_seconds_and_rejects_overflow() {
+        let perm = build_ban_client_options(0, "").unwrap();
+        assert_eq!(perm.duration_ms, None);
+        assert_eq!(perm.reason, None);
+
+        let timed = build_ban_client_options(30, "spam").unwrap();
+        assert_eq!(timed.duration_ms, Some(30_000));
+        assert_eq!(timed.reason.as_deref(), Some("spam"));
+
+        assert!(build_ban_client_options(u64::MAX, "overflow").is_err());
+    }
+
+    #[test]
+    fn target_channel_to_move_skips_when_already_in_target_or_invalid() {
+        assert_eq!(target_channel_to_move("", Some(1)), None);
+        assert_eq!(target_channel_to_move("not-a-number", Some(1)), None);
+        assert_eq!(target_channel_to_move("42", Some(42)), None);
+        assert_eq!(target_channel_to_move(" 42 ", Some(1)), Some(42));
+        assert_eq!(target_channel_to_move("42", None), Some(42));
+    }
+
+    #[test]
+    fn kicked_event_only_logs_and_defers_disconnect_to_terminal_disconnected_event() {
+        for reason_id in [4, 5, 6] {
+            let ev = tsclient_rs::KickedEvent {
+                reason_id,
+                reason_msg: "bye".to_string(),
+                invoker_id: 1,
+                invoker_name: "Admin".to_string(),
+                invoker_uid: "admin-uid".to_string(),
+                ban_duration_ms: (reason_id == 6).then_some(60_000),
+            };
+            handle_kicked_event(&ev);
+        }
+    }
+
+    #[test]
+    fn disconnected_event_splits_will_reconnect_and_terminal_disconnect() {
+        let (tx, mut rx) = broadcast::channel::<TsEvent>(4);
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let closing = AtomicBool::new(false);
+        let all_channels_subscribed = AtomicBool::new(true);
+        let terminal_error = Mutex::new(None);
+
+        // will_reconnect == true：重置 all_channels_subscribed，但不广播断线也不置位 disconnect_tx
+        let transient = tsclient_rs::DisconnectedEvent {
+            error: Some(tsclient_rs::Error::ConnectionTimeout),
+            will_reconnect: true,
+        };
+        handle_disconnected_event(
+            &transient,
+            &closing,
+            &all_channels_subscribed,
+            &terminal_error,
+            &tx,
+            &disconnect_tx,
+        );
+        assert!(!all_channels_subscribed.load(Ordering::Acquire));
+        assert!(!*disconnect_rx.borrow());
+        assert!(rx.try_recv().is_err());
+        assert!(terminal_error.lock().unwrap().is_none());
+
+        // will_reconnect == false：重置 all_channels_subscribed、记录终端错误并触发断线信号
+        all_channels_subscribed.store(true, Ordering::Release);
+        let terminal = tsclient_rs::DisconnectedEvent {
+            error: Some(tsclient_rs::Error::Removed(tsclient_rs::RemovedError::new(
+                6,
+                "spam".into(),
+                "Admin".into(),
+                Some(60_000),
+            ))),
+            will_reconnect: false,
+        };
+        handle_disconnected_event(
+            &terminal,
+            &closing,
+            &all_channels_subscribed,
+            &terminal_error,
+            &tx,
+            &disconnect_tx,
+        );
+        assert!(!all_channels_subscribed.load(Ordering::Acquire));
+        assert!(*disconnect_rx.borrow());
+        assert!(matches!(rx.try_recv(), Ok(TsEvent::Disconnected)));
+        assert!(matches!(
+            *terminal_error.lock().unwrap(),
+            Some(tsclient_rs::Error::Removed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_setup_runs_idempotently_once_per_incrementing_session() {
+        let last_setup_session = AtomicU64::new(0);
+        assert!(!claim_session_setup(&last_setup_session, 0));
+        // 首次建连占用 session=1
+        assert!(claim_session_setup(&last_setup_session, 1));
+        // 同 session 的重复 ViewReady 不再重复派发
+        assert!(!claim_session_setup(&last_setup_session, 1));
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen_sessions = Arc::new(Mutex::new(Vec::new()));
+
+        let spawn_for = |session: u64| {
+            let runs = Arc::clone(&runs);
+            let seen_sessions = Arc::clone(&seen_sessions);
+            spawn_session_setup_if_needed(session, &last_setup_session, move |s| async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                seen_sessions.lock().unwrap().push(s);
+            })
+        };
+
+        // session=1 重复回调：忽略
+        assert!(spawn_for(1).is_none());
+
+        // 原地重连进入 session=2：多次触发仅异步执行一次
+        let h2 = spawn_for(2).expect("session 2 must trigger async setup once");
+        assert!(spawn_for(2).is_none());
+        h2.await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // 再次重连进入 session=3：再次执行一次
+        let h3 = spawn_for(3).expect("session 3 must trigger async setup once");
+        h3.await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen_sessions.lock().unwrap(), vec![2, 3]);
+    }
+
+    #[test]
+    fn caller_auth_from_view_resolves_complete_snapshot_and_checks_uid() {
+        let complete = tsclient_rs::ClientInfo {
+            server_groups: Some(vec![6, 9]),
+            channel_group_id: Some(42),
+            ..test_client_info(7, "Alice", Some("alice-uid"), 3)
+        };
+        assert_eq!(
+            caller_auth_from_view(&complete, "alice-uid")
+                .expect("complete view entry should resolve")
+                .unwrap(),
+            CallerAuthSnapshot {
+                uid: "alice-uid".to_string(),
+                server_groups: vec![6, 9],
+                channel_group_id: 42,
+            }
+        );
+
+        assert!(caller_auth_from_view(&complete, "different-uid")
+            .expect("uid mismatch must fail fast")
+            .is_err());
+
+        let missing_cgid = tsclient_rs::ClientInfo {
+            server_groups: Some(vec![6]),
+            channel_group_id: None,
+            ..test_client_info(7, "Alice", Some("alice-uid"), 3)
+        };
+        assert!(caller_auth_from_view(&missing_cgid, "alice-uid").is_none());
+
+        let missing_groups = tsclient_rs::ClientInfo {
+            server_groups: None,
+            channel_group_id: Some(42),
+            ..test_client_info(7, "Alice", Some("alice-uid"), 3)
+        };
+        assert!(caller_auth_from_view(&missing_groups, "alice-uid").is_none());
+    }
+
+    #[test]
+    fn caller_auth_from_clientinfo_parses_groups_and_rejects_uid_mismatch() {
+        let info = HashMap::from([
+            (
+                "client_unique_identifier".to_string(),
+                "alice-uid".to_string(),
+            ),
+            ("client_channel_group_id".to_string(), "8".to_string()),
+            ("client_servergroups".to_string(), "6, 9".to_string()),
+        ]);
+        assert_eq!(
+            caller_auth_from_clientinfo(&info, 7, "alice-uid", &[]).unwrap(),
+            CallerAuthSnapshot {
+                uid: "alice-uid".to_string(),
+                server_groups: vec![6, 9],
+                channel_group_id: 8,
+            }
+        );
+        assert!(caller_auth_from_clientinfo(&info, 7, "other-uid", &[]).is_err());
+
+        let without_groups = HashMap::from([
+            (
+                "client_unique_identifier".to_string(),
+                "alice-uid".to_string(),
+            ),
+            ("client_channel_group_id".to_string(), "8".to_string()),
+        ]);
+        assert_eq!(
+            caller_auth_from_clientinfo(&without_groups, 7, "alice-uid", &[6]).unwrap(),
+            CallerAuthSnapshot {
+                uid: "alice-uid".to_string(),
+                server_groups: vec![6],
+                channel_group_id: 8,
+            }
         );
     }
 

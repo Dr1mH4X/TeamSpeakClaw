@@ -9,9 +9,9 @@ pub async fn send_text_message(
     msg: &str,
 ) -> anyhow::Result<()> {
     for chunk in split_message(msg, MAX_MESSAGE_BYTES) {
-        tsclient_rs::sendTextMessage(client, target_mode as i32, target as u64, &chunk)
+        tsclient_rs::send_text_message(client, target_mode as i32, target as u64, &chunk)
             .await
-            .map_err(|e| anyhow::anyhow!("sendTextMessage failed: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("send_text_message failed: {e}"))?;
     }
     Ok(())
 }
