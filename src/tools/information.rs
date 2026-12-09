@@ -48,7 +48,7 @@ pub(crate) fn merge_client_status_from_snapshot(
 
     let Some(client) = clients
         .iter()
-        .find(|c| u32::try_from(c.id).ok() == Some(clid) && c.uid == expected_uid)
+        .find(|c| u32::try_from(c.id).ok() == Some(clid) && c.uid.as_deref() == Some(expected_uid))
     else {
         return;
     };
@@ -180,21 +180,17 @@ impl Tool for GetClientInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::headless::test_client_info;
 
     #[test]
     fn format_client_status_summary_formats_active_when_all_flags_clear() {
         let client = tsclient_rs::ClientInfo {
-            nickname: "Bob".to_string(),
-            uid: "bob_uid".to_string(),
-            server_groups: vec![],
-            channel_id: 1,
-            r#type: 0,
-            id: 8,
+            server_groups: Some(vec![]),
             away: Some(false),
-            away_message: None,
             input_muted: Some(false),
             output_muted: Some(false),
             channel_commander: Some(false),
+            ..test_client_info(8, "Bob", Some("bob_uid"), 1)
         };
         assert_eq!(format_client_status_summary(&client), "active");
     }
@@ -202,17 +198,13 @@ mod tests {
     #[test]
     fn format_client_status_summary_formats_multiple_flags_without_away_message() {
         let client = tsclient_rs::ClientInfo {
-            nickname: "Alice".to_string(),
-            uid: "alice_uid".to_string(),
-            server_groups: vec!["6".to_string()],
-            channel_id: 3,
-            r#type: 0,
-            id: 7,
+            server_groups: Some(vec![6]),
             away: Some(true),
             away_message: Some("eating".to_string()),
             input_muted: Some(true),
             output_muted: Some(true),
             channel_commander: Some(true),
+            ..test_client_info(7, "Alice", Some("alice_uid"), 3)
         };
         assert_eq!(
             format_client_status_summary(&client),
@@ -223,17 +215,13 @@ mod tests {
     #[test]
     fn format_client_status_summary_returns_unknown_when_flags_omitted() {
         let unknown_client = tsclient_rs::ClientInfo {
-            nickname: "Charlie".to_string(),
-            uid: "charlie_uid".to_string(),
-            server_groups: vec![],
-            channel_id: 1,
-            r#type: 0,
-            id: 9,
+            server_groups: Some(vec![]),
             away: None,
             away_message: Some("secret".to_string()),
             input_muted: Some(false),
             output_muted: None,
             channel_commander: Some(false),
+            ..test_client_info(9, "Charlie", Some("charlie_uid"), 1)
         };
         assert_eq!(format_client_status_summary(&unknown_client), "unknown");
     }
@@ -241,17 +229,13 @@ mod tests {
     #[test]
     fn merge_client_status_requires_matching_uid_and_strips_away_message() {
         let snapshot = vec![tsclient_rs::ClientInfo {
-            nickname: "Alice".to_string(),
-            uid: "alice_uid".to_string(),
-            server_groups: vec![],
-            channel_id: 3,
-            r#type: 0,
-            id: 7,
+            server_groups: Some(vec![]),
             away: Some(true),
             away_message: Some("private note".to_string()),
             input_muted: Some(false),
             output_muted: None,
             channel_commander: Some(true),
+            ..test_client_info(7, "Alice", Some("alice_uid"), 3)
         }];
 
         // UID 不匹配时不合并状态，但始终剔除 client_away_message

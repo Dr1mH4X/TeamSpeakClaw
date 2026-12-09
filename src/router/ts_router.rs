@@ -1,6 +1,6 @@
 use crate::adapter::headless::{
-    parse_server_groups, should_route_text_through_bridge, voice_features_enabled,
-    MainSubscriptions, TextMessageEvent, TsAdapter, TsEvent,
+    should_route_text_through_bridge, voice_features_enabled, MainSubscriptions, TextMessageEvent,
+    TsAdapter, TsEvent,
 };
 use crate::adapter::lifecycle::BridgeReadiness;
 use crate::adapter::napcat::NapCatAdapter;
@@ -181,15 +181,14 @@ impl EventRouter {
             "Message received"
         );
 
-        let groups = parse_server_groups(&event.invoker_groups);
-        // 频道组与真实 UID 出自同一次 clientinfo 查询：会话与历史键要用解析出的 UID，
-        // 事件不带 UID 时才退到准入键（clid 复用不能把两任占用者写进同一份历史）
-        let (channel_group_id, resolved_uid) = match self
+        // 优先从实时 ViewStore 零 IO 读取 uid / server_groups / channel_group_id；
+        // 目标不在本地视图或缺少字段时回退到 getClientInfo RPC，会话与历史键用解析出的真实 UID。
+        let auth = match self
             .adapter
-            .get_client_channel_group_and_uid(event.invoker_id)
+            .resolve_text_caller_auth(event.invoker_id, &event.invoker_uid, &event.invoker_groups)
             .await
         {
-            Ok(identity) => identity,
+            Ok(auth) => auth,
             Err(error) => {
                 error!(
                     clid = event.invoker_id,
@@ -199,6 +198,9 @@ impl EventRouter {
                 return;
             }
         };
+        let groups = auth.server_groups;
+        let channel_group_id = auth.channel_group_id;
+        let resolved_uid = auth.uid;
 
         let source = SessionSource::TeamSpeak {
             uid: ts_caller_session_uid(
@@ -225,10 +227,13 @@ impl EventRouter {
                 &self.config.voice_replay.direct_commands,
             ) {
                 let ack = self.run_voice_replay_direct(command, &groups, channel_group_id);
-                let _ = self
+                if let Err(error) = self
                     .adapter
                     .send_text_message(reply_mode, reply_target, &ack)
-                    .await;
+                    .await
+                {
+                    warn!(error = %error, "TS voice replay ack delivery failed");
+                }
                 if let Some(activity) = session.activity_handle() {
                     activity.completed("replayed");
                 }

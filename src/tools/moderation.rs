@@ -21,12 +21,7 @@ async fn validate_target(ctx: &UnifiedExecutionContext, clid: u32) -> Result<()>
     }
 
     let ts_adapter = unified_ts_adapter(ctx)?;
-    let clients = ts_adapter.list_clients().await?;
-    let target = clients
-        .iter()
-        .find(|c| u32::try_from(c.id).ok() == Some(clid))
-        .ok_or_else(|| anyhow::anyhow!("Client {} is not online or does not exist", clid))?;
-    let target_groups = crate::adapter::headless::parse_server_groups(&target.server_groups);
+    let target_groups = ts_adapter.resolve_target_server_groups(clid).await?;
 
     if !ctx.gate.can_target(
         &ctx.caller_groups,

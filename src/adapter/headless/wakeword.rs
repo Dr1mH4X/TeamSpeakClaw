@@ -509,6 +509,12 @@ impl WakewordGate {
         }
     }
 
+    /// 会话重建（SDK 原地重连）时清空上一 session 按 clid 索引的唤醒推理实例与窗口状态。
+    pub fn reset_session(&mut self) {
+        self.models.clear();
+        self.states.clear();
+    }
+
     fn evict_idle(&mut self, now: Instant) {
         let idle_evict_after = self.idle_evict_after;
         self.states

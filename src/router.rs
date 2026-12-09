@@ -159,7 +159,10 @@ async fn describe_bot(adapter: &TsAdapter, bot_clid: u32, napcat_enabled: bool) 
 
     match adapter.list_clients().await {
         Ok(clients) => {
-            if let Some(bot) = clients.iter().find(|client| client.id as u32 == bot_clid) {
+            if let Some(bot) = clients
+                .iter()
+                .find(|client| u32::try_from(client.id).ok() == Some(bot_clid))
+            {
                 format!(
                     "Bot ready: {}({})[{}]. Listening for {event_sources} events.",
                     bot.nickname, bot.id, bot.channel_id

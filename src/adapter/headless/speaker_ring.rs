@@ -391,6 +391,13 @@ impl SpeakerRings {
         }
     }
 
+    /// 会话重建（SDK 原地重连）时清空上一 session 的说话人轨道与抖动解码状态，
+    /// 防止重连后 `clid` 复用或语音序号回绕混入旧会话残留。
+    pub fn reset_session(&self) {
+        let mut inner = self.inner.lock().expect("speaker rings poisoned");
+        inner.tracks.clear();
+    }
+
     #[cfg(test)]
     fn segment_count(&self, clid: u32) -> usize {
         let inner = self.inner.lock().expect("speaker rings poisoned");
@@ -942,5 +949,16 @@ mod tests {
         let after_ms = stereo_48k_duration(last.samples.len()).as_millis() as u64;
         // 驱逐不清 last_frame_at：同 run 续帧并入末段
         assert!(after_ms > before_ms);
+    }
+
+    #[test]
+    fn reset_session_clears_previous_session_tracks_and_decoders() {
+        let rings = SpeakerRings::new(Duration::from_secs(30));
+        rings.append_pcm(7, "alice", pcm_ms(20), Instant::now());
+        assert_eq!(rings.stats().len(), 1);
+
+        rings.reset_session();
+        assert!(rings.stats().is_empty());
+        assert_eq!(rings.segment_count(7), 0);
     }
 }

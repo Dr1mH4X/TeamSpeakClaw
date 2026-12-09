@@ -1810,6 +1810,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4070,9 +4080,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsclient-rs"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "768d8482f2c8f03dccde2d28791d2efeb6c392f12aea198e4a5d6c871cf3f213"
+checksum = "30db7f5529df0b7100588ff3d83816201cfa6093f52733a9989f1584b05169e0"
 dependencies = [
  "aes",
  "async-trait",
@@ -4087,6 +4097,7 @@ dependencies = [
  "hickory-resolver",
  "hkdf",
  "hmac",
+ "md-5",
  "num-bigint",
  "p256",
  "rand 0.8.8",
