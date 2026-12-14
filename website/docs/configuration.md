@@ -95,6 +95,17 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 
 `musicbot_name`：音乐机器人在 TeamSpeak 里的昵称（按子串匹配）。该机器人的**语音不会**用于 STT，语音回放也**不会录制**它的音频；若在 `!replay` 中点到该昵称，机器人会提示未录制。
 
+使用 `tsbot_backend` 连接 [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot)（推荐 v1.4+）的示例配置：
+
+```toml
+[music_backend]
+backend = "tsbot_backend"
+base_url = "http://127.0.0.1:8009"
+musicbot_name = "TSBot"
+```
+
+`base_url` 填写 NeteaseTSBot 后端 HTTP 服务地址（或反代后的 `/api` 前缀）。多音源搜索与入队（网易云、QQ 音乐、酷狗、B 站、Jellyfin、yt-dlp、直链电台、本地音频）、分享短链与 Spotify 桥接及已存队列等能力以 NeteaseTSBot Web 设置中实际开启的开关为准；若在 NeteaseTSBot 开启了 `audio_fx_admin_only`，则 `fx` 仅支持查询当前音效，修改音效会返回 401。完整动作列表见 [usage.md](usage.md)。
+
 ### 回复模式
 
 `default_reply_mode` 仅当触发消息来自频道或服务器广播时生效：
