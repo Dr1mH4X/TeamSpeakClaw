@@ -136,15 +136,23 @@ TeamSpeakClaw 支持三种音乐后端：
 
 | 支持的动作 | 说明 |
 |---|---|
-| `play` / `pause` / `next` / `previous` / `skip` | 播放控制 |
+| `status` / `features` | 查询当前播放状态与已启用音源/功能 |
+| `play` / `pause` / `stop` / `next` / `previous` / `skip` | 播放控制 |
 | `seek` | 跳转到指定时间（秒） |
-| `search` | 搜索歌曲 |
-| `queue_netease` | 网易云音乐入队 |
-| `queue_qqmusic` | QQ 音乐入队 |
-| `repeat` | 循环模式（none/all/one） |
-| `shuffle` | 随机播放开关 |
+| `search` | 多源搜索（支持 `netease`/`qqmusic`/`bilibili`/`kugou`/`jellyfin`/`ytdlp`/`local`） |
+| `queue_netease` / `queue_qqmusic` | 网易云音乐（多档音质）与 QQ 音乐（`m4a`/`128`/`320`）入队 |
+| `queue_bilibili` / `queue_bilibili_collection` | B 站单视频（支持多 P 批量入队）与收藏夹/合集入队 |
+| `queue_kugou` / `queue_jellyfin` | 酷狗音乐与 Jellyfin 私有音乐库入队 |
+| `queue_ytdlp` / `queue_url` / `queue_local` | `yt-dlp` 通用链接/歌单、直链电台与本地音频库入队 |
+| `resolve_share` | 解析并可选直接入队各平台分享短链、歌单链接及 Spotify 桥接链接 |
+| `queue_list` / `queue_play` / `queue_remove` / `queue_clear` | 查看、切播、移除或清空播放队列 |
+| `queue_deduplicate` / `queue_shuffle_order` | 队列一键去重与打乱顺序 |
+| `saved_queues` / `save_queue` / `load_saved_queue` / `delete_saved_queue` | 已存队列清单的查询、保存、加载与删除 |
+| `history` / `history_stats` / `replay_history` / `lyrics` | 播放历史、听歌统计、历史重播与歌词查询 |
+| `repeat` / `shuffle` | 循环模式（`none`/`once`/`all`/`one`）与随机播放开关 |
 | `volume` | 音量百分比（0-200） |
-| `fx` | 音效设置（pan/width/swap/bass/reverb） |
+| `fx` | 查询或设置输出音效（`pan`/`width`/`swap`/`bass`/`reverb` 与一键预设 `fx_preset`） |
+| `sleep_timer` | 查询、设置或取消睡眠定时器（`off`/`after_track`/`minutes`） |
 
 ### 管理功能
 
