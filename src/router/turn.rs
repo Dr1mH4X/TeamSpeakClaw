@@ -12,7 +12,7 @@ use crate::llm::context::{
 use crate::llm::provider::LlmFailure;
 use crate::llm::tool_loop::ToolLoopError;
 use crate::llm::{LlmEngine, StreamCallbacks, ToolCall, ToolExecutor};
-use crate::tools::{ToolRegistry, UnifiedExecutionContext};
+use crate::tools::{ToolRegistry, TurnToolState, UnifiedExecutionContext};
 use crate::ui::{Activity, ActivityGuard, ActivityLabel, Ui};
 
 /// clid 回退键：clid 会被复用，只在拿不到真实 UID 时使用
@@ -169,12 +169,12 @@ impl TurnRequest<'_> {
             Ok(system_prompt) => system_prompt,
             Err(error) => return Err(self.fail_with_notice(sink, error, activity.as_ref()).await),
         };
-        let tools = self.registry.to_tool_schemas(self.allowed_tools);
         let executor = TurnExecutor {
             registry: self.registry,
             allowed_tools: self.allowed_tools,
             build_exec_ctx,
             activity: activity.clone(),
+            tool_state: TurnToolState::default(),
         };
         let mut retries = 0usize;
         // 收缩在重试前落到存储历史上；重试被取消时用这份快照放回
@@ -183,13 +183,7 @@ impl TurnRequest<'_> {
             let mut messages = self.messages(&system_prompt);
             match self
                 .llm
-                .run_tool_loop(
-                    &mut messages,
-                    &tools,
-                    &executor,
-                    self.callbacks,
-                    self.cancel,
-                )
+                .run_tool_loop(&mut messages, &executor, self.callbacks, self.cancel)
                 .await
             {
                 Err(error)
@@ -309,12 +303,13 @@ impl TurnRequest<'_> {
     }
 }
 
-/// 工具循环执行器：调用点注入 UnifiedExecutionContext 构造闭包
+/// 工具循环执行器：调用点注入 UnifiedExecutionContext 构造闭包，并持有本回合按需工具状态
 struct TurnExecutor<'a, F> {
     registry: &'a ToolRegistry,
     allowed_tools: &'a [String],
     build_exec_ctx: F,
     activity: Option<Activity>,
+    tool_state: TurnToolState,
 }
 
 #[async_trait]
@@ -322,6 +317,11 @@ impl<F> ToolExecutor for TurnExecutor<'_, F>
 where
     F: Fn() -> UnifiedExecutionContext + Send + Sync,
 {
+    fn tool_schemas(&self) -> Vec<Value> {
+        self.registry
+            .to_tool_schemas_for_turn(self.allowed_tools, &self.tool_state)
+    }
+
     async fn execute(&self, call: &ToolCall) -> String {
         let started = Instant::now();
         if let Some(activity) = &self.activity {
@@ -329,7 +329,12 @@ where
         }
         let result = self
             .registry
-            .execute_tool(call, (self.build_exec_ctx)(), self.allowed_tools)
+            .execute_tool_in_turn(
+                call,
+                (self.build_exec_ctx)(),
+                self.allowed_tools,
+                &self.tool_state,
+            )
             .await;
         if let Some(activity) = &self.activity {
             activity.tool_end(&call.name, started.elapsed());
@@ -1285,5 +1290,181 @@ mod tests {
         assert_eq!(provider.calls(), 2);
         assert_eq!(sink.sent(), vec![PAYLOAD_FAILURE_TEXT.to_string()]);
         assert_eq!(llm.stored_history(&source).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn per_turn_music_module_loading_is_visible_next_step_and_resets_next_turn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 本地 mock NeteaseTSBot HTTP 服务：响应 GET /queue
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"[{"id":7,"title":"Test Song"}]"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        struct ScriptedToolProvider {
+            seen_tools: Mutex<Vec<Vec<String>>>,
+            seen_tool_results: Mutex<Vec<String>>,
+            step: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LlmProvider for Arc<ScriptedToolProvider> {
+            async fn chat_completion_stream(
+                &self,
+                messages: Vec<Value>,
+                tools: Vec<Value>,
+            ) -> anyhow::Result<BoxStream<'static, anyhow::Result<LlmStreamEvent>>> {
+                let tool_names: Vec<String> = tools
+                    .iter()
+                    .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+                    .collect();
+                self.seen_tools.lock().unwrap().push(tool_names);
+                if let Some(last) = messages.last() {
+                    if last["role"] == "tool" {
+                        self.seen_tool_results
+                            .lock()
+                            .unwrap()
+                            .push(last["content"].as_str().unwrap_or("").to_string());
+                    }
+                }
+                let step = self.step.fetch_add(1, Ordering::SeqCst);
+                let events = match step {
+                    // 回合 1 第 1 步：加载 music_queue
+                    0 => vec![Ok(LlmStreamEvent::Done {
+                        finish_reason: "tool_calls".to_string(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-1".to_string(),
+                            name: "music_control".to_string(),
+                            arguments: serde_json::json!({
+                                "action": "load_modules",
+                                "modules": ["music_queue"]
+                            }),
+                        }],
+                    })],
+                    // 回合 1 第 2 步：调用新出现的 music_queue
+                    1 => vec![Ok(LlmStreamEvent::Done {
+                        finish_reason: "tool_calls".to_string(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-2".to_string(),
+                            name: "music_queue".to_string(),
+                            arguments: serde_json::json!({"action": "queue_list"}),
+                        }],
+                    })],
+                    // 回合 1 第 3 步：完成回复
+                    2 => vec![
+                        Ok(LlmStreamEvent::Token("queue has Test Song".to_string())),
+                        Ok(LlmStreamEvent::Done {
+                            finish_reason: "stop".to_string(),
+                            tool_calls: Vec::new(),
+                        }),
+                    ],
+                    // 回合 2 第 1 步：新回合，验证已恢复精简常驻前缀
+                    _ => vec![
+                        Ok(LlmStreamEvent::Token("fresh turn".to_string())),
+                        Ok(LlmStreamEvent::Done {
+                            finish_reason: "stop".to_string(),
+                            tool_calls: Vec::new(),
+                        }),
+                    ],
+                };
+                Ok(Box::pin(stream::iter(events)))
+            }
+        }
+
+        let provider = Arc::new(ScriptedToolProvider {
+            seen_tools: Mutex::new(Vec::new()),
+            seen_tool_results: Mutex::new(Vec::new()),
+            step: AtomicUsize::new(0),
+        });
+        let llm = LlmEngine::with_provider(Box::new(provider.clone()), 8);
+        let config = Arc::new(crate::config::AppConfig {
+            music_backend: Some(crate::config::MusicBackendConfig {
+                backend: "tsbot_backend".to_string(),
+                base_url: format!("http://{addr}"),
+                musicbot_name: "TSBot".to_string(),
+            }),
+            ..crate::config::AppConfig::default()
+        });
+        let registry =
+            ToolRegistry::with_defaults(config.clone(), crate::tools::VoiceAudioHandles::default());
+        let source = SessionSource::TeamSpeak {
+            uid: "music-turn-test".to_string(),
+        };
+        let allowed = vec!["music_control".to_string(), "web_search".to_string()];
+        let sink = RecordingSink::new();
+        let cancel = CancellationToken::new();
+
+        for prompt in ["show queue", "hi again"] {
+            let permit = TurnPermit::reserve(&llm).unwrap();
+            let ticket = llm.enqueue_turn_ticket(&source);
+            let session = permit.acquire_session(&llm, &source, ticket).await;
+            let cfg = config.clone();
+            let run_result = TurnRequest {
+                llm: &llm,
+                registry: &registry,
+                source: &source,
+                user_ctx: "{}",
+                allowed_tools: &allowed,
+                input: TurnInput::Text(prompt),
+                callbacks: None,
+                cancel: &cancel,
+            }
+            .run(
+                session,
+                move || UnifiedExecutionContext {
+                    platform: crate::tools::Platform::TeamSpeak,
+                    ts_adapter: None,
+                    nc_adapter: None,
+                    caller_id: 1,
+                    caller_id_nc: 0,
+                    caller_name: "tester".to_string(),
+                    caller_groups: Vec::new(),
+                    caller_channel_group_id: 0,
+                    nc_group_id: None,
+                    gate: Arc::new(crate::permission::PermissionGate::new(
+                        crate::config::AclConfig::default(),
+                    )),
+                    config: cfg.clone(),
+                },
+                &sink,
+            )
+            .await;
+            assert!(run_result.is_ok());
+        }
+        server.await.unwrap();
+
+        let seen_tools = provider.seen_tools.lock().unwrap().clone();
+        assert_eq!(seen_tools.len(), 4);
+        // 回合 1 第 1 步：仅有初始工具
+        assert_eq!(seen_tools[0], vec!["music_control", "web_search"]);
+        // 回合 1 第 2 步：music_queue 追加在初始工具末尾，前缀不变
+        assert_eq!(
+            seen_tools[1],
+            vec!["music_control", "web_search", "music_queue"]
+        );
+        // 回合 1 第 3 步：同回合保持已加载状态
+        assert_eq!(
+            seen_tools[2],
+            vec!["music_control", "web_search", "music_queue"]
+        );
+        // 回合 2 第 1 步：新回合自动释放，恢复初始精简集合
+        assert_eq!(seen_tools[3], vec!["music_control", "web_search"]);
+
+        let tool_results = provider.seen_tool_results.lock().unwrap().clone();
+        assert_eq!(tool_results.len(), 2);
+        assert!(tool_results[1].contains("Test Song"), "{}", tool_results[1]);
+        assert_eq!(sink.sent(), vec!["queue has Test Song", "fresh turn"]);
     }
 }

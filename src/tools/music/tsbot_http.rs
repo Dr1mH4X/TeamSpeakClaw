@@ -1,13 +1,18 @@
 use crate::tools::http::shared_client;
+use crate::tools::truncate_with_suffix;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Component, Path};
 use url::Url;
 
-/// 音乐 HTTP 后端的请求总超时（秒）；涵盖 yt-dlp / 分享短链 / Spotify 桥接等上游解析耗时
-const TIMEOUT_SECS: u64 = 30;
+/// 常规播控、队列与查询请求的超时（秒）
+const DEFAULT_TIMEOUT_SECS: u64 = 15;
+/// yt-dlp、B站合集展开与分享链接解析等慢上游请求的超时（秒）
+const SLOW_TIMEOUT_SECS: u64 = 30;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_CHARS: usize = 2_000;
+const ERROR_BODY_TRUNCATED_SUFFIX: &str = " (error body truncated)";
 const DEFAULT_SEARCH_LIMIT: u64 = 20;
 const MAX_SEARCH_LIMIT: u64 = 50;
 const DEFAULT_QUEUE_LIST_LIMIT: usize = 50;
@@ -16,6 +21,7 @@ const MAX_LIST_ITEMS: u64 = 200;
 const MAX_HISTORY_STATS_DAYS: u64 = 3650;
 const MAX_SLEEP_TIMER_MINUTES: u64 = 720;
 
+#[cfg(test)]
 pub(crate) const SUPPORTED_ACTIONS: &[&str] = &[
     "status",
     "features",
@@ -417,29 +423,70 @@ enum TsBotCommand {
     },
 }
 
-pub(crate) struct HttpBackend {
+impl TsBotCommand {
+    /// 仅慢解析动作走 30s 超时，其余播控/队列/常规搜索走 15s，减少后端异常对会话锁与并发槽位的占用。
+    fn uses_slow_timeout(&self) -> bool {
+        match self {
+            Self::ResolveShare { .. }
+            | Self::QueueYtdlp(_)
+            | Self::QueueBilibiliCollection { .. } => true,
+            Self::Search(args) => args.source == Some(SearchSource::Ytdlp),
+            _ => false,
+        }
+    }
+}
+
+struct HttpBackend {
     base_url: String,
-    client: reqwest::Client,
+    default_client: reqwest::Client,
+    slow_client: reqwest::Client,
+}
+
+struct RequestClient<'a> {
+    base_url: &'a str,
+    client: &'a reqwest::Client,
 }
 
 impl HttpBackend {
-    pub(crate) fn new(base_url: &str) -> Self {
-        Self::with_client(base_url, shared_client(TIMEOUT_SECS))
+    fn new(base_url: &str) -> Self {
+        Self::with_clients(
+            base_url,
+            shared_client(DEFAULT_TIMEOUT_SECS),
+            shared_client(SLOW_TIMEOUT_SECS),
+        )
     }
 
-    fn with_client(base_url: &str, client: reqwest::Client) -> Self {
+    fn with_clients(
+        base_url: &str,
+        default_client: reqwest::Client,
+        slow_client: reqwest::Client,
+    ) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client,
+            default_client,
+            slow_client,
         }
     }
 
-    pub(crate) async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    fn request_client(&self, slow: bool) -> RequestClient<'_> {
+        RequestClient {
+            base_url: &self.base_url,
+            client: if slow {
+                &self.slow_client
+            } else {
+                &self.default_client
+            },
+        }
+    }
+}
+
+impl RequestClient<'_> {
+    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         Self::send(self.client.get(&url).query(query), path).await
     }
 
-    pub(crate) async fn post(&self, path: &str, body: Option<Value>) -> Result<Value> {
+    async fn post(&self, path: &str, body: Option<Value>) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         let req = self.client.post(&url);
         let req = if let Some(b) = body {
@@ -450,17 +497,17 @@ impl HttpBackend {
         Self::send(req, path).await
     }
 
-    pub(crate) async fn post_query(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    async fn post_query(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         Self::send(self.client.post(&url).query(query), path).await
     }
 
-    pub(crate) async fn put(&self, path: &str, body: Value) -> Result<Value> {
+    async fn put(&self, path: &str, body: Value) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         Self::send(self.client.put(&url).json(&body), path).await
     }
 
-    pub(crate) async fn delete(&self, path: &str) -> Result<Value> {
+    async fn delete(&self, path: &str) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         Self::send(self.client.delete(&url), path).await
     }
@@ -470,7 +517,14 @@ impl HttpBackend {
         let status = resp.status();
         let text = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
         if !status.is_success() {
-            return Err(anyhow::anyhow!("HTTP {} from {}: {}", status, path, text));
+            let excerpt =
+                truncate_with_suffix(&text, MAX_ERROR_BODY_CHARS, ERROR_BODY_TRUNCATED_SUFFIX);
+            return Err(anyhow::anyhow!(
+                "HTTP {} from {}: {}",
+                status,
+                path,
+                excerpt
+            ));
         }
         Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})))
     }
@@ -597,7 +651,7 @@ fn push_optional_str(body: &mut serde_json::Map<String, Value>, key: &str, val: 
     }
 }
 
-async fn execute_search(http: &HttpBackend, args: SearchArgs) -> Result<Value> {
+async fn execute_search(http: &RequestClient<'_>, args: SearchArgs) -> Result<Value> {
     let source = args.source.unwrap_or(SearchSource::Netease);
     let limit = validate_bounded(
         args.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
@@ -713,6 +767,7 @@ pub(crate) async fn execute(action: &str, args: &Value, base_url: &str) -> Resul
 
 async fn execute_with_backend(action: &str, args: &Value, http: &HttpBackend) -> Result<Value> {
     let cmd = parse_command(action, args)?;
+    let http = http.request_client(cmd.uses_slow_timeout());
     match cmd {
         TsBotCommand::Status => http.get("/voice/status", &[]).await,
         TsBotCommand::Features => http.get("/features", &[]).await,
@@ -731,7 +786,7 @@ async fn execute_with_backend(action: &str, args: &Value, http: &HttpBackend) ->
             http.post("/voice/seek", Some(json!({"time": t}))).await
         }
 
-        TsBotCommand::Search(args) => execute_search(http, *args).await,
+        TsBotCommand::Search(args) => execute_search(&http, *args).await,
 
         TsBotCommand::QueueNetease(args) => {
             let QueueNeteaseArgs {
@@ -1040,9 +1095,8 @@ async fn execute_with_backend(action: &str, args: &Value, http: &HttpBackend) ->
             let mut body = serde_json::Map::new();
             body.insert("name".to_string(), json!(require_non_empty(&name, "name")?));
             push_optional_str(&mut body, "description", description);
-            if let Some(v) = overwrite {
-                body.insert("overwrite".to_string(), json!(v));
-            }
+            // 安全默认：未显式传 overwrite 时显式发送 false，防止后端默认 true 静默覆盖已有歌单
+            body.insert("overwrite".to_string(), json!(overwrite.unwrap_or(false)));
             http.post("/saved-queues", Some(Value::Object(body))).await
         }
 
@@ -1288,7 +1342,7 @@ mod tests {
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap();
-        HttpBackend::with_client(base_url, client)
+        HttpBackend::with_clients(base_url, client.clone(), client)
     }
 
     async fn run_captured(action: &str, args: Value, response: Value) -> (Value, CapturedRequest) {
@@ -1705,7 +1759,7 @@ mod tests {
 
         let (_, req) = run_captured(
             "save_queue",
-            json!({"name": "raid-night", "description": "boss BGM", "overwrite": false}),
+            json!({"name": "raid-night", "description": "boss BGM"}),
             json!({"ok": true}),
         )
         .await;
@@ -1714,6 +1768,19 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&req.body).unwrap(),
             json!({"name": "raid-night", "description": "boss BGM", "overwrite": false})
+        );
+
+        let (_, req) = run_captured(
+            "save_queue",
+            json!({"name": "raid-night", "overwrite": true}),
+            json!({"ok": true}),
+        )
+        .await;
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, "/saved-queues");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req.body).unwrap(),
+            json!({"name": "raid-night", "overwrite": true})
         );
 
         let (_, req) = run_captured(
@@ -1885,5 +1952,159 @@ mod tests {
             "TsBotCommand size {} grew too large",
             std::mem::size_of::<TsBotCommand>()
         );
+    }
+
+    #[tokio::test]
+    async fn truncates_long_multibyte_non_success_error_body() {
+        let long_error = "错".repeat(MAX_ERROR_BODY_CHARS + 500);
+        let (base_url, rx, server) =
+            spawn_mock_server("500 Internal Server Error", long_error).await;
+        let http = test_backend(&base_url);
+        let err = execute_with_backend("status", &json!({}), &http)
+            .await
+            .unwrap_err();
+        rx.await.unwrap();
+        server.await.unwrap();
+
+        let msg = err.to_string();
+        assert!(msg.starts_with("HTTP 500 Internal Server Error from /voice/status: "));
+        assert!(msg.ends_with(ERROR_BODY_TRUNCATED_SUFFIX));
+        let body_part = msg
+            .strip_prefix("HTTP 500 Internal Server Error from /voice/status: ")
+            .unwrap();
+        assert!(
+            body_part.chars().count() <= MAX_ERROR_BODY_CHARS,
+            "error body excerpt was {} chars (cap {})",
+            body_part.chars().count(),
+            MAX_ERROR_BODY_CHARS
+        );
+        assert!(body_part.contains('错'));
+        assert!(body_part.contains('…'));
+    }
+
+    #[test]
+    fn command_timeout_tier_marks_only_slow_actions() {
+        let sample_args = |action: &str| -> Value {
+            match action {
+                "seek" => json!({"seek_time": 1.0}),
+                "search" => json!({"keywords": "abc"}),
+                "queue_netease" => json!({"song_id": "1", "title": "t"}),
+                "queue_qqmusic" => json!({"song_mid": "1", "title": "t"}),
+                "queue_bilibili" => json!({"video_id": "BV1", "title": "t"}),
+                "queue_bilibili_collection" | "queue_ytdlp" | "queue_url" => {
+                    json!({"url": "https://example.com/a"})
+                }
+                "queue_kugou" => json!({"song_id": "1"}),
+                "queue_jellyfin" => json!({"jellyfin_item_id": "1"}),
+                "queue_local" => json!({"path": "a.mp3"}),
+                "resolve_share" => json!({"text": "https://example.com/s"}),
+                "queue_play" | "queue_remove" | "lyrics" => json!({"queue_item_id": 1}),
+                "save_queue" => json!({"name": "fav"}),
+                "load_saved_queue" | "delete_saved_queue" => json!({"saved_queue_id": 1}),
+                "replay_history" => json!({"history_id": 1}),
+                "repeat" => json!({"repeat_mode": "none"}),
+                "shuffle" => json!({"shuffle_enabled": true}),
+                "volume" => json!({"volume_percent": 50}),
+                _ => json!({}),
+            }
+        };
+
+        for &action in SUPPORTED_ACTIONS {
+            let cmd = parse_command(action, &sample_args(action)).unwrap();
+            let expected_slow = matches!(
+                action,
+                "resolve_share" | "queue_ytdlp" | "queue_bilibili_collection"
+            );
+            assert_eq!(
+                cmd.uses_slow_timeout(),
+                expected_slow,
+                "unexpected timeout tier for action '{action}'"
+            );
+        }
+
+        for &source in SEARCH_SOURCES {
+            let args = if source == "local" {
+                json!({"source": source})
+            } else {
+                json!({"source": source, "keywords": "test"})
+            };
+            let cmd = parse_command("search", &args).unwrap();
+            assert_eq!(
+                cmd.uses_slow_timeout(),
+                source == "ytdlp",
+                "unexpected timeout tier for search(source='{source}')"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_and_default_actions_route_to_their_own_timeout_clients() {
+        async fn spawn_delayed_server(
+            delay: std::time::Duration,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(delay).await;
+                let body = r#"{"ok":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+            (format!("http://{addr}"), server)
+        }
+
+        let default_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(60))
+            .build()
+            .unwrap();
+        let slow_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        // 常规动作使用 default_client（60ms），在 180ms 延迟下超时
+        let (base_url, server) = spawn_delayed_server(std::time::Duration::from_millis(180)).await;
+        let http =
+            HttpBackend::with_clients(&base_url, default_client.clone(), slow_client.clone());
+        let fast_err = execute_with_backend("status", &json!({}), &http)
+            .await
+            .unwrap_err();
+        assert!(
+            fast_err
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected timeout on default client, got: {fast_err:#}"
+        );
+        let _ = server.await;
+
+        // 慢解析动作使用 slow_client（2s），在同一延迟下成功
+        for (action, args) in [
+            ("resolve_share", json!({"text": "https://example.com/s"})),
+            ("queue_ytdlp", json!({"url": "https://youtu.be/abc"})),
+            (
+                "queue_bilibili_collection",
+                json!({"url": "https://www.bilibili.com/medialist/detail/ml1"}),
+            ),
+            ("search", json!({"source": "ytdlp", "keywords": "test"})),
+        ] {
+            let (base_url, server) =
+                spawn_delayed_server(std::time::Duration::from_millis(180)).await;
+            let http =
+                HttpBackend::with_clients(&base_url, default_client.clone(), slow_client.clone());
+            let out = execute_with_backend(action, &args, &http)
+                .await
+                .unwrap_or_else(|e| panic!("slow action '{action}' should use slow_client: {e}"));
+            assert_eq!(out["ok"], true);
+            server.await.unwrap();
+        }
     }
 }

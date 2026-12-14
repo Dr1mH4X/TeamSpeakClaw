@@ -5,7 +5,7 @@
 ## 职责
 
 - 发起 `chat/completions` SSE 流式请求，累积可见文本增量与工具调用（忽略 `reasoning_content`），对空输出归类为 `LlmFailure::EmptyResponse`。
-- 驱动有界工具循环：校验单轮及累计调用上限与参数字节上限，将已发生工具执行后的模型失败包装为 `ToolLoopError::AfterToolExecution`。
+- 驱动有界工具循环：每轮迭代开始通过 `ToolExecutor::tool_schemas` 读取当前步骤的有效工具 schema，校验单轮及累计调用上限与参数字节上限，将已发生工具执行后的模型失败包装为 `ToolLoopError::AfterToolExecution`。
 - 维护存储历史与 `history_for_wire` 装配视图，提供可收缩拒绝时的历史裁剪快照与取消还原。
 
 ## 关键路径与序列
@@ -29,3 +29,4 @@
 - [体积重试的安全收缩与取消还原](../../.agents/notes/implemented/bug-fix/2026-10-15-payload-retry-recovery.md)
 - [模型调用失败按分类路由](../../.agents/notes/implemented/architecture/2026-10-15-llm-failure-taxonomy.md)
 - [LLM 回合骨架收敛为 `router/turn.rs` 单一归属](../../.agents/notes/implemented/architecture/2026-10-03-llm-turn-module.md)
+- [tsbot_backend 进阶音乐子工具的回合内按需加载与出站收敛](../../.agents/notes/implemented/architecture/2026-12-14-per-turn-on-demand-music-tools.md)

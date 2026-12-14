@@ -31,6 +31,9 @@ pub struct StreamCallbacks {
 
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
+    /// 返回当前步骤暴露给模型的工具 schema 列表；每轮循环开始前重新读取。
+    fn tool_schemas(&self) -> Vec<Value>;
+
     async fn execute(&self, call: &ToolCall) -> String;
 }
 
@@ -172,7 +175,6 @@ fn validate_tool_batch(
 
 pub async fn run_tool_loop(
     messages: &mut Vec<Value>,
-    tools: &[Value],
     provider: &dyn LlmProvider,
     executor: &dyn ToolExecutor,
     callbacks: Option<&StreamCallbacks>,
@@ -185,14 +187,16 @@ pub async fn run_tool_loop(
         if cancel.is_cancelled() {
             return Err(ToolLoopError::Cancelled);
         }
+        let tools = executor.tool_schemas();
         debug!(
-            "Tool loop turn {}/{} (messages: {})",
+            "Tool loop turn {}/{} (messages: {}, tools: {})",
             turn + 1,
             MAX_TOOL_LOOP_TURNS,
-            messages.len()
+            messages.len(),
+            tools.len()
         );
 
-        let acc = match accumulate_stream(messages, tools, provider, callbacks, cancel).await {
+        let acc = match accumulate_stream(messages, &tools, provider, callbacks, cancel).await {
             Err(ToolLoopError::Other(error)) if executed_tool_calls > 0 => {
                 return Err(ToolLoopError::AfterToolExecution(error));
             }
@@ -328,6 +332,10 @@ mod tests {
 
         #[async_trait]
         impl ToolExecutor for CancellingExecutor {
+            fn tool_schemas(&self) -> Vec<Value> {
+                Vec::new()
+            }
+
             async fn execute(&self, _call: &ToolCall) -> String {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.cancel.cancel();
@@ -343,7 +351,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             cancel: cancel.clone(),
         };
-        let error = run_tool_loop(&mut Vec::new(), &[], &provider, &executor, None, &cancel)
+        let error = run_tool_loop(&mut Vec::new(), &provider, &executor, None, &cancel)
             .await
             .unwrap_err();
 
@@ -354,6 +362,10 @@ mod tests {
 
     #[async_trait]
     impl ToolExecutor for CountingExecutor {
+        fn tool_schemas(&self) -> Vec<Value> {
+            Vec::new()
+        }
+
         async fn execute(&self, _call: &ToolCall) -> String {
             self.calls.fetch_add(1, Ordering::SeqCst);
             "ok".to_string()
@@ -372,7 +384,6 @@ mod tests {
 
         let error = run_tool_loop(
             &mut messages,
-            &[],
             &provider,
             &executor,
             None,
@@ -443,16 +454,9 @@ mod tests {
             canceller.cancel();
         });
 
-        let error = run_tool_loop(
-            &mut messages,
-            &[],
-            &EndlessProvider,
-            &executor,
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap_err();
+        let error = run_tool_loop(&mut messages, &EndlessProvider, &executor, None, &cancel)
+            .await
+            .unwrap_err();
 
         assert!(matches!(error, ToolLoopError::Cancelled));
         assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
@@ -473,7 +477,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        let error = run_tool_loop(&mut messages, &[], &provider, &executor, None, &cancel)
+        let error = run_tool_loop(&mut messages, &provider, &executor, None, &cancel)
             .await
             .unwrap_err();
 
@@ -526,7 +530,6 @@ mod tests {
 
         let error = run_tool_loop(
             &mut messages,
-            &[],
             &provider,
             &executor,
             None,
@@ -553,7 +556,6 @@ mod tests {
 
         let error = run_tool_loop(
             &mut messages,
-            &[],
             &provider,
             &executor,
             None,
@@ -580,7 +582,6 @@ mod tests {
 
         let error = run_tool_loop(
             &mut messages,
-            &[],
             &provider,
             &executor,
             None,
@@ -610,7 +611,6 @@ mod tests {
 
         let error = run_tool_loop(
             &mut messages,
-            &[],
             &provider,
             &executor,
             None,
@@ -664,6 +664,10 @@ mod tests {
 
         #[async_trait]
         impl ToolExecutor for RecordingExecutor {
+            fn tool_schemas(&self) -> Vec<Value> {
+                Vec::new()
+            }
+
             async fn execute(&self, call: &ToolCall) -> String {
                 self.events
                     .lock()
@@ -698,7 +702,6 @@ mod tests {
 
         run_tool_loop(
             &mut messages,
-            &[],
             &provider,
             &executor,
             Some(&callbacks),
@@ -712,6 +715,98 @@ mod tests {
             vec![
                 "start:web_search".to_string(),
                 "execute:web_search".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn refreshes_tool_schemas_on_each_loop_step() {
+        struct StepRecordingProvider {
+            seen_tool_names: Arc<Mutex<Vec<Vec<String>>>>,
+            step: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LlmProvider for StepRecordingProvider {
+            async fn chat_completion_stream(
+                &self,
+                _messages: Vec<Value>,
+                tools: Vec<Value>,
+            ) -> Result<BoxStream<'static, Result<LlmStreamEvent>>> {
+                let names: Vec<String> = tools
+                    .iter()
+                    .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+                    .collect();
+                self.seen_tool_names.lock().unwrap().push(names);
+                let step = self.step.fetch_add(1, Ordering::SeqCst);
+                let event = if step == 0 {
+                    LlmStreamEvent::Done {
+                        finish_reason: "tool_calls".to_string(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-load".to_string(),
+                            name: "music_control".to_string(),
+                            arguments: json!({"action": "load_modules", "modules": ["music_queue"]}),
+                        }],
+                    }
+                } else {
+                    LlmStreamEvent::Done {
+                        finish_reason: "stop".to_string(),
+                        tool_calls: Vec::new(),
+                    }
+                };
+                Ok(Box::pin(stream::iter([
+                    Ok(LlmStreamEvent::Token("ok".to_string())),
+                    Ok(event),
+                ])))
+            }
+        }
+
+        struct DynamicExecutor {
+            loaded: Mutex<bool>,
+        }
+
+        #[async_trait]
+        impl ToolExecutor for DynamicExecutor {
+            fn tool_schemas(&self) -> Vec<Value> {
+                let mut schemas =
+                    vec![json!({"type": "function", "function": {"name": "music_control"}})];
+                if *self.loaded.lock().unwrap() {
+                    schemas.push(json!({"type": "function", "function": {"name": "music_queue"}}));
+                }
+                schemas
+            }
+
+            async fn execute(&self, _call: &ToolCall) -> String {
+                *self.loaded.lock().unwrap() = true;
+                r#"{"ok":true}"#.to_string()
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = StepRecordingProvider {
+            seen_tool_names: seen.clone(),
+            step: AtomicUsize::new(0),
+        };
+        let executor = DynamicExecutor {
+            loaded: Mutex::new(false),
+        };
+        let mut messages = Vec::new();
+
+        let res = run_tool_loop(
+            &mut messages,
+            &provider,
+            &executor,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.content, "ok");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                vec!["music_control".to_string()],
+                vec!["music_control".to_string(), "music_queue".to_string()],
             ]
         );
     }

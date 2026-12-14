@@ -46,14 +46,12 @@ impl LlmEngine {
     pub async fn run_tool_loop(
         &self,
         messages: &mut Vec<Value>,
-        tools: &[Value],
         executor: &dyn ToolExecutor,
         callbacks: Option<&StreamCallbacks>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolLoopResult, ToolLoopError> {
         run_tool_loop(
             messages,
-            tools,
             self.provider.as_ref(),
             executor,
             callbacks,
