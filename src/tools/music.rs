@@ -169,7 +169,7 @@ fn tsbot_schema() -> Value {
             "page",
             json!({
                 "type": "integer",
-                "description": "1-based page number for 'search' action. Default 1.",
+                "description": "1-based page number for 'search' action (not supported when source='ytdlp'). Default 1.",
                 "minimum": 1
             }),
         ),
@@ -227,7 +227,7 @@ fn tsbot_schema() -> Value {
             "play_now",
             json!({
                 "type": "boolean",
-                "description": "If true, play immediately instead of appending to queue (used by queue_*, resolve_share, replay_history)."
+                "description": "If true, play immediately instead of appending to queue (used by queue_netease, queue_qqmusic, queue_bilibili, queue_kugou, queue_jellyfin, queue_ytdlp, queue_url, queue_local, resolve_share, replay_history)."
             }),
         ),
         (
@@ -396,7 +396,17 @@ fn tsbot_schema() -> Value {
             "limit",
             json!({
                 "type": "integer",
-                "description": "Result/item limit: 1-50 for 'search' (default 20), 1-200 for 'queue_list', 'history', 'queue_ytdlp', 'queue_local', or 'queue_bilibili_collection'.",
+                "description": "Search result limit for 'search' action.",
+                "minimum": 1,
+                "maximum": 50,
+                "default": 20
+            }),
+        ),
+        (
+            "max_items",
+            json!({
+                "type": "integer",
+                "description": "Maximum number of items (1-200) for 'queue_list', 'history', 'queue_ytdlp', 'queue_local', or 'queue_bilibili_collection'.",
                 "minimum": 1,
                 "maximum": 200
             }),

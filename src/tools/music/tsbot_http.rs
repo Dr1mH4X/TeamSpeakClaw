@@ -1,15 +1,18 @@
 use crate::tools::http::shared_client;
 use anyhow::Result;
+use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::{Component, Path};
 use url::Url;
 
 /// 音乐 HTTP 后端的请求总超时（秒）；涵盖 yt-dlp / 分享短链 / Spotify 桥接等上游解析耗时
 const TIMEOUT_SECS: u64 = 30;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT: u64 = 20;
 const MAX_SEARCH_LIMIT: u64 = 50;
 const DEFAULT_QUEUE_LIST_LIMIT: usize = 50;
 const DEFAULT_HISTORY_LIMIT: usize = 20;
-const MAX_LIST_LIMIT: u64 = 200;
+const MAX_LIST_ITEMS: u64 = 200;
 const MAX_HISTORY_STATS_DAYS: u64 = 3650;
 const MAX_SLEEP_TIMER_MINUTES: u64 = 720;
 
@@ -82,9 +85,11 @@ pub(crate) const SLEEP_TIMER_MODES: &[&str] = &["off", "after_track", "minutes"]
 
 pub(crate) const SAVED_QUEUE_LOAD_MODES: &[&str] = &["replace", "append"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum SearchSource {
     Netease,
+    #[serde(rename = "qqmusic")]
     QqMusic,
     Bilibili,
     Kugou,
@@ -93,26 +98,8 @@ enum SearchSource {
     Local,
 }
 
-impl SearchSource {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "netease" => Ok(Self::Netease),
-            "qqmusic" => Ok(Self::QqMusic),
-            "bilibili" => Ok(Self::Bilibili),
-            "kugou" => Ok(Self::Kugou),
-            "jellyfin" => Ok(Self::Jellyfin),
-            "ytdlp" => Ok(Self::Ytdlp),
-            "local" => Ok(Self::Local),
-            other => Err(anyhow::anyhow!(
-                "source '{}' is unsupported, expected one of: {}",
-                other,
-                SEARCH_SOURCES.join(", ")
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum RepeatMode {
     None,
     Once,
@@ -121,20 +108,6 @@ enum RepeatMode {
 }
 
 impl RepeatMode {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "none" => Ok(Self::None),
-            "once" => Ok(Self::Once),
-            "all" => Ok(Self::All),
-            "one" => Ok(Self::One),
-            other => Err(anyhow::anyhow!(
-                "repeat_mode '{}' is unsupported, expected one of: {}",
-                other,
-                REPEAT_MODES.join(", ")
-            )),
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -145,7 +118,8 @@ impl RepeatMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum NeteaseLevel {
     Auto,
     Standard,
@@ -160,26 +134,6 @@ enum NeteaseLevel {
 }
 
 impl NeteaseLevel {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "auto" => Ok(Self::Auto),
-            "standard" => Ok(Self::Standard),
-            "higher" => Ok(Self::Higher),
-            "exhigh" => Ok(Self::Exhigh),
-            "lossless" => Ok(Self::Lossless),
-            "hires" => Ok(Self::Hires),
-            "jyeffect" => Ok(Self::Jyeffect),
-            "sky" => Ok(Self::Sky),
-            "dolby" => Ok(Self::Dolby),
-            "jymaster" => Ok(Self::Jymaster),
-            other => Err(anyhow::anyhow!(
-                "level '{}' is unsupported, expected one of: {}",
-                other,
-                NETEASE_LEVELS.join(", ")
-            )),
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -196,27 +150,17 @@ impl NeteaseLevel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 enum QqMusicQuality {
+    #[serde(rename = "m4a")]
     M4a,
+    #[serde(rename = "128")]
     Mp3_128,
+    #[serde(rename = "320")]
     Mp3_320,
 }
 
 impl QqMusicQuality {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "m4a" => Ok(Self::M4a),
-            "128" => Ok(Self::Mp3_128),
-            "320" => Ok(Self::Mp3_320),
-            other => Err(anyhow::anyhow!(
-                "quality '{}' is unsupported, expected one of: {}",
-                other,
-                QQMUSIC_QUALITIES.join(", ")
-            )),
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::M4a => "m4a",
@@ -226,35 +170,25 @@ impl QqMusicQuality {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 enum FxPreset {
+    #[serde(rename = "none")]
     None,
+    #[serde(rename = "bass_boost")]
     BassBoost,
+    #[serde(rename = "nightcore")]
     Nightcore,
+    #[serde(rename = "slowed_reverb")]
     SlowedReverb,
+    #[serde(rename = "8d")]
     EightD,
+    #[serde(rename = "karaoke")]
     Karaoke,
+    #[serde(rename = "vaporwave")]
     Vaporwave,
 }
 
 impl FxPreset {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "none" => Ok(Self::None),
-            "bass_boost" => Ok(Self::BassBoost),
-            "nightcore" => Ok(Self::Nightcore),
-            "slowed_reverb" => Ok(Self::SlowedReverb),
-            "8d" => Ok(Self::EightD),
-            "karaoke" => Ok(Self::Karaoke),
-            "vaporwave" => Ok(Self::Vaporwave),
-            other => Err(anyhow::anyhow!(
-                "fx_preset '{}' is unsupported, expected one of: {}",
-                other,
-                FX_PRESETS.join(", ")
-            )),
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -268,53 +202,219 @@ impl FxPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum SleepTimerMode {
     Off,
     AfterTrack,
     Minutes,
 }
 
-impl SleepTimerMode {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "off" => Ok(Self::Off),
-            "after_track" => Ok(Self::AfterTrack),
-            "minutes" => Ok(Self::Minutes),
-            other => Err(anyhow::anyhow!(
-                "sleep_timer_mode '{}' is unsupported, expected one of: {}",
-                other,
-                SLEEP_TIMER_MODES.join(", ")
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum SavedQueueLoadMode {
     Replace,
     Append,
 }
 
 impl SavedQueueLoadMode {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "replace" => Ok(Self::Replace),
-            "append" => Ok(Self::Append),
-            other => Err(anyhow::anyhow!(
-                "load_mode '{}' is unsupported, expected one of: {}",
-                other,
-                SAVED_QUEUE_LOAD_MODES.join(", ")
-            )),
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Replace => "replace",
             Self::Append => "append",
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchArgs {
+    source: Option<SearchSource>,
+    keywords: Option<String>,
+    path: Option<String>,
+    limit: Option<u64>,
+    page: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueNeteaseArgs {
+    song_id: String,
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_url: Option<String>,
+    level: Option<NeteaseLevel>,
+    duration_ms: Option<u64>,
+    play_now: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueQqMusicArgs {
+    song_mid: String,
+    title: String,
+    artist: Option<String>,
+    album_mid: Option<String>,
+    quality: Option<QqMusicQuality>,
+    duration_ms: Option<u64>,
+    play_now: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueBilibiliArgs {
+    video_id: String,
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_url: Option<String>,
+    duration_ms: Option<u64>,
+    include_all_pages: Option<bool>,
+    play_now: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueKugouArgs {
+    song_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_url: Option<String>,
+    duration_ms: Option<u64>,
+    play_now: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueJellyfinArgs {
+    jellyfin_item_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_url: Option<String>,
+    duration_ms: Option<u64>,
+    play_now: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueYtdlpArgs {
+    url: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_url: Option<String>,
+    duration_ms: Option<u64>,
+    allow_playlist: Option<bool>,
+    max_items: Option<u64>,
+    play_now: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueUrlArgs {
+    url: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_url: Option<String>,
+    play_now: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum TsBotCommand {
+    Status,
+    Features,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    Skip,
+    Seek {
+        seek_time: f64,
+    },
+    Search(Box<SearchArgs>),
+    QueueNetease(Box<QueueNeteaseArgs>),
+    #[serde(rename = "queue_qqmusic")]
+    QueueQqMusic(Box<QueueQqMusicArgs>),
+    QueueBilibili(Box<QueueBilibiliArgs>),
+    QueueBilibiliCollection {
+        url: String,
+        max_items: Option<u64>,
+    },
+    QueueKugou(Box<QueueKugouArgs>),
+    QueueJellyfin(Box<QueueJellyfinArgs>),
+    QueueYtdlp(Box<QueueYtdlpArgs>),
+    QueueUrl(Box<QueueUrlArgs>),
+    QueueLocal {
+        path: String,
+        recursive: Option<bool>,
+        max_items: Option<u64>,
+        play_now: Option<bool>,
+    },
+    ResolveShare {
+        text: String,
+        enqueue: Option<bool>,
+        play_now: Option<bool>,
+    },
+    QueueList {
+        max_items: Option<u64>,
+    },
+    QueuePlay {
+        queue_item_id: u64,
+    },
+    QueueRemove {
+        queue_item_id: u64,
+    },
+    QueueClear,
+    QueueDeduplicate,
+    QueueShuffleOrder,
+    SavedQueues,
+    SaveQueue {
+        name: String,
+        description: Option<String>,
+        overwrite: Option<bool>,
+    },
+    LoadSavedQueue {
+        saved_queue_id: u64,
+        load_mode: Option<SavedQueueLoadMode>,
+        auto_play: Option<bool>,
+    },
+    DeleteSavedQueue {
+        saved_queue_id: u64,
+    },
+    History {
+        max_items: Option<u64>,
+    },
+    HistoryStats {
+        days: Option<u64>,
+    },
+    ReplayHistory {
+        history_id: u64,
+        play_now: Option<bool>,
+        level: Option<NeteaseLevel>,
+        quality: Option<QqMusicQuality>,
+    },
+    Lyrics {
+        queue_item_id: u64,
+    },
+    Repeat {
+        repeat_mode: RepeatMode,
+    },
+    Shuffle {
+        shuffle_enabled: bool,
+    },
+    Volume {
+        volume_percent: u64,
+    },
+    Fx {
+        fx_pan: Option<f64>,
+        fx_width: Option<f64>,
+        fx_swap_lr: Option<bool>,
+        fx_bass_db: Option<f64>,
+        fx_reverb_mix: Option<f64>,
+        fx_preset: Option<FxPreset>,
+    },
+    SleepTimer {
+        sleep_timer_mode: Option<SleepTimerMode>,
+        sleep_timer_minutes: Option<u64>,
+    },
 }
 
 pub(crate) struct HttpBackend {
@@ -368,7 +468,7 @@ impl HttpBackend {
     async fn send(req: reqwest::RequestBuilder, path: &str) -> Result<Value> {
         let resp = req.send().await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(anyhow::anyhow!("HTTP {} from {}: {}", status, path, text));
         }
@@ -376,80 +476,103 @@ impl HttpBackend {
     }
 }
 
-fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(anyhow::anyhow!("Parameter '{}' must be a string", key)),
+async fn read_body_capped(mut response: reqwest::Response, max_bytes: usize) -> Result<String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        anyhow::bail!("music backend response exceeds {max_bytes} bytes");
     }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("music backend response exceeds {max_bytes} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn required_non_empty_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    let value = optional_str(args, key)?.ok_or_else(|| anyhow::anyhow!("Missing {key}"))?;
-    let trimmed = value.trim();
+fn parse_command(action: &str, args: &Value) -> Result<TsBotCommand> {
+    let mut obj = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Tool arguments must be a JSON object"))?;
+    obj.insert("action".to_string(), Value::String(action.to_string()));
+    serde_json::from_value(Value::Object(obj))
+        .map_err(|err| anyhow::anyhow!("Invalid arguments for action '{}': {}", action, err))
+}
+
+fn require_non_empty<'a>(raw: &'a str, key: &str) -> Result<&'a str> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("{key} cannot be empty"));
     }
     Ok(trimmed)
 }
 
-fn required_http_url<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    let raw = required_non_empty_str(args, key)?;
+fn validate_http_url<'a>(raw: &'a str, key: &str) -> Result<&'a str> {
+    let trimmed = require_non_empty(raw, key)?;
     let parsed =
-        Url::parse(raw).map_err(|_| anyhow::anyhow!("{key} must be a valid HTTP(S) URL"))?;
+        Url::parse(trimmed).map_err(|_| anyhow::anyhow!("{key} must be a valid HTTP(S) URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(anyhow::anyhow!("{key} must use http or https"));
     }
-    Ok(raw)
-}
-
-fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(anyhow::anyhow!("Parameter '{}' must be a boolean", key)),
+    if parsed.host_str().is_none() {
+        return Err(anyhow::anyhow!("{key} must include a host"));
     }
-}
-
-fn optional_u64(args: &Value, key: &str) -> Result<Option<u64>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("Parameter '{}' must be a non-negative integer", key)),
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow::anyhow!("{key} must not contain credentials"));
     }
+    Ok(trimmed)
 }
 
-fn required_positive_u64(args: &Value, key: &str) -> Result<u64> {
-    let value = optional_u64(args, key)?.ok_or_else(|| anyhow::anyhow!("Missing {key}"))?;
-    if value == 0 {
+/// 拒绝绝对路径、Windows 盘符前缀、空字节与 `..` 越界段，避免将越权路径转发给后端。
+fn validate_relative_local_path<'a>(raw: &'a str, key: &str) -> Result<&'a str> {
+    let trimmed = require_non_empty(raw, key)?;
+    if trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(anyhow::anyhow!(
+            "{key} must be a relative path inside the local music library"
+        ));
+    }
+    if trimmed.split(['/', '\\']).any(|segment| segment == "..")
+        || Path::new(trimmed).components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(anyhow::anyhow!(
+            "{key} must not contain parent traversal ('..')"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn require_positive_id(id: u64, key: &str) -> Result<u64> {
+    if id == 0 {
         return Err(anyhow::anyhow!("{key} must be a positive integer"));
+    }
+    Ok(id)
+}
+
+fn require_finite(value: f64, key: &str) -> Result<f64> {
+    if !value.is_finite() {
+        return Err(anyhow::anyhow!("{key} must be a finite number"));
     }
     Ok(value)
 }
 
-fn optional_finite_f64(args: &Value, key: &str) -> Result<Option<f64>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let num = v
-                .as_f64()
-                .ok_or_else(|| anyhow::anyhow!("Parameter '{}' must be a number", key))?;
-            if !num.is_finite() {
-                return Err(anyhow::anyhow!("{key} must be a finite number"));
-            }
-            Ok(Some(num))
-        }
+fn validate_bounded(value: u64, min: u64, max: u64, key: &str) -> Result<u64> {
+    if !(min..=max).contains(&value) {
+        return Err(anyhow::anyhow!("{key} must be between {min} and {max}"));
     }
-}
-
-fn bounded_limit(args: &Value, default: u64, max: u64) -> Result<u64> {
-    let limit = optional_u64(args, "limit")?.unwrap_or(default);
-    if !(1..=max).contains(&limit) {
-        return Err(anyhow::anyhow!("limit must be between 1 and {max}"));
-    }
-    Ok(limit)
+    Ok(value)
 }
 
 fn cap_array_response(value: Value, limit: usize) -> Value {
@@ -468,24 +591,28 @@ fn cap_array_response(value: Value, limit: usize) -> Value {
     }
 }
 
-fn insert_optional_metadata(body: &mut Value, args: &Value, keys: &[&str]) -> Result<()> {
-    for &key in keys {
-        if let Some(value) = optional_str(args, key)? {
-            body[key] = json!(value);
-        }
+fn push_optional_str(body: &mut serde_json::Map<String, Value>, key: &str, val: Option<String>) {
+    if let Some(s) = val {
+        body.insert(key.to_string(), Value::String(s));
     }
-    Ok(())
 }
 
-async fn execute_search(http: &HttpBackend, args: &Value) -> Result<Value> {
-    let source = match optional_str(args, "source")? {
-        Some(raw) => SearchSource::parse(raw)?,
-        None => SearchSource::Netease,
-    };
-    let limit = bounded_limit(args, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)?;
-    let page = optional_u64(args, "page")?.unwrap_or(1);
+async fn execute_search(http: &HttpBackend, args: SearchArgs) -> Result<Value> {
+    let source = args.source.unwrap_or(SearchSource::Netease);
+    let limit = validate_bounded(
+        args.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+        1,
+        MAX_SEARCH_LIMIT,
+        "limit",
+    )?;
+    let page = args.page.unwrap_or(1);
     if page == 0 {
         return Err(anyhow::anyhow!("page must be at least 1"));
+    }
+    if source == SearchSource::Ytdlp && page > 1 {
+        return Err(anyhow::anyhow!(
+            "page > 1 is not supported for source 'ytdlp'"
+        ));
     }
     let offset = page
         .checked_sub(1)
@@ -497,8 +624,11 @@ async fn execute_search(http: &HttpBackend, args: &Value) -> Result<Value> {
     let offset_str = offset.to_string();
 
     if source == SearchSource::Local {
-        let query_text = optional_str(args, "keywords")?.map_or("", str::trim);
-        let dir = optional_str(args, "path")?.map_or("", str::trim);
+        let query_text = args.keywords.as_deref().map_or("", str::trim);
+        let dir = match args.path.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => validate_relative_local_path(raw, "path")?,
+            _ => "",
+        };
         let mut query = vec![("limit", limit_str.as_str())];
         if !dir.is_empty() {
             query.push(("dir", dir));
@@ -512,7 +642,11 @@ async fn execute_search(http: &HttpBackend, args: &Value) -> Result<Value> {
         return http.get("/sources/local", &query).await;
     }
 
-    let kw = required_non_empty_str(args, "keywords")?;
+    let kw_raw = args
+        .keywords
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Missing keywords"))?;
+    let kw = require_non_empty(kw_raw, "keywords")?;
     match source {
         SearchSource::Netease => {
             let mut query = vec![("keywords", kw), ("limit", limit_str.as_str())];
@@ -572,340 +706,406 @@ async fn execute_search(http: &HttpBackend, args: &Value) -> Result<Value> {
     }
 }
 
-async fn execute_fx(http: &HttpBackend, args: &Value) -> Result<Value> {
-    let mut body = serde_json::Map::new();
-    if let Some(v) = optional_finite_f64(args, "fx_pan")? {
-        body.insert("pan".to_string(), json!(v));
-    }
-    if let Some(v) = optional_finite_f64(args, "fx_width")? {
-        body.insert("width".to_string(), json!(v));
-    }
-    if let Some(v) = optional_bool(args, "fx_swap_lr")? {
-        body.insert("swap_lr".to_string(), json!(v));
-    }
-    if let Some(v) = optional_finite_f64(args, "fx_bass_db")? {
-        body.insert("bass_db".to_string(), json!(v));
-    }
-    if let Some(v) = optional_finite_f64(args, "fx_reverb_mix")? {
-        body.insert("reverb_mix".to_string(), json!(v));
-    }
-    if let Some(raw) = optional_str(args, "fx_preset")? {
-        let preset = FxPreset::parse(raw)?;
-        body.insert("preset".to_string(), json!(preset.as_str()));
-    }
-
-    if body.is_empty() {
-        return http.get("/voice/fx", &[]).await;
-    }
-    http.put("/voice/fx", Value::Object(body)).await
-}
-
-async fn execute_sleep_timer(http: &HttpBackend, args: &Value) -> Result<Value> {
-    let Some(mode_raw) = optional_str(args, "sleep_timer_mode")? else {
-        if optional_u64(args, "sleep_timer_minutes")?.is_some() {
-            return Err(anyhow::anyhow!(
-                "sleep_timer_mode must be 'minutes' when sleep_timer_minutes is set"
-            ));
-        }
-        return http.get("/voice/sleep-timer", &[]).await;
-    };
-
-    match SleepTimerMode::parse(mode_raw)? {
-        SleepTimerMode::Off => http.delete("/voice/sleep-timer").await,
-        SleepTimerMode::AfterTrack => {
-            http.put("/voice/sleep-timer", json!({"mode": "after_track"}))
-                .await
-        }
-        SleepTimerMode::Minutes => {
-            let mins = optional_u64(args, "sleep_timer_minutes")?
-                .ok_or_else(|| anyhow::anyhow!("Missing sleep_timer_minutes"))?;
-            if !(1..=MAX_SLEEP_TIMER_MINUTES).contains(&mins) {
-                return Err(anyhow::anyhow!(
-                    "sleep_timer_minutes must be between 1 and {MAX_SLEEP_TIMER_MINUTES}"
-                ));
-            }
-            http.put(
-                "/voice/sleep-timer",
-                json!({"mode": "minutes", "minutes": mins}),
-            )
-            .await
-        }
-    }
-}
-
 pub(crate) async fn execute(action: &str, args: &Value, base_url: &str) -> Result<Value> {
     let http = HttpBackend::new(base_url);
     execute_with_backend(action, args, &http).await
 }
 
 async fn execute_with_backend(action: &str, args: &Value, http: &HttpBackend) -> Result<Value> {
-    match action {
-        "status" => http.get("/voice/status", &[]).await,
-        "features" => http.get("/features", &[]).await,
-        "play" => http.post("/voice/play", None).await,
-        "pause" => http.post("/voice/pause", None).await,
-        "stop" => http.post("/voice/stop", None).await,
-        "next" => http.post("/voice/next", None).await,
-        "previous" => http.post("/voice/previous", None).await,
-        "skip" => http.post("/voice/skip", None).await,
+    let cmd = parse_command(action, args)?;
+    match cmd {
+        TsBotCommand::Status => http.get("/voice/status", &[]).await,
+        TsBotCommand::Features => http.get("/features", &[]).await,
+        TsBotCommand::Play => http.post("/voice/play", None).await,
+        TsBotCommand::Pause => http.post("/voice/pause", None).await,
+        TsBotCommand::Stop => http.post("/voice/stop", None).await,
+        TsBotCommand::Next => http.post("/voice/next", None).await,
+        TsBotCommand::Previous => http.post("/voice/previous", None).await,
+        TsBotCommand::Skip => http.post("/voice/skip", None).await,
 
-        "seek" => {
-            let t = optional_finite_f64(args, "seek_time")?
-                .ok_or_else(|| anyhow::anyhow!("Missing seek_time"))?;
+        TsBotCommand::Seek { seek_time } => {
+            let t = require_finite(seek_time, "seek_time")?;
             if t < 0.0 {
                 return Err(anyhow::anyhow!("seek_time must be non-negative"));
             }
             http.post("/voice/seek", Some(json!({"time": t}))).await
         }
 
-        "search" => execute_search(http, args).await,
+        TsBotCommand::Search(args) => execute_search(http, *args).await,
 
-        "queue_netease" => {
-            let song_id = required_non_empty_str(args, "song_id")?;
-            let title = required_non_empty_str(args, "title")?;
-            let mut body = json!({
-                "song_id": song_id,
-                "title": title,
-            });
-            insert_optional_metadata(&mut body, args, &["artist", "album", "cover_url"])?;
-            if let Some(raw_level) = optional_str(args, "level")? {
-                body["level"] = json!(NeteaseLevel::parse(raw_level)?.as_str());
+        TsBotCommand::QueueNetease(args) => {
+            let QueueNeteaseArgs {
+                song_id,
+                title,
+                artist,
+                album,
+                cover_url,
+                level,
+                duration_ms,
+                play_now,
+            } = *args;
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "song_id".to_string(),
+                json!(require_non_empty(&song_id, "song_id")?),
+            );
+            body.insert(
+                "title".to_string(),
+                json!(require_non_empty(&title, "title")?),
+            );
+            push_optional_str(&mut body, "artist", artist);
+            push_optional_str(&mut body, "album", album);
+            push_optional_str(&mut body, "cover_url", cover_url);
+            if let Some(level) = level {
+                body.insert("level".to_string(), json!(level.as_str()));
             }
-            if let Some(v) = optional_u64(args, "duration_ms")? {
-                body["duration_ms"] = json!(v);
+            if let Some(v) = duration_ms {
+                body.insert("duration_ms".to_string(), json!(v));
             }
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/queue/netease", Some(body)).await
+            http.post("/queue/netease", Some(Value::Object(body))).await
         }
 
-        "queue_qqmusic" => {
-            let song_mid = required_non_empty_str(args, "song_mid")?;
-            let title = required_non_empty_str(args, "title")?;
-            let mut body = json!({
-                "song_mid": song_mid,
-                "title": title,
-            });
-            insert_optional_metadata(&mut body, args, &["artist", "album_mid"])?;
-            if let Some(raw_quality) = optional_str(args, "quality")? {
-                body["quality"] = json!(QqMusicQuality::parse(raw_quality)?.as_str());
+        TsBotCommand::QueueQqMusic(args) => {
+            let QueueQqMusicArgs {
+                song_mid,
+                title,
+                artist,
+                album_mid,
+                quality,
+                duration_ms,
+                play_now,
+            } = *args;
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "song_mid".to_string(),
+                json!(require_non_empty(&song_mid, "song_mid")?),
+            );
+            body.insert(
+                "title".to_string(),
+                json!(require_non_empty(&title, "title")?),
+            );
+            push_optional_str(&mut body, "artist", artist);
+            push_optional_str(&mut body, "album_mid", album_mid);
+            if let Some(quality) = quality {
+                body.insert("quality".to_string(), json!(quality.as_str()));
             }
-            if let Some(v) = optional_u64(args, "duration_ms")? {
-                body["duration_ms"] = json!(v);
+            if let Some(v) = duration_ms {
+                body.insert("duration_ms".to_string(), json!(v));
             }
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/queue/qqmusic", Some(body)).await
+            http.post("/queue/qqmusic", Some(Value::Object(body))).await
         }
 
-        "queue_bilibili" => {
-            let video_id = required_non_empty_str(args, "video_id")?;
-            let title = required_non_empty_str(args, "title")?;
-            let mut body = json!({
-                "video_id": video_id,
-                "title": title,
-            });
-            insert_optional_metadata(&mut body, args, &["artist", "album", "cover_url"])?;
-            if let Some(v) = optional_u64(args, "duration_ms")? {
-                body["duration_ms"] = json!(v);
+        TsBotCommand::QueueBilibili(args) => {
+            let QueueBilibiliArgs {
+                video_id,
+                title,
+                artist,
+                album,
+                cover_url,
+                duration_ms,
+                include_all_pages,
+                play_now,
+            } = *args;
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "video_id".to_string(),
+                json!(require_non_empty(&video_id, "video_id")?),
+            );
+            body.insert(
+                "title".to_string(),
+                json!(require_non_empty(&title, "title")?),
+            );
+            push_optional_str(&mut body, "artist", artist);
+            push_optional_str(&mut body, "album", album);
+            push_optional_str(&mut body, "cover_url", cover_url);
+            if let Some(v) = duration_ms {
+                body.insert("duration_ms".to_string(), json!(v));
             }
-            if let Some(v) = optional_bool(args, "include_all_pages")? {
-                body["include_all_pages"] = json!(v);
+            if let Some(v) = include_all_pages {
+                body.insert("include_all_pages".to_string(), json!(v));
             }
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/queue/bilibili", Some(body)).await
+            http.post("/queue/bilibili", Some(Value::Object(body)))
+                .await
         }
 
-        "queue_bilibili_collection" => {
-            let url = required_http_url(args, "url")?;
-            let mut body = json!({ "url": url });
-            if args.get("limit").is_some_and(|v| !v.is_null()) {
-                let limit = bounded_limit(args, 100, MAX_LIST_LIMIT)?;
-                body["limit"] = json!(limit);
+        TsBotCommand::QueueBilibiliCollection { url, max_items } => {
+            let mut body = serde_json::Map::new();
+            body.insert("url".to_string(), json!(validate_http_url(&url, "url")?));
+            if let Some(limit) = max_items {
+                body.insert(
+                    "limit".to_string(),
+                    json!(validate_bounded(limit, 1, MAX_LIST_ITEMS, "max_items")?),
+                );
             }
-            http.post("/queue/bilibili/collection", Some(body)).await
+            http.post("/queue/bilibili/collection", Some(Value::Object(body)))
+                .await
         }
 
-        "queue_kugou" => {
-            let song_id = required_non_empty_str(args, "song_id")?;
-            let mut body = json!({ "song_id": song_id });
-            insert_optional_metadata(&mut body, args, &["title", "artist", "album", "cover_url"])?;
-            if let Some(v) = optional_u64(args, "duration_ms")? {
-                body["duration_ms"] = json!(v);
+        TsBotCommand::QueueKugou(args) => {
+            let QueueKugouArgs {
+                song_id,
+                title,
+                artist,
+                album,
+                cover_url,
+                duration_ms,
+                play_now,
+            } = *args;
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "song_id".to_string(),
+                json!(require_non_empty(&song_id, "song_id")?),
+            );
+            push_optional_str(&mut body, "title", title);
+            push_optional_str(&mut body, "artist", artist);
+            push_optional_str(&mut body, "album", album);
+            push_optional_str(&mut body, "cover_url", cover_url);
+            if let Some(v) = duration_ms {
+                body.insert("duration_ms".to_string(), json!(v));
             }
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/queue/kugou", Some(body)).await
+            http.post("/queue/kugou", Some(Value::Object(body))).await
         }
 
-        "queue_jellyfin" => {
-            let item_id = required_non_empty_str(args, "jellyfin_item_id")?;
-            let mut body = json!({ "item_id": item_id });
-            insert_optional_metadata(&mut body, args, &["title", "artist", "album", "cover_url"])?;
-            if let Some(v) = optional_u64(args, "duration_ms")? {
-                body["duration_ms"] = json!(v);
+        TsBotCommand::QueueJellyfin(args) => {
+            let QueueJellyfinArgs {
+                jellyfin_item_id,
+                title,
+                artist,
+                album,
+                cover_url,
+                duration_ms,
+                play_now,
+            } = *args;
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "item_id".to_string(),
+                json!(require_non_empty(&jellyfin_item_id, "jellyfin_item_id")?),
+            );
+            push_optional_str(&mut body, "title", title);
+            push_optional_str(&mut body, "artist", artist);
+            push_optional_str(&mut body, "album", album);
+            push_optional_str(&mut body, "cover_url", cover_url);
+            if let Some(v) = duration_ms {
+                body.insert("duration_ms".to_string(), json!(v));
             }
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/queue/jellyfin", Some(body)).await
+            http.post("/queue/jellyfin", Some(Value::Object(body)))
+                .await
         }
 
-        "queue_ytdlp" => {
-            let url = required_http_url(args, "url")?;
-            let mut body = json!({ "url": url });
-            insert_optional_metadata(&mut body, args, &["title", "artist", "album", "cover_url"])?;
-            if let Some(v) = optional_u64(args, "duration_ms")? {
-                body["duration_ms"] = json!(v);
+        TsBotCommand::QueueYtdlp(args) => {
+            let QueueYtdlpArgs {
+                url,
+                title,
+                artist,
+                album,
+                cover_url,
+                duration_ms,
+                allow_playlist,
+                max_items,
+                play_now,
+            } = *args;
+            let mut body = serde_json::Map::new();
+            body.insert("url".to_string(), json!(validate_http_url(&url, "url")?));
+            push_optional_str(&mut body, "title", title);
+            push_optional_str(&mut body, "artist", artist);
+            push_optional_str(&mut body, "album", album);
+            push_optional_str(&mut body, "cover_url", cover_url);
+            if let Some(v) = duration_ms {
+                body.insert("duration_ms".to_string(), json!(v));
             }
-            if let Some(v) = optional_bool(args, "allow_playlist")? {
-                body["allow_playlist"] = json!(v);
+            if let Some(v) = allow_playlist {
+                body.insert("allow_playlist".to_string(), json!(v));
             }
-            if args.get("limit").is_some_and(|v| !v.is_null()) {
-                let limit = bounded_limit(args, 50, MAX_LIST_LIMIT)?;
-                body["limit"] = json!(limit);
+            if let Some(limit) = max_items {
+                body.insert(
+                    "limit".to_string(),
+                    json!(validate_bounded(limit, 1, MAX_LIST_ITEMS, "max_items")?),
+                );
             }
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/queue/ytdlp", Some(body)).await
+            http.post("/queue/ytdlp", Some(Value::Object(body))).await
         }
 
-        "queue_url" => {
-            let url = required_http_url(args, "url")?;
-            let mut body = json!({ "url": url });
-            insert_optional_metadata(&mut body, args, &["title", "artist", "album", "cover_url"])?;
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+        TsBotCommand::QueueUrl(args) => {
+            let QueueUrlArgs {
+                url,
+                title,
+                artist,
+                album,
+                cover_url,
+                play_now,
+            } = *args;
+            let mut body = serde_json::Map::new();
+            body.insert("url".to_string(), json!(validate_http_url(&url, "url")?));
+            push_optional_str(&mut body, "title", title);
+            push_optional_str(&mut body, "artist", artist);
+            push_optional_str(&mut body, "album", album);
+            push_optional_str(&mut body, "cover_url", cover_url);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/queue/url", Some(body)).await
+            http.post("/queue/url", Some(Value::Object(body))).await
         }
 
-        "queue_local" => {
-            let path = required_non_empty_str(args, "path")?;
-            let mut body = json!({ "path": path });
-            if let Some(v) = optional_bool(args, "recursive")? {
-                body["recursive"] = json!(v);
+        TsBotCommand::QueueLocal {
+            path,
+            recursive,
+            max_items,
+            play_now,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "path".to_string(),
+                json!(validate_relative_local_path(&path, "path")?),
+            );
+            if let Some(v) = recursive {
+                body.insert("recursive".to_string(), json!(v));
             }
-            if args.get("limit").is_some_and(|v| !v.is_null()) {
-                let limit = bounded_limit(args, 100, MAX_LIST_LIMIT)?;
-                body["limit"] = json!(limit);
+            if let Some(limit) = max_items {
+                body.insert(
+                    "limit".to_string(),
+                    json!(validate_bounded(limit, 1, MAX_LIST_ITEMS, "max_items")?),
+                );
             }
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/queue/local", Some(body)).await
+            http.post("/queue/local", Some(Value::Object(body))).await
         }
 
-        "resolve_share" => {
-            let text = required_non_empty_str(args, "text")?;
-            let mut body = json!({ "text": text });
-            if let Some(v) = optional_bool(args, "enqueue")? {
-                body["enqueue"] = json!(v);
+        TsBotCommand::ResolveShare {
+            text,
+            enqueue,
+            play_now,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("text".to_string(), json!(require_non_empty(&text, "text")?));
+            if let Some(v) = enqueue {
+                body.insert("enqueue".to_string(), json!(v));
             }
-            if let Some(v) = optional_bool(args, "play_now")? {
-                body["play_now"] = json!(v);
+            if let Some(v) = play_now {
+                body.insert("play_now".to_string(), json!(v));
             }
-            http.post("/resolve/share", Some(body)).await
+            http.post("/resolve/share", Some(Value::Object(body))).await
         }
 
-        "queue_list" => {
-            let limit = usize::try_from(bounded_limit(
-                args,
-                DEFAULT_QUEUE_LIST_LIMIT as u64,
-                MAX_LIST_LIMIT,
-            )?)
-            .unwrap_or(DEFAULT_QUEUE_LIST_LIMIT);
+        TsBotCommand::QueueList { max_items } => {
+            let limit = match max_items {
+                Some(n) => usize::try_from(validate_bounded(n, 1, MAX_LIST_ITEMS, "max_items")?)
+                    .unwrap_or(DEFAULT_QUEUE_LIST_LIMIT),
+                None => DEFAULT_QUEUE_LIST_LIMIT,
+            };
             let value = http.get("/queue", &[]).await?;
             Ok(cap_array_response(value, limit))
         }
 
-        "queue_play" => {
-            let id = required_positive_u64(args, "queue_item_id")?;
+        TsBotCommand::QueuePlay { queue_item_id } => {
+            let id = require_positive_id(queue_item_id, "queue_item_id")?;
             http.post(&format!("/queue/{id}/play"), None).await
         }
 
-        "queue_remove" => {
-            let id = required_positive_u64(args, "queue_item_id")?;
+        TsBotCommand::QueueRemove { queue_item_id } => {
+            let id = require_positive_id(queue_item_id, "queue_item_id")?;
             http.delete(&format!("/queue/{id}")).await
         }
 
-        "queue_clear" => http.delete("/queue").await,
-        "queue_deduplicate" => http.post("/queue/deduplicate", None).await,
-        "queue_shuffle_order" => http.post("/queue/shuffle-order", None).await,
+        TsBotCommand::QueueClear => http.delete("/queue").await,
+        TsBotCommand::QueueDeduplicate => http.post("/queue/deduplicate", None).await,
+        TsBotCommand::QueueShuffleOrder => http.post("/queue/shuffle-order", None).await,
 
-        "saved_queues" => http.get("/saved-queues", &[]).await,
+        TsBotCommand::SavedQueues => http.get("/saved-queues", &[]).await,
 
-        "save_queue" => {
-            let name = required_non_empty_str(args, "name")?;
-            let mut body = json!({ "name": name });
-            insert_optional_metadata(&mut body, args, &["description"])?;
-            if let Some(v) = optional_bool(args, "overwrite")? {
-                body["overwrite"] = json!(v);
+        TsBotCommand::SaveQueue {
+            name,
+            description,
+            overwrite,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("name".to_string(), json!(require_non_empty(&name, "name")?));
+            push_optional_str(&mut body, "description", description);
+            if let Some(v) = overwrite {
+                body.insert("overwrite".to_string(), json!(v));
             }
-            http.post("/saved-queues", Some(body)).await
+            http.post("/saved-queues", Some(Value::Object(body))).await
         }
 
-        "load_saved_queue" => {
-            let id = required_positive_u64(args, "saved_queue_id")?;
-            let mut body = json!({});
-            if let Some(raw_mode) = optional_str(args, "load_mode")? {
-                body["mode"] = json!(SavedQueueLoadMode::parse(raw_mode)?.as_str());
+        TsBotCommand::LoadSavedQueue {
+            saved_queue_id,
+            load_mode,
+            auto_play,
+        } => {
+            let id = require_positive_id(saved_queue_id, "saved_queue_id")?;
+            let mut body = serde_json::Map::new();
+            if let Some(mode) = load_mode {
+                body.insert("mode".to_string(), json!(mode.as_str()));
             }
-            if let Some(v) = optional_bool(args, "auto_play")? {
-                body["auto_play"] = json!(v);
+            if let Some(v) = auto_play {
+                body.insert("auto_play".to_string(), json!(v));
             }
-            http.post(&format!("/saved-queues/{id}/load"), Some(body))
-                .await
+            http.post(
+                &format!("/saved-queues/{id}/load"),
+                Some(Value::Object(body)),
+            )
+            .await
         }
 
-        "delete_saved_queue" => {
-            let id = required_positive_u64(args, "saved_queue_id")?;
+        TsBotCommand::DeleteSavedQueue { saved_queue_id } => {
+            let id = require_positive_id(saved_queue_id, "saved_queue_id")?;
             http.delete(&format!("/saved-queues/{id}")).await
         }
 
-        "history" => {
-            let limit = usize::try_from(bounded_limit(
-                args,
-                DEFAULT_HISTORY_LIMIT as u64,
-                MAX_LIST_LIMIT,
-            )?)
-            .unwrap_or(DEFAULT_HISTORY_LIMIT);
+        TsBotCommand::History { max_items } => {
+            let limit = match max_items {
+                Some(n) => usize::try_from(validate_bounded(n, 1, MAX_LIST_ITEMS, "max_items")?)
+                    .unwrap_or(DEFAULT_HISTORY_LIMIT),
+                None => DEFAULT_HISTORY_LIMIT,
+            };
             let value = http.get("/history", &[]).await?;
             Ok(cap_array_response(value, limit))
         }
 
-        "history_stats" => {
+        TsBotCommand::HistoryStats { days } => {
             let mut query: Vec<(&str, String)> = Vec::new();
-            if let Some(days) = optional_u64(args, "days")? {
-                if days > MAX_HISTORY_STATS_DAYS {
-                    return Err(anyhow::anyhow!(
-                        "days must be between 0 and {MAX_HISTORY_STATS_DAYS}"
-                    ));
-                }
-                query.push(("days", days.to_string()));
+            if let Some(days) = days {
+                let valid_days = validate_bounded(days, 0, MAX_HISTORY_STATS_DAYS, "days")?;
+                query.push(("days", valid_days.to_string()));
             }
             let refs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             http.get("/history/stats", &refs).await
         }
 
-        "replay_history" => {
-            let id = required_positive_u64(args, "history_id")?;
+        TsBotCommand::ReplayHistory {
+            history_id,
+            play_now,
+            level,
+            quality,
+        } => {
+            let id = require_positive_id(history_id, "history_id")?;
             let mut query: Vec<(&str, String)> = Vec::new();
-            if let Some(v) = optional_bool(args, "play_now")? {
+            if let Some(v) = play_now {
                 query.push(("play_now", v.to_string()));
             }
-            if let Some(raw_level) = optional_str(args, "level")? {
-                let level = NeteaseLevel::parse(raw_level)?;
+            if let Some(level) = level {
                 query.push(("level", level.as_str().to_string()));
             }
-            if let Some(raw_quality) = optional_str(args, "quality")? {
-                let quality = QqMusicQuality::parse(raw_quality)?;
+            if let Some(quality) = quality {
                 query.push(("quality", quality.as_str().to_string()));
             }
             let refs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -913,40 +1113,95 @@ async fn execute_with_backend(action: &str, args: &Value, http: &HttpBackend) ->
                 .await
         }
 
-        "lyrics" => {
-            let id = required_positive_u64(args, "queue_item_id")?;
+        TsBotCommand::Lyrics { queue_item_id } => {
+            let id = require_positive_id(queue_item_id, "queue_item_id")?;
             http.get(&format!("/lyrics/{id}"), &[]).await
         }
 
-        "repeat" => {
-            let raw = optional_str(args, "repeat_mode")?
-                .ok_or_else(|| anyhow::anyhow!("Missing repeat_mode"))?;
-            let mode = RepeatMode::parse(raw)?;
-            http.post("/voice/repeat", Some(json!({"mode": mode.as_str()})))
+        TsBotCommand::Repeat { repeat_mode } => {
+            http.post("/voice/repeat", Some(json!({"mode": repeat_mode.as_str()})))
                 .await
         }
 
-        "shuffle" => {
-            let enabled = optional_bool(args, "shuffle_enabled")?
-                .ok_or_else(|| anyhow::anyhow!("Missing shuffle_enabled"))?;
-            http.post("/voice/shuffle", Some(json!({"enabled": enabled})))
+        TsBotCommand::Shuffle { shuffle_enabled } => {
+            http.post("/voice/shuffle", Some(json!({"enabled": shuffle_enabled})))
                 .await
         }
 
-        "volume" => {
-            let vol = optional_u64(args, "volume_percent")?
-                .ok_or_else(|| anyhow::anyhow!("Missing volume_percent"))?;
-            if vol > 200 {
-                return Err(anyhow::anyhow!("volume_percent must be between 0 and 200"));
-            }
+        TsBotCommand::Volume { volume_percent } => {
+            let vol = validate_bounded(volume_percent, 0, 200, "volume_percent")?;
             http.put("/voice/volume", json!({"volume_percent": vol}))
                 .await
         }
 
-        "fx" => execute_fx(http, args).await,
-        "sleep_timer" => execute_sleep_timer(http, args).await,
+        TsBotCommand::Fx {
+            fx_pan,
+            fx_width,
+            fx_swap_lr,
+            fx_bass_db,
+            fx_reverb_mix,
+            fx_preset,
+        } => {
+            let mut body = serde_json::Map::new();
+            if let Some(v) = fx_pan {
+                body.insert("pan".to_string(), json!(require_finite(v, "fx_pan")?));
+            }
+            if let Some(v) = fx_width {
+                body.insert("width".to_string(), json!(require_finite(v, "fx_width")?));
+            }
+            if let Some(v) = fx_swap_lr {
+                body.insert("swap_lr".to_string(), json!(v));
+            }
+            if let Some(v) = fx_bass_db {
+                body.insert(
+                    "bass_db".to_string(),
+                    json!(require_finite(v, "fx_bass_db")?),
+                );
+            }
+            if let Some(v) = fx_reverb_mix {
+                body.insert(
+                    "reverb_mix".to_string(),
+                    json!(require_finite(v, "fx_reverb_mix")?),
+                );
+            }
+            if let Some(preset) = fx_preset {
+                body.insert("preset".to_string(), json!(preset.as_str()));
+            }
+            if body.is_empty() {
+                return http.get("/voice/fx", &[]).await;
+            }
+            http.put("/voice/fx", Value::Object(body)).await
+        }
 
-        _ => Err(anyhow::anyhow!("Unknown action: {}", action)),
+        TsBotCommand::SleepTimer {
+            sleep_timer_mode,
+            sleep_timer_minutes,
+        } => match sleep_timer_mode {
+            None => {
+                if sleep_timer_minutes.is_some() {
+                    return Err(anyhow::anyhow!(
+                        "sleep_timer_mode must be 'minutes' when sleep_timer_minutes is set"
+                    ));
+                }
+                http.get("/voice/sleep-timer", &[]).await
+            }
+            Some(SleepTimerMode::Off) => http.delete("/voice/sleep-timer").await,
+            Some(SleepTimerMode::AfterTrack) => {
+                http.put("/voice/sleep-timer", json!({"mode": "after_track"}))
+                    .await
+            }
+            Some(SleepTimerMode::Minutes) => {
+                let mins = sleep_timer_minutes
+                    .ok_or_else(|| anyhow::anyhow!("Missing sleep_timer_minutes"))?;
+                let mins =
+                    validate_bounded(mins, 1, MAX_SLEEP_TIMER_MINUTES, "sleep_timer_minutes")?;
+                http.put(
+                    "/voice/sleep-timer",
+                    json!({"mode": "minutes", "minutes": mins}),
+                )
+                .await
+            }
+        },
     }
 }
 
@@ -1307,7 +1562,7 @@ mod tests {
 
         let (_, req) = run_captured(
             "queue_bilibili_collection",
-            json!({"url": "https://www.bilibili.com/medialist/detail/ml123", "limit": 50}),
+            json!({"url": "https://www.bilibili.com/medialist/detail/ml123", "max_items": 50}),
             json!({"ok": true, "count": 10}),
         )
         .await;
@@ -1343,7 +1598,7 @@ mod tests {
 
         let (_, req) = run_captured(
             "queue_ytdlp",
-            json!({"url": "https://youtu.be/dQw4w9WgXcQ", "allow_playlist": true, "limit": 20}),
+            json!({"url": "https://youtu.be/dQw4w9WgXcQ", "allow_playlist": true, "max_items": 20}),
             json!({"ok": true, "id": 6}),
         )
         .await;
@@ -1367,7 +1622,7 @@ mod tests {
 
         let (_, req) = run_captured(
             "queue_local",
-            json!({"path": "albums/ost", "recursive": true, "limit": 30, "play_now": false}),
+            json!({"path": "albums/ost", "recursive": true, "max_items": 30, "play_now": false}),
             json!({"ok": true, "count": 5}),
         )
         .await;
@@ -1394,7 +1649,7 @@ mod tests {
     async fn queue_saved_queue_history_and_lyrics_actions_work() {
         let (out, req) = run_captured(
             "queue_list",
-            json!({"limit": 2}),
+            json!({"max_items": 2}),
             json!([{"id": 1}, {"id": 2}, {"id": 3}]),
         )
         .await;
@@ -1485,7 +1740,7 @@ mod tests {
 
         let (out, req) = run_captured(
             "history",
-            json!({"limit": 1}),
+            json!({"max_items": 1}),
             json!([{"id": 10}, {"id": 9}]),
         )
         .await;
@@ -1535,6 +1790,12 @@ mod tests {
             ("search", json!({"keywords": "a", "limit": 51})),
             ("search", json!({"keywords": "a", "page": 0})),
             (
+                "search",
+                json!({"keywords": "a", "source": "ytdlp", "page": 2}),
+            ),
+            ("search", json!({"source": "local", "path": "../secret"})),
+            ("search", json!({"source": "local", "path": "/etc/passwd"})),
+            (
                 "queue_qqmusic",
                 json!({"song_mid": "001", "title": "T", "quality": "flac"}),
             ),
@@ -1543,7 +1804,15 @@ mod tests {
                 json!({"song_id": "1", "title": "T", "level": "ultra"}),
             ),
             ("queue_url", json!({"url": "file:///etc/passwd"})),
+            (
+                "queue_url",
+                json!({"url": "https://user:pass@example.com/a.mp3"}),
+            ),
             ("queue_ytdlp", json!({"url": "not-a-url"})),
+            ("queue_local", json!({"path": "../outside.mp3"})),
+            ("queue_local", json!({"path": "/abs/file.mp3"})),
+            ("queue_local", json!({"path": "C:\\music\\a.mp3"})),
+            ("queue_local", json!({"path": "ok.mp3", "max_items": 201})),
             ("queue_play", json!({"queue_item_id": 0})),
             ("queue_remove", json!({})),
             ("repeat", json!({"repeat_mode": "loop"})),
@@ -1594,9 +1863,27 @@ mod tests {
         assert!(msg.contains("disabled"));
     }
 
+    #[tokio::test]
+    async fn rejects_oversized_backend_response_body() {
+        let oversized = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let (base_url, rx, server) = spawn_mock_server("200 OK", oversized).await;
+        let http = test_backend(&base_url);
+        let err = execute_with_backend("queue_list", &json!({}), &http)
+            .await
+            .unwrap_err();
+        rx.await.unwrap();
+        let _ = server.await;
+        assert!(err.to_string().contains("exceeds"));
+    }
+
     #[test]
-    fn supported_actions_are_unique() {
+    fn supported_actions_are_unique_and_command_stays_compact() {
         let unique: BTreeSet<&str> = SUPPORTED_ACTIONS.iter().copied().collect();
         assert_eq!(unique.len(), SUPPORTED_ACTIONS.len());
+        assert!(
+            std::mem::size_of::<TsBotCommand>() <= 128,
+            "TsBotCommand size {} grew too large",
+            std::mem::size_of::<TsBotCommand>()
+        );
     }
 }
