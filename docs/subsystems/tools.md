@@ -17,7 +17,8 @@
 ## 不变量
 
 - Schema 暴露与 `execute_tool_in_turn` 执行期共用 `is_tool_allowed` 双重校验；无任何规则命中时白名单默认为空（默认拒绝）。
-- `tsbot_backend` 的四个按需音乐子工具不进入 `DEFAULT_TOOLS` 与 `acl.toml`；仅当 `is_tool_allowed("music_control", allowed_tools)` 与 `backend == "tsbot_backend"` 同时成立时允许加载和执行，未通过 `load_modules` 加载前直接调用一律拒绝，加载后固定追加在初始工具末尾并在回合结束自动释放。
+- `to_tool_schemas` 按工具名升序导出常驻工具，回合内通过 `to_tool_schemas_for_turn` 追加的按需子工具只按确定性顺序附在常驻列表末尾并在回合结束释放，以保护前缀顺序；单工具（含按需子工具）紧凑 JSON schema 不超过 `2,500` 字符且全开常驻总长不超过 `8,000` 字符（由 `src/tools.rs` 单测校验）。
+- `tsbot_backend` 的四个按需音乐子工具不进入 `DEFAULT_TOOLS` 与 `acl.toml`；仅当 `is_tool_allowed("music_control", allowed_tools)` 与 `backend == "tsbot_backend"` 同时成立时允许加载和执行，未通过 `load_modules` 加载前直接调用一律拒绝。
 - 所有工具返回与错误文本统一受 20,000 UTF-8 字符上限约束（对 `web_search` / `web_fetch` 的自截断 JSON 信封优先收缩 `result` 保持外层 JSON 合法且不重复截断尾注）；`tsbot_http` 保留 4 MiB 流式读取上限并将非 2xx 错误体截断至 2,000 字符。
 - 目标属于 `protected_group_ids` 时，调用者必须命中显式 `can_target_admins = true` 的规则才可放行。
 - TeamSpeak 专属工具在 NapCat 上下文中显式返回不支持错误，不做静默降级。

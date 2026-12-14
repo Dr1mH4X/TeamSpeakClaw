@@ -1045,4 +1045,98 @@ mod tests {
             .unwrap()
             .ends_with(TOOL_OUTPUT_TRUNCATION_NOTICE));
     }
+
+    #[test]
+    fn all_tool_schemas_obey_shape_order_and_size_budgets() {
+        use crate::config::web_search::{SearchProvider, WebSearchConfig};
+        use crate::config::VoiceReplayConfig;
+
+        const MAX_SINGLE_TOOL_SCHEMA_CHARS: usize = 2_500;
+        const MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS: usize = 8_000;
+
+        fn assert_valid_schema(schema: &Value) -> &str {
+            assert_eq!(schema["type"], "function");
+            let func = schema["function"]
+                .as_object()
+                .expect("tool schema must have function object");
+            let name = func["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .expect("tool schema must have non-empty name");
+            let desc = func["description"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .expect("tool schema must have non-empty description");
+            assert!(!desc.is_empty());
+            let params = func["parameters"]
+                .as_object()
+                .expect("tool schema must have parameters object");
+            assert_eq!(
+                params.get("type").and_then(Value::as_str),
+                Some("object"),
+                "tool '{name}' parameters root must have type=\"object\""
+            );
+            assert!(
+                params
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some(),
+                "tool '{name}' parameters must declare a properties object"
+            );
+            let chars = schema.to_string().chars().count();
+            assert!(
+                chars <= MAX_SINGLE_TOOL_SCHEMA_CHARS,
+                "tool '{name}' compact schema is {chars} chars (budget <= {MAX_SINGLE_TOOL_SCHEMA_CHARS})"
+            );
+            name
+        }
+
+        for backend in ["ts3audiobot", "tsmusicbot", "tsbot_backend"] {
+            for provider in [SearchProvider::Exa, SearchProvider::Parallel] {
+                let config = Arc::new(AppConfig {
+                    music_backend: Some(MusicBackendConfig {
+                        backend: backend.to_string(),
+                        base_url: if backend == "tsbot_backend" {
+                            "http://127.0.0.1:8009".to_string()
+                        } else {
+                            String::new()
+                        },
+                        musicbot_name: "Bot".to_string(),
+                    }),
+                    voice_replay: VoiceReplayConfig {
+                        enabled: true,
+                        ..VoiceReplayConfig::default()
+                    },
+                    web_search: WebSearchConfig { provider },
+                    ..AppConfig::default()
+                });
+                let registry = ToolRegistry::with_defaults(config, VoiceAudioHandles::default());
+                let schemas = registry.to_tool_schemas(&["*".to_string()]);
+                assert_eq!(schemas.len(), DEFAULT_TOOLS.len());
+
+                let mut prev_name: Option<&str> = None;
+                for schema in &schemas {
+                    let name = assert_valid_schema(schema);
+                    if let Some(prev) = prev_name {
+                        assert!(
+                            prev < name,
+                            "resident tool schemas must be strictly sorted by name ({prev} >= {name})"
+                        );
+                    }
+                    prev_name = Some(name);
+                }
+
+                let total_chars = Value::Array(schemas).to_string().chars().count();
+                assert!(
+                    total_chars <= MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS,
+                    "resident tool schemas total ({backend}, {provider:?}) is {total_chars} chars (budget <= {MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS})"
+                );
+            }
+        }
+
+        for module in music::MusicModule::ALL {
+            let schema = module.schema();
+            assert_valid_schema(&schema);
+        }
+    }
 }
