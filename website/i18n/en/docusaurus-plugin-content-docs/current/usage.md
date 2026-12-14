@@ -136,15 +136,23 @@ Controls [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot) via HTTP AP
 
 | Supported actions | Description |
 |---|---|
-| `play` / `pause` / `next` / `previous` / `skip` | Playback control |
+| `status` / `features` | Inspect current playback state and enabled sources/features |
+| `play` / `pause` / `stop` / `next` / `previous` / `skip` | Playback control |
 | `seek` | Seek to time (seconds) |
-| `search` | Search songs |
-| `queue_netease` | Enqueue from NetEase Music |
-| `queue_qqmusic` | Enqueue from QQ Music |
-| `repeat` | Repeat mode (none/all/one) |
-| `shuffle` | Toggle shuffle |
+| `search` | Multi-source search (`netease`/`qqmusic`/`bilibili`/`kugou`/`jellyfin`/`ytdlp`/`local`) |
+| `queue_netease` / `queue_qqmusic` | Enqueue from NetEase Music (all quality levels) and QQ Music (`m4a`/`128`/`320`) |
+| `queue_bilibili` / `queue_bilibili_collection` | Enqueue Bilibili videos (including all multi-P parts) and collections/favorites |
+| `queue_kugou` / `queue_jellyfin` | Enqueue from Kugou Music and Jellyfin libraries |
+| `queue_ytdlp` / `queue_url` / `queue_local` | Enqueue via `yt-dlp` URLs/playlists, direct audio/radio URLs, and local files |
+| `resolve_share` | Resolve and optionally enqueue platform share/short links, playlists, and Spotify links |
+| `queue_list` / `queue_play` / `queue_remove` / `queue_clear` | List, jump to, remove from, or clear the playback queue |
+| `queue_deduplicate` / `queue_shuffle_order` | Deduplicate or shuffle the current queue order |
+| `saved_queues` / `save_queue` / `load_saved_queue` / `delete_saved_queue` | List, save, load, and delete saved queue snapshots |
+| `history` / `history_stats` / `replay_history` / `lyrics` | Playback history, listening stats, history replay, and lyrics lookup |
+| `repeat` / `shuffle` | Repeat mode (`none`/`once`/`all`/`one`) and shuffle toggle |
 | `volume` | Volume percentage (0-200) |
-| `fx` | Sound effects (pan/width/swap/bass/reverb) |
+| `fx` | Inspect or set audio effects (`pan`/`width`/`swap`/`bass`/`reverb` and `fx_preset`) |
+| `sleep_timer` | Inspect, set, or cancel the sleep timer (`off`/`after_track`/`minutes`) |
 
 ### Administration
 
