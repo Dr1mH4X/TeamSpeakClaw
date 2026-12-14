@@ -95,6 +95,17 @@ The `[music_backend]` section controls which backend is used for music functiona
 
 `musicbot_name`: the music bot’s TeamSpeak nickname (substring match). That bot’s voice is **not** used for STT and is **not recorded** for voice replay; targeting it with `!replay` returns an explicit not-recorded message.
 
+Example configuration for connecting to [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot) (v1.4+ recommended) via `tsbot_backend`:
+
+```toml
+[music_backend]
+backend = "tsbot_backend"
+base_url = "http://127.0.0.1:8009"
+musicbot_name = "TSBot"
+```
+
+Set `base_url` to the NeteaseTSBot backend HTTP endpoint (or the reverse-proxied `/api` prefix). Multi-source search/enqueue (NetEase, QQ Music, Kugou, Bilibili, Jellyfin, yt-dlp, direct URLs, local files), share/Spotify link resolution, and saved queues follow the feature toggles enabled in NeteaseTSBot Web settings; when `audio_fx_admin_only` is enabled on NeteaseTSBot, reading `fx` still works while modifying `fx` returns 401. See [usage.md](usage.md) for the full list of supported actions.
+
 ### Reply Mode
 
 `default_reply_mode` only takes effect when the trigger message comes from a channel or server broadcast:

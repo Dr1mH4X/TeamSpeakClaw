@@ -183,4 +183,4 @@ TeamSpeakClaw 支持三种音乐后端：
 - **音乐功能不工作？**
 -   ts3audiobot 模式：确认 TS3AudioBot 是否在线，且昵称包含 `settings.toml` 中 `musicbot_name` 配置的值（默认 `TS3AudioBot`）。
 -   tsmusicbot 模式：确认 TSMusicBot 是否在线，且昵称包含 `musicbot_name` 配置的值。
--   tsbot_backend 模式：确认 NeteaseTSBot 后端服务是否运行，`base_url` 是否正确。
+-   tsbot_backend 模式：确认 NeteaseTSBot 后端服务是否运行、`base_url` 是否正确；若特定音源、Spotify 桥接或已存队列返回 403/未启用，请先在 NeteaseTSBot Web 设置中开启对应功能开关。
