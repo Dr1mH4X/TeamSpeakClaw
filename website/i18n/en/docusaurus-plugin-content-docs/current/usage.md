@@ -183,4 +183,4 @@ Controls [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot) via HTTP AP
 - **Music features aren't working?**
 -   ts3audiobot mode: Ensure TS3AudioBot is online and its nickname contains the `musicbot_name` value from `settings.toml` (default `TS3AudioBot`).
 -   tsmusicbot mode: Ensure TSMusicBot is online and its nickname contains the `musicbot_name` config value.
--   tsbot_backend mode: Ensure the NeteaseTSBot backend service is running and the `base_url` is correct.
+-   tsbot_backend mode: Ensure the NeteaseTSBot backend service is running and `base_url` is correct; if a specific source, Spotify bridge, or saved queues return 403/disabled, enable the corresponding toggle in NeteaseTSBot Web settings.
