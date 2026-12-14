@@ -195,14 +195,7 @@ fn is_hidden_format_char(ch: char) -> bool {
     )
 }
 
-pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut truncated = text.chars().take(max_chars).collect::<String>();
-    truncated.push('…');
-    truncated
-}
+pub(crate) use crate::tools::truncate_chars;
 
 #[cfg(test)]
 mod tests {

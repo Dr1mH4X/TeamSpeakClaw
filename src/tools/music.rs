@@ -8,8 +8,258 @@ use crate::config::MusicBackendConfig;
 use crate::tools::{Platform, Tool, UnifiedExecutionContext};
 use anyhow::Result;
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::info;
+
+pub(crate) const LOAD_MODULES_ACTION: &str = "load_modules";
+
+/// 常驻 `music_control` 承担的高频核心动作（对应 `tsbot_http::execute` 的 16 个高频动作）。
+pub(crate) const CORE_ACTIONS: &[&str] = &[
+    "status",
+    "features",
+    "play",
+    "pause",
+    "stop",
+    "next",
+    "previous",
+    "skip",
+    "seek",
+    "search",
+    "queue_netease",
+    "queue_qqmusic",
+    "resolve_share",
+    "repeat",
+    "shuffle",
+    "volume",
+];
+
+const CORE_SCHEMA_ACTIONS: &[&str] = &[
+    "status",
+    "features",
+    "play",
+    "pause",
+    "stop",
+    "next",
+    "previous",
+    "skip",
+    "seek",
+    "search",
+    "queue_netease",
+    "queue_qqmusic",
+    "resolve_share",
+    "repeat",
+    "shuffle",
+    "volume",
+    LOAD_MODULES_ACTION,
+];
+
+const SOURCES_ACTIONS: &[&str] = &[
+    "queue_bilibili",
+    "queue_bilibili_collection",
+    "queue_kugou",
+    "queue_jellyfin",
+    "queue_ytdlp",
+    "queue_url",
+    "queue_local",
+];
+
+const QUEUE_ACTIONS: &[&str] = &[
+    "queue_list",
+    "queue_play",
+    "queue_remove",
+    "queue_clear",
+    "queue_deduplicate",
+    "queue_shuffle_order",
+];
+
+const SAVED_QUEUES_ACTIONS: &[&str] = &[
+    "saved_queues",
+    "save_queue",
+    "load_saved_queue",
+    "delete_saved_queue",
+];
+
+const EXTRAS_ACTIONS: &[&str] = &[
+    "history",
+    "history_stats",
+    "replay_history",
+    "lyrics",
+    "fx",
+    "sleep_timer",
+];
+
+/// `tsbot_backend` 的按需进阶子工具分组，受 `music_control` ACL 统一门控。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+pub(crate) enum MusicModule {
+    #[serde(rename = "music_sources")]
+    Sources,
+    #[serde(rename = "music_queue")]
+    Queue,
+    #[serde(rename = "music_saved_queues")]
+    SavedQueues,
+    #[serde(rename = "music_extras")]
+    Extras,
+}
+
+impl MusicModule {
+    pub(crate) const ALL: [Self; 4] = [Self::Sources, Self::Queue, Self::SavedQueues, Self::Extras];
+
+    pub(crate) const NAMES: &'static [&'static str] = &[
+        "music_sources",
+        "music_queue",
+        "music_saved_queues",
+        "music_extras",
+    ];
+
+    pub(crate) fn tool_name(self) -> &'static str {
+        match self {
+            Self::Sources => "music_sources",
+            Self::Queue => "music_queue",
+            Self::SavedQueues => "music_saved_queues",
+            Self::Extras => "music_extras",
+        }
+    }
+
+    pub(crate) fn from_tool_name(name: &str) -> Option<Self> {
+        match name {
+            "music_sources" => Some(Self::Sources),
+            "music_queue" => Some(Self::Queue),
+            "music_saved_queues" => Some(Self::SavedQueues),
+            "music_extras" => Some(Self::Extras),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn actions(self) -> &'static [&'static str] {
+        match self {
+            Self::Sources => SOURCES_ACTIONS,
+            Self::Queue => QUEUE_ACTIONS,
+            Self::SavedQueues => SAVED_QUEUES_ACTIONS,
+            Self::Extras => EXTRAS_ACTIONS,
+        }
+    }
+
+    pub(crate) fn owner_of_action(action: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|module| module.actions().contains(&action))
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Sources => {
+                "Enqueue tracks from Bilibili (videos/collections), Kugou, Jellyfin, yt-dlp URLs, direct audio URLs, or local files on NeteaseTSBot."
+            }
+            Self::Queue => {
+                "Inspect and manage the NeteaseTSBot playback queue (list, jump, remove, clear, deduplicate, shuffle order). Destructive: 'queue_clear' empties the entire playback queue; only call it when the user explicitly requests clearing the queue."
+            }
+            Self::SavedQueues => {
+                "List, save, load, and delete NeteaseTSBot saved queues. Destructive: 'delete_saved_queue' irreversibly deletes a saved queue, and 'save_queue' defaults to overwrite=true (overwriting any existing saved queue with the same name); only delete or overwrite when the user explicitly requests it."
+            }
+            Self::Extras => {
+                "Access NeteaseTSBot play history, listening stats, history replay, lyrics, audio FX presets, and the sleep timer."
+            }
+        }
+    }
+
+    pub(crate) fn parameters(self) -> Value {
+        match self {
+            Self::Sources => tsbot_sources_schema(),
+            Self::Queue => tsbot_queue_schema(),
+            Self::SavedQueues => tsbot_saved_queues_schema(),
+            Self::Extras => tsbot_extras_schema(),
+        }
+    }
+
+    pub(crate) fn schema(self) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": self.tool_name(),
+                "description": self.description(),
+                "parameters": self.parameters(),
+            }
+        })
+    }
+
+    pub(crate) async fn execute(self, args: Value, ctx: &UnifiedExecutionContext) -> Result<Value> {
+        let action = args["action"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing action"))?;
+        if !self.actions().contains(&action) {
+            if CORE_ACTIONS.contains(&action) || action == LOAD_MODULES_ACTION {
+                anyhow::bail!(
+                    "Action '{}' belongs to 'music_control', not '{}'. Call 'music_control' directly.",
+                    action,
+                    self.tool_name()
+                );
+            }
+            if let Some(owner) = Self::owner_of_action(action) {
+                anyhow::bail!(
+                    "Action '{}' belongs to '{}' (not '{}'). Load it via music_control with {{\"action\":\"load_modules\",\"modules\":[\"{}\"]}} if needed, then call '{}'.",
+                    action,
+                    owner.tool_name(),
+                    self.tool_name(),
+                    owner.tool_name(),
+                    owner.tool_name()
+                );
+            }
+            anyhow::bail!(
+                "Unknown action '{}' for '{}'. Expected one of: {}",
+                action,
+                self.tool_name(),
+                self.actions().join(", ")
+            );
+        }
+
+        let cfg = ctx
+            .config
+            .music_backend
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Music module called but music_backend is None"))?;
+        if cfg.backend != "tsbot_backend" {
+            anyhow::bail!(
+                "Tool '{}' is only supported by tsbot_backend",
+                self.tool_name()
+            );
+        }
+        tsbot_http::execute(action, &args, &cfg.base_url).await
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LoadModulesArgs {
+    modules: Vec<MusicModule>,
+}
+
+pub(crate) fn is_tsbot_backend(cfg: Option<&MusicBackendConfig>) -> bool {
+    cfg.is_some_and(|c| c.backend == "tsbot_backend")
+}
+
+/// 强类型解析 `load_modules` 参数，并按固定声明顺序去重排序。
+pub(crate) fn parse_load_modules_args(args: &Value) -> Result<Vec<MusicModule>> {
+    let parsed: LoadModulesArgs = serde_json::from_value(args.clone()).map_err(|err| {
+        anyhow::anyhow!(
+            "Invalid arguments for 'load_modules': {}. Expected non-empty 'modules' array from: {}",
+            err,
+            MusicModule::NAMES.join(", ")
+        )
+    })?;
+    if parsed.modules.is_empty() {
+        anyhow::bail!(
+            "Parameter 'modules' must contain at least one module from: {}",
+            MusicModule::NAMES.join(", ")
+        );
+    }
+    let mut canonical = Vec::new();
+    for module in MusicModule::ALL {
+        if parsed.modules.contains(&module) {
+            canonical.push(module);
+        }
+    }
+    Ok(canonical)
+}
 
 pub struct MusicControl {
     backend: String,
@@ -40,10 +290,12 @@ impl Tool for MusicControl {
                              Play songs, manage playlists, and switch modes.",
             "tsmusicbot" => "Control the TSMusicBot music player via chat commands. \
                             Supports play, pause, resume, next/prev, stop, volume, mode, queue, search, add, playlist, fm.",
-            "tsbot_backend" => "Control the NeteaseTSBot music player. Inspect status and enabled features, \
-                                search and enqueue tracks from NetEase Music, QQ Music, Bilibili, Kugou, Jellyfin, \
-                                yt-dlp, direct URLs, or local files, resolve share/Spotify links, and manage the \
-                                queue, saved queues, history, lyrics, sleep timer, volume, and audio FX presets.",
+            "tsbot_backend" => "Control NeteaseTSBot playback, search, NetEase/QQ enqueue, share links. \
+                                Call action='load_modules' for: \
+                                music_sources (Bilibili/Kugou/Jellyfin/yt-dlp/URL/local), \
+                                music_queue (queue ops), \
+                                music_saved_queues (saved playlists), \
+                                music_extras (history/lyrics/FX/timer).",
             _ => "",
         }
     }
@@ -52,7 +304,7 @@ impl Tool for MusicControl {
         match self.backend.as_str() {
             "ts3audiobot" => ts3audiobot_schema(),
             "tsmusicbot" => tsmusicbot_schema(),
-            "tsbot_backend" => tsbot_schema(),
+            "tsbot_backend" => tsbot_core_schema(),
             _ => json!({"type": "object"}),
         }
     }
@@ -68,7 +320,31 @@ impl Tool for MusicControl {
             })?;
 
         match cfg.backend.as_str() {
-            "tsbot_backend" => tsbot_http::execute(action, &args, &cfg.base_url).await,
+            "tsbot_backend" => {
+                if action == LOAD_MODULES_ACTION {
+                    anyhow::bail!(
+                        "Action 'load_modules' requires a turn tool session and cannot execute standalone"
+                    );
+                }
+                if let Some(module) = MusicModule::owner_of_action(action) {
+                    anyhow::bail!(
+                        "Action '{}' belongs to the '{}' module. Call music_control with {{\"action\":\"load_modules\",\"modules\":[\"{}\"]}} first, then call '{}'.",
+                        action,
+                        module.tool_name(),
+                        module.tool_name(),
+                        module.tool_name()
+                    );
+                }
+                if !CORE_ACTIONS.contains(&action) {
+                    anyhow::bail!(
+                        "Unknown action '{}' for music_control. Core actions: {}; or call action='load_modules' for advanced modules ({}).",
+                        action,
+                        CORE_ACTIONS.join(", "),
+                        MusicModule::NAMES.join(", ")
+                    );
+                }
+                tsbot_http::execute(action, &args, &cfg.base_url).await
+            }
             "ts3audiobot" => {
                 if ctx.platform == Platform::NapCat {
                     info!("MusicControl: NC request forwarded to TS");
@@ -139,22 +415,44 @@ fn tsmusicbot_schema() -> Value {
     })
 }
 
-fn tsbot_schema() -> Value {
+fn build_action_schema(entries: &[(&str, Value)]) -> Value {
     let mut properties = serde_json::Map::new();
-    let entries = [
+    for (key, schema) in entries {
+        properties.insert((*key).to_string(), schema.clone());
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["action"]
+    })
+}
+
+fn tsbot_core_schema() -> Value {
+    build_action_schema(&[
         (
             "action",
             json!({
                 "type": "string",
-                "description": "The action to perform on NeteaseTSBot.",
-                "enum": tsbot_http::SUPPORTED_ACTIONS
+                "description": "Action or 'load_modules'.",
+                "enum": CORE_SCHEMA_ACTIONS
+            }),
+        ),
+        (
+            "modules",
+            json!({
+                "type": "array",
+                "description": "Modules to load for 'load_modules'.",
+                "items": {
+                    "type": "string",
+                    "enum": MusicModule::NAMES
+                }
             }),
         ),
         (
             "source",
             json!({
                 "type": "string",
-                "description": "Music source for 'search' action. Default 'netease'.",
+                "description": "Search source (default netease).",
                 "enum": tsbot_http::SEARCH_SOURCES
             }),
         ),
@@ -162,29 +460,209 @@ fn tsbot_schema() -> Value {
             "keywords",
             json!({
                 "type": "string",
-                "description": "Search keywords for 'search' action (optional when source is 'local')."
+                "description": "Search query (optional for local)."
             }),
         ),
         (
             "page",
             json!({
                 "type": "integer",
-                "description": "1-based page number for 'search' action (not supported when source='ytdlp'). Default 1.",
+                "description": "1-based page (not ytdlp; default 1).",
                 "minimum": 1
+            }),
+        ),
+        (
+            "limit",
+            json!({
+                "type": "integer",
+                "description": "Search limit (default 20).",
+                "minimum": 1,
+                "maximum": 50
+            }),
+        ),
+        (
+            "path",
+            json!({
+                "type": "string",
+                "description": "Local search subdir."
             }),
         ),
         (
             "song_id",
             json!({
                 "type": "string",
-                "description": "Song ID for 'queue_netease' or 'queue_kugou'."
+                "description": "NetEase song ID."
+            }),
+        ),
+        (
+            "song_mid",
+            json!({
+                "type": "string",
+                "description": "QQ Music song mid."
+            }),
+        ),
+        (
+            "album_mid",
+            json!({
+                "type": "string",
+                "description": "QQ album mid."
             }),
         ),
         (
             "title",
             json!({
                 "type": "string",
-                "description": "Song or video title (required for queue_netease, queue_qqmusic, queue_bilibili; optional for other queue_* actions)."
+                "description": "Title (required for queue_*)."
+            }),
+        ),
+        ("artist", json!({"type": "string"})),
+        ("album", json!({"type": "string"})),
+        ("duration_ms", json!({"type": "integer"})),
+        ("cover_url", json!({"type": "string"})),
+        (
+            "level",
+            json!({
+                "type": "string",
+                "description": "NetEase quality (default auto).",
+                "enum": tsbot_http::NETEASE_LEVELS
+            }),
+        ),
+        (
+            "quality",
+            json!({
+                "type": "string",
+                "description": "QQ quality (default 320).",
+                "enum": tsbot_http::QQMUSIC_QUALITIES
+            }),
+        ),
+        (
+            "play_now",
+            json!({
+                "type": "boolean",
+                "description": "Play immediately."
+            }),
+        ),
+        (
+            "text",
+            json!({
+                "type": "string",
+                "description": "Share text or link."
+            }),
+        ),
+        (
+            "enqueue",
+            json!({
+                "type": "boolean",
+                "description": "Enqueue resolved share."
+            }),
+        ),
+        (
+            "seek_time",
+            json!({
+                "type": "number",
+                "description": "Seek position in seconds.",
+                "minimum": 0
+            }),
+        ),
+        (
+            "repeat_mode",
+            json!({
+                "type": "string",
+                "enum": tsbot_http::REPEAT_MODES
+            }),
+        ),
+        ("shuffle_enabled", json!({"type": "boolean"})),
+        (
+            "volume_percent",
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 200
+            }),
+        ),
+    ])
+}
+
+fn tsbot_sources_schema() -> Value {
+    build_action_schema(&[
+        (
+            "action",
+            json!({
+                "type": "string",
+                "description": "Source enqueue action.",
+                "enum": SOURCES_ACTIONS
+            }),
+        ),
+        (
+            "video_id",
+            json!({
+                "type": "string",
+                "description": "Bilibili BV/AV ID (optionally with '?p=N') for 'queue_bilibili'."
+            }),
+        ),
+        (
+            "include_all_pages",
+            json!({
+                "type": "boolean",
+                "description": "If true, enqueue all parts of a multi-P Bilibili video in 'queue_bilibili'."
+            }),
+        ),
+        (
+            "song_id",
+            json!({
+                "type": "string",
+                "description": "Kugou song ID for 'queue_kugou'."
+            }),
+        ),
+        (
+            "jellyfin_item_id",
+            json!({
+                "type": "string",
+                "description": "Jellyfin item ID for 'queue_jellyfin'."
+            }),
+        ),
+        (
+            "url",
+            json!({
+                "type": "string",
+                "description": "HTTP(S) URL for 'queue_ytdlp', 'queue_url', or 'queue_bilibili_collection'."
+            }),
+        ),
+        (
+            "allow_playlist",
+            json!({
+                "type": "boolean",
+                "description": "If true, expand playlist URLs in 'queue_ytdlp'."
+            }),
+        ),
+        (
+            "path",
+            json!({
+                "type": "string",
+                "description": "Relative file or directory path inside the local library for 'queue_local'."
+            }),
+        ),
+        (
+            "recursive",
+            json!({
+                "type": "boolean",
+                "description": "If true, enqueue subdirectories recursively in 'queue_local'."
+            }),
+        ),
+        (
+            "max_items",
+            json!({
+                "type": "integer",
+                "description": "Maximum items (1-200) for 'queue_bilibili_collection', 'queue_ytdlp', or 'queue_local'.",
+                "minimum": 1,
+                "maximum": 200
+            }),
+        ),
+        (
+            "title",
+            json!({
+                "type": "string",
+                "description": "Track or video title (required for 'queue_bilibili'; optional for other source actions)."
             }),
         ),
         (
@@ -216,111 +694,53 @@ fn tsbot_schema() -> Value {
             }),
         ),
         (
-            "level",
-            json!({
-                "type": "string",
-                "description": "Audio quality level for NetEase ('queue_netease' or 'replay_history'). Default 'auto'.",
-                "enum": tsbot_http::NETEASE_LEVELS
-            }),
-        ),
-        (
             "play_now",
             json!({
                 "type": "boolean",
-                "description": "If true, play immediately instead of appending to queue (used by queue_netease, queue_qqmusic, queue_bilibili, queue_kugou, queue_jellyfin, queue_ytdlp, queue_url, queue_local, resolve_share, replay_history)."
+                "description": "If true, play immediately instead of appending (all except 'queue_bilibili_collection')."
             }),
         ),
+    ])
+}
+
+fn tsbot_queue_schema() -> Value {
+    build_action_schema(&[
         (
-            "song_mid",
+            "action",
             json!({
                 "type": "string",
-                "description": "QQ Music song mid for 'queue_qqmusic'."
-            }),
-        ),
-        (
-            "quality",
-            json!({
-                "type": "string",
-                "description": "Audio quality for QQ Music ('queue_qqmusic' or 'replay_history'). Default '320'.",
-                "enum": tsbot_http::QQMUSIC_QUALITIES
-            }),
-        ),
-        (
-            "album_mid",
-            json!({
-                "type": "string",
-                "description": "QQ Music album mid for 'queue_qqmusic'."
-            }),
-        ),
-        (
-            "video_id",
-            json!({
-                "type": "string",
-                "description": "Bilibili BV/AV ID (optionally with '?p=N') for 'queue_bilibili'."
-            }),
-        ),
-        (
-            "include_all_pages",
-            json!({
-                "type": "boolean",
-                "description": "If true, enqueue all parts of a multi-P Bilibili video in 'queue_bilibili'."
-            }),
-        ),
-        (
-            "jellyfin_item_id",
-            json!({
-                "type": "string",
-                "description": "Jellyfin item ID for 'queue_jellyfin'."
-            }),
-        ),
-        (
-            "url",
-            json!({
-                "type": "string",
-                "description": "HTTP(S) URL for 'queue_ytdlp', 'queue_url', or 'queue_bilibili_collection'."
-            }),
-        ),
-        (
-            "allow_playlist",
-            json!({
-                "type": "boolean",
-                "description": "If true, expand playlist URLs in 'queue_ytdlp'."
-            }),
-        ),
-        (
-            "path",
-            json!({
-                "type": "string",
-                "description": "Relative file or directory path for 'queue_local', or subdirectory for 'search' with source='local'."
-            }),
-        ),
-        (
-            "recursive",
-            json!({
-                "type": "boolean",
-                "description": "If true, enqueue subdirectories recursively in 'queue_local'."
-            }),
-        ),
-        (
-            "text",
-            json!({
-                "type": "string",
-                "description": "Share text or link (NetEase, QQ Music, Bilibili, Kugou, Spotify, YouTube, or short links) for 'resolve_share'."
-            }),
-        ),
-        (
-            "enqueue",
-            json!({
-                "type": "boolean",
-                "description": "If true, enqueue the resolved track or playlist immediately in 'resolve_share'."
+                "description": "Queue action. Destructive: 'queue_clear' empties the entire playback queue; only call when the user explicitly requests it.",
+                "enum": QUEUE_ACTIONS
             }),
         ),
         (
             "queue_item_id",
             json!({
                 "type": "integer",
-                "description": "Queue item ID for 'queue_play', 'queue_remove', or 'lyrics'.",
+                "description": "Queue item ID for 'queue_play' or 'queue_remove'.",
                 "minimum": 1
+            }),
+        ),
+        (
+            "max_items",
+            json!({
+                "type": "integer",
+                "description": "Maximum items returned by 'queue_list' (1-200, default 50).",
+                "minimum": 1,
+                "maximum": 200
+            }),
+        ),
+    ])
+}
+
+fn tsbot_saved_queues_schema() -> Value {
+    build_action_schema(&[
+        (
+            "action",
+            json!({
+                "type": "string",
+                "description": "Saved-queue action. Destructive: 'delete_saved_queue' irreversibly deletes a saved queue; 'save_queue' overwrites same-name queues by default (overwrite=true). Only delete or overwrite when explicitly requested.",
+                "enum": SAVED_QUEUES_ACTIONS
             }),
         ),
         (
@@ -349,14 +769,14 @@ fn tsbot_schema() -> Value {
             "overwrite",
             json!({
                 "type": "boolean",
-                "description": "If true (default), overwrite an existing saved queue with the same name in 'save_queue'."
+                "description": "For 'save_queue': defaults to true and overwrites an existing saved queue with the same name. Set false unless the user explicitly asks to overwrite."
             }),
         ),
         (
             "load_mode",
             json!({
                 "type": "string",
-                "description": "How to load a saved queue in 'load_saved_queue'. Default 'replace'.",
+                "description": "How to load a saved queue in 'load_saved_queue': 'replace' (default, replaces current queue) or 'append'.",
                 "enum": tsbot_http::SAVED_QUEUE_LOAD_MODES
             }),
         ),
@@ -364,15 +784,29 @@ fn tsbot_schema() -> Value {
             "auto_play",
             json!({
                 "type": "boolean",
-                "description": "Whether to start playback after loading a saved queue in 'load_saved_queue'. Default true."
+                "description": "Whether to start playback after 'load_saved_queue' (default true)."
+            }),
+        ),
+    ])
+}
+
+fn tsbot_extras_schema() -> Value {
+    build_action_schema(&[
+        (
+            "action",
+            json!({
+                "type": "string",
+                "description": "History, lyrics, audio FX, or sleep timer action.",
+                "enum": EXTRAS_ACTIONS
             }),
         ),
         (
-            "history_id",
+            "max_items",
             json!({
                 "type": "integer",
-                "description": "History entry ID for 'replay_history'.",
-                "minimum": 1
+                "description": "Maximum items returned by 'history' (1-200, default 20).",
+                "minimum": 1,
+                "maximum": 200
             }),
         ),
         (
@@ -385,96 +819,84 @@ fn tsbot_schema() -> Value {
             }),
         ),
         (
-            "seek_time",
-            json!({
-                "type": "number",
-                "description": "Seek position in seconds for 'seek' action.",
-                "minimum": 0
-            }),
-        ),
-        (
-            "limit",
+            "history_id",
             json!({
                 "type": "integer",
-                "description": "Search result limit for 'search' action.",
-                "minimum": 1,
-                "maximum": 50,
-                "default": 20
+                "description": "History entry ID for 'replay_history'.",
+                "minimum": 1
             }),
         ),
         (
-            "max_items",
-            json!({
-                "type": "integer",
-                "description": "Maximum number of items (1-200) for 'queue_list', 'history', 'queue_ytdlp', 'queue_local', or 'queue_bilibili_collection'.",
-                "minimum": 1,
-                "maximum": 200
-            }),
-        ),
-        (
-            "repeat_mode",
-            json!({
-                "type": "string",
-                "description": "Repeat mode for 'repeat' action.",
-                "enum": tsbot_http::REPEAT_MODES
-            }),
-        ),
-        (
-            "shuffle_enabled",
+            "play_now",
             json!({
                 "type": "boolean",
-                "description": "Enable/disable shuffle for 'shuffle' action."
+                "description": "If true, play immediately in 'replay_history'."
             }),
         ),
         (
-            "volume_percent",
+            "level",
+            json!({
+                "type": "string",
+                "description": "Audio quality level for NetEase in 'replay_history' (default 'auto').",
+                "enum": tsbot_http::NETEASE_LEVELS
+            }),
+        ),
+        (
+            "quality",
+            json!({
+                "type": "string",
+                "description": "Audio quality for QQ Music in 'replay_history' (default '320').",
+                "enum": tsbot_http::QQMUSIC_QUALITIES
+            }),
+        ),
+        (
+            "queue_item_id",
             json!({
                 "type": "integer",
-                "description": "Volume percentage for 'volume' action.",
-                "minimum": 0,
-                "maximum": 200
+                "description": "Queue item ID for 'lyrics'.",
+                "minimum": 1
             }),
         ),
         (
             "fx_pan",
             json!({
                 "type": "number",
-                "description": "Pan value (-1 to 1) for 'fx' action."
+                "description": "Pan value (-1 to 1) for 'fx'."
             }),
         ),
         (
             "fx_width",
             json!({
                 "type": "number",
-                "description": "Stereo width for 'fx' action."
+                "description": "Stereo width for 'fx'."
             }),
         ),
         (
             "fx_swap_lr",
             json!({
                 "type": "boolean",
-                "description": "Swap left/right channels for 'fx' action."
+                "description": "Swap left/right channels for 'fx'."
             }),
         ),
         (
             "fx_bass_db",
             json!({
                 "type": "number",
-                "description": "Bass gain in dB for 'fx' action."
+                "description": "Bass gain in dB for 'fx'."
             }),
         ),
         (
             "fx_reverb_mix",
             json!({
                 "type": "number",
-                "description": "Reverb mix for 'fx' action."
+                "description": "Reverb mix for 'fx'."
             }),
         ),
         (
             "fx_preset",
             json!({
                 "type": "string",
-                "description": "One-click audio FX preset for 'fx' action. Omit all fx_* fields to read current FX.",
+                "description": "One-click audio FX preset for 'fx'. Omit all fx_* fields to read current FX.",
                 "enum": tsbot_http::FX_PRESETS
             }),
         ),
@@ -482,7 +904,7 @@ fn tsbot_schema() -> Value {
             "sleep_timer_mode",
             json!({
                 "type": "string",
-                "description": "Sleep timer mode for 'sleep_timer' action. Omit to query the current sleep timer.",
+                "description": "Sleep timer mode for 'sleep_timer'. Omit to query the current sleep timer.",
                 "enum": tsbot_http::SLEEP_TIMER_MODES
             }),
         ),
@@ -490,26 +912,21 @@ fn tsbot_schema() -> Value {
             "sleep_timer_minutes",
             json!({
                 "type": "integer",
-                "description": "Duration in minutes (1-720) when sleep_timer_mode is 'minutes'.",
+                "description": "Duration in minutes (1-720) when sleep_timer_mode='minutes'.",
                 "minimum": 1,
                 "maximum": 720
             }),
         ),
-    ];
-    for (key, schema) in entries {
-        properties.insert(key.to_string(), schema);
-    }
-
-    json!({
-        "type": "object",
-        "properties": Value::Object(properties),
-        "required": ["action"]
-    })
+    ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{AclConfig, AppConfig};
+    use crate::permission::PermissionGate;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     fn enum_values<'a>(schema: &'a Value, prop: &str) -> Vec<&'a str> {
         schema["properties"][prop]["enum"]
@@ -520,39 +937,264 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn tsbot_schema_enums_stay_in_sync_with_http_backend() {
-        let tool = MusicControl::new(Some(&MusicBackendConfig {
+    fn tsbot_config() -> MusicBackendConfig {
+        MusicBackendConfig {
             backend: "tsbot_backend".to_string(),
             base_url: "http://127.0.0.1:8009".to_string(),
             musicbot_name: "TSBot".to_string(),
-        }));
-        assert!(tool.should_register());
-        assert!(!tool.description().is_empty());
+        }
+    }
 
-        let schema = tool.parameters();
+    fn context_with_backend(backend: Option<MusicBackendConfig>) -> UnifiedExecutionContext {
+        UnifiedExecutionContext {
+            platform: Platform::TeamSpeak,
+            ts_adapter: None,
+            nc_adapter: None,
+            caller_id: 1,
+            caller_id_nc: 0,
+            caller_name: "tester".to_string(),
+            caller_groups: vec![],
+            caller_channel_group_id: 0,
+            nc_group_id: None,
+            gate: Arc::new(PermissionGate::new(AclConfig::default())),
+            config: Arc::new(AppConfig {
+                music_backend: backend,
+                ..AppConfig::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn tsbot_core_and_module_schemas_stay_in_sync_with_http_backend() {
+        let cfg = tsbot_config();
+        let tool = MusicControl::new(Some(&cfg));
+        assert!(tool.should_register());
+        let desc = tool.description();
+        assert!(!desc.is_empty());
+        for module_name in MusicModule::NAMES {
+            assert!(
+                desc.contains(module_name),
+                "music_control description must list module '{module_name}'"
+            );
+        }
+
+        let core_schema = tool.parameters();
+        assert_eq!(enum_values(&core_schema, "action"), CORE_SCHEMA_ACTIONS);
         assert_eq!(
-            enum_values(&schema, "action"),
-            tsbot_http::SUPPORTED_ACTIONS
+            core_schema["properties"]["modules"]["items"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            MusicModule::NAMES
         );
-        assert_eq!(enum_values(&schema, "source"), tsbot_http::SEARCH_SOURCES);
         assert_eq!(
-            enum_values(&schema, "repeat_mode"),
+            enum_values(&core_schema, "source"),
+            tsbot_http::SEARCH_SOURCES
+        );
+        assert_eq!(
+            enum_values(&core_schema, "repeat_mode"),
             tsbot_http::REPEAT_MODES
         );
-        assert_eq!(enum_values(&schema, "level"), tsbot_http::NETEASE_LEVELS);
         assert_eq!(
-            enum_values(&schema, "quality"),
+            enum_values(&core_schema, "level"),
+            tsbot_http::NETEASE_LEVELS
+        );
+        assert_eq!(
+            enum_values(&core_schema, "quality"),
             tsbot_http::QQMUSIC_QUALITIES
         );
-        assert_eq!(enum_values(&schema, "fx_preset"), tsbot_http::FX_PRESETS);
+
+        let sources_schema = MusicModule::Sources.parameters();
+        assert_eq!(enum_values(&sources_schema, "action"), SOURCES_ACTIONS);
+
+        let queue_schema = MusicModule::Queue.parameters();
+        assert_eq!(enum_values(&queue_schema, "action"), QUEUE_ACTIONS);
+
+        let saved_schema = MusicModule::SavedQueues.parameters();
+        assert_eq!(enum_values(&saved_schema, "action"), SAVED_QUEUES_ACTIONS);
         assert_eq!(
-            enum_values(&schema, "sleep_timer_mode"),
-            tsbot_http::SLEEP_TIMER_MODES
-        );
-        assert_eq!(
-            enum_values(&schema, "load_mode"),
+            enum_values(&saved_schema, "load_mode"),
             tsbot_http::SAVED_QUEUE_LOAD_MODES
         );
+
+        let extras_schema = MusicModule::Extras.parameters();
+        assert_eq!(enum_values(&extras_schema, "action"), EXTRAS_ACTIONS);
+        assert_eq!(
+            enum_values(&extras_schema, "level"),
+            tsbot_http::NETEASE_LEVELS
+        );
+        assert_eq!(
+            enum_values(&extras_schema, "quality"),
+            tsbot_http::QQMUSIC_QUALITIES
+        );
+        assert_eq!(
+            enum_values(&extras_schema, "fx_preset"),
+            tsbot_http::FX_PRESETS
+        );
+        assert_eq!(
+            enum_values(&extras_schema, "sleep_timer_mode"),
+            tsbot_http::SLEEP_TIMER_MODES
+        );
+
+        // 核对常驻核心 + 4 个按需模块精确覆盖全部 39 个 tsbot_http 动作，无遗漏无重复
+        let mut partitioned = Vec::new();
+        partitioned.extend_from_slice(CORE_ACTIONS);
+        for module in MusicModule::ALL {
+            partitioned.extend_from_slice(module.actions());
+        }
+        let unique: BTreeSet<&str> = partitioned.iter().copied().collect();
+        let expected: BTreeSet<&str> = tsbot_http::SUPPORTED_ACTIONS.iter().copied().collect();
+        assert_eq!(
+            partitioned.len(),
+            unique.len(),
+            "duplicate action across core and on-demand music modules"
+        );
+        assert_eq!(
+            unique, expected,
+            "core + on-demand music modules must exactly match tsbot_http::SUPPORTED_ACTIONS"
+        );
+        assert_eq!(unique.len(), 39);
+    }
+
+    #[test]
+    fn resident_tsbot_music_control_schema_stays_within_budget() {
+        let cfg = tsbot_config();
+        let tool = MusicControl::new(Some(&cfg));
+        let full_schema = json!({
+            "type": "function",
+            "function": {
+                "name": tool.name(),
+                "description": tool.description(),
+                "parameters": tool.parameters(),
+            }
+        });
+        let compact = full_schema.to_string();
+        assert!(
+            compact.chars().count() <= 2_500,
+            "resident tsbot music_control schema grew to {} chars (budget <= 2500)",
+            compact.chars().count()
+        );
+    }
+
+    #[test]
+    fn destructive_music_actions_are_explicitly_documented() {
+        let queue_desc = MusicModule::Queue.description();
+        let queue_schema = MusicModule::Queue.parameters();
+        let queue_action_desc = queue_schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(queue_desc.contains("queue_clear"));
+        assert!(queue_desc.to_lowercase().contains("destructive"));
+        assert!(queue_action_desc.contains("queue_clear"));
+
+        let saved_desc = MusicModule::SavedQueues.description();
+        let saved_schema = MusicModule::SavedQueues.parameters();
+        let saved_action_desc = saved_schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap();
+        let overwrite_desc = saved_schema["properties"]["overwrite"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(saved_desc.contains("delete_saved_queue"));
+        assert!(saved_desc.contains("save_queue"));
+        assert!(saved_desc.contains("overwrite=true"));
+        assert!(saved_desc.to_lowercase().contains("destructive"));
+        assert!(saved_action_desc.contains("delete_saved_queue"));
+        assert!(saved_action_desc.contains("save_queue"));
+        assert!(overwrite_desc.contains("true"));
+        assert!(overwrite_desc.to_lowercase().contains("overwrite"));
+    }
+
+    #[test]
+    fn legacy_backends_do_not_expose_load_modules() {
+        for backend in ["ts3audiobot", "tsmusicbot"] {
+            let tool = MusicControl::new(Some(&MusicBackendConfig {
+                backend: backend.to_string(),
+                base_url: String::new(),
+                musicbot_name: "Bot".to_string(),
+            }));
+            let params = tool.parameters();
+            let actions = enum_values(&params, "action");
+            assert!(
+                !actions.contains(&LOAD_MODULES_ACTION),
+                "{backend} must not expose load_modules"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_load_modules_args_validates_deduplicates_and_canonicalizes() {
+        let modules = parse_load_modules_args(&json!({
+            "action": "load_modules",
+            "modules": ["music_extras", "music_queue", "music_extras", "music_sources"]
+        }))
+        .unwrap();
+        assert_eq!(
+            modules,
+            vec![
+                MusicModule::Sources,
+                MusicModule::Queue,
+                MusicModule::Extras,
+            ]
+        );
+
+        assert!(parse_load_modules_args(&json!({"modules": []})).is_err());
+        assert!(parse_load_modules_args(&json!({"modules": ["music_unknown"]})).is_err());
+        assert!(parse_load_modules_args(&json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn calling_migrated_action_on_music_control_returns_module_guidance() {
+        let cfg = tsbot_config();
+        let tool = MusicControl::new(Some(&cfg));
+        let ctx = context_with_backend(Some(cfg));
+
+        for (action, expected_module) in [
+            ("queue_bilibili", "music_sources"),
+            ("queue_list", "music_queue"),
+            ("delete_saved_queue", "music_saved_queues"),
+            ("lyrics", "music_extras"),
+        ] {
+            let err = tool
+                .execute(json!({"action": action}), &ctx)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(expected_module) && err.contains("load_modules"),
+                "expected guidance for {action} -> {expected_module}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subtool_rejects_actions_owned_by_other_tools() {
+        let ctx = context_with_backend(Some(tsbot_config()));
+
+        let core_err = MusicModule::Queue
+            .execute(json!({"action": "play"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(core_err.contains("music_control"), "{core_err}");
+
+        let sibling_err = MusicModule::Queue
+            .execute(json!({"action": "saved_queues"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sibling_err.contains("music_saved_queues") && sibling_err.contains("load_modules"),
+            "{sibling_err}"
+        );
+
+        let unknown_err = MusicModule::Queue
+            .execute(json!({"action": "nonexistent"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_err.contains("Unknown action"), "{unknown_err}");
     }
 }
