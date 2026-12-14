@@ -1,5 +1,5 @@
 use crate::tools::http::shared_client;
-use crate::tools::truncate_chars;
+use crate::tools::truncate_with_suffix;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -517,7 +517,8 @@ impl RequestClient<'_> {
         let status = resp.status();
         let text = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
         if !status.is_success() {
-            let excerpt = truncate_error_body(&text, MAX_ERROR_BODY_CHARS);
+            let excerpt =
+                truncate_with_suffix(&text, MAX_ERROR_BODY_CHARS, ERROR_BODY_TRUNCATED_SUFFIX);
             return Err(anyhow::anyhow!(
                 "HTTP {} from {}: {}",
                 status,
@@ -527,22 +528,6 @@ impl RequestClient<'_> {
         }
         Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})))
     }
-}
-
-fn truncate_error_body(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let suffix_chars = ERROR_BODY_TRUNCATED_SUFFIX.chars().count();
-    if max_chars <= suffix_chars + 1 {
-        return truncate_chars(text, max_chars.saturating_sub(1));
-    }
-    let head_cap = max_chars - suffix_chars - 1;
-    format!(
-        "{}{}",
-        truncate_chars(text, head_cap),
-        ERROR_BODY_TRUNCATED_SUFFIX
-    )
 }
 
 async fn read_body_capped(mut response: reqwest::Response, max_bytes: usize) -> Result<String> {
@@ -1110,9 +1095,8 @@ async fn execute_with_backend(action: &str, args: &Value, http: &HttpBackend) ->
             let mut body = serde_json::Map::new();
             body.insert("name".to_string(), json!(require_non_empty(&name, "name")?));
             push_optional_str(&mut body, "description", description);
-            if let Some(v) = overwrite {
-                body.insert("overwrite".to_string(), json!(v));
-            }
+            // 安全默认：未显式传 overwrite 时显式发送 false，防止后端默认 true 静默覆盖已有歌单
+            body.insert("overwrite".to_string(), json!(overwrite.unwrap_or(false)));
             http.post("/saved-queues", Some(Value::Object(body))).await
         }
 
@@ -1775,7 +1759,7 @@ mod tests {
 
         let (_, req) = run_captured(
             "save_queue",
-            json!({"name": "raid-night", "description": "boss BGM", "overwrite": false}),
+            json!({"name": "raid-night", "description": "boss BGM"}),
             json!({"ok": true}),
         )
         .await;
@@ -1784,6 +1768,19 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&req.body).unwrap(),
             json!({"name": "raid-night", "description": "boss BGM", "overwrite": false})
+        );
+
+        let (_, req) = run_captured(
+            "save_queue",
+            json!({"name": "raid-night", "overwrite": true}),
+            json!({"ok": true}),
+        )
+        .await;
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, "/saved-queues");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req.body).unwrap(),
+            json!({"name": "raid-night", "overwrite": true})
         );
 
         let (_, req) = run_captured(
@@ -2070,7 +2067,7 @@ mod tests {
             .unwrap();
         let slow_client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap();
 

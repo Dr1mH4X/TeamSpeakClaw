@@ -53,6 +53,19 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// 将文本截断到 `max_chars` 以内，超限时按 UTF-8 字符边界保留前缀并追加 `suffix`。
+pub(crate) fn truncate_with_suffix(text: &str, max_chars: usize, suffix: &str) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let suffix_chars = suffix.chars().count();
+    if max_chars <= suffix_chars + 1 {
+        return truncate_chars(text, max_chars.saturating_sub(1));
+    }
+    let head_cap = max_chars - suffix_chars - 1;
+    format!("{}{}", truncate_chars(text, head_cap), suffix)
+}
+
 /// 统一上下文中取 TS 适配器（NapCat 跨适配器分支共用）
 pub(crate) fn unified_ts_adapter(ctx: &UnifiedExecutionContext) -> Result<Arc<TsAdapter>> {
     ctx.ts_adapter
@@ -197,6 +210,12 @@ pub trait Tool: Send + Sync {
 // TurnToolState & ToolRegistry
 // ─────────────────────────────────────────────
 
+struct LoadedMusicModules {
+    newly_loaded: Vec<music::MusicModule>,
+    already_loaded: Vec<music::MusicModule>,
+    active: Vec<music::MusicModule>,
+}
+
 /// 单回合内按需加载的子工具状态；随回合执行器结束自动释放，不跨回合残留。
 #[derive(Default)]
 pub struct TurnToolState {
@@ -204,14 +223,7 @@ pub struct TurnToolState {
 }
 
 impl TurnToolState {
-    fn load_music_modules(
-        &self,
-        requested: &[music::MusicModule],
-    ) -> (
-        Vec<music::MusicModule>,
-        Vec<music::MusicModule>,
-        Vec<music::MusicModule>,
-    ) {
+    fn load_music_modules(&self, requested: &[music::MusicModule]) -> LoadedMusicModules {
         let mut loaded = self
             .loaded_music_modules
             .lock()
@@ -226,7 +238,11 @@ impl TurnToolState {
                 newly_loaded.push(module);
             }
         }
-        (newly_loaded, already_loaded, loaded.clone())
+        LoadedMusicModules {
+            newly_loaded,
+            already_loaded,
+            active: loaded.clone(),
+        }
     }
 
     fn is_music_module_loaded(&self, module: music::MusicModule) -> bool {
@@ -327,21 +343,8 @@ impl ToolRegistry {
                     call.name, call.name
                 );
             }
-            return match module.execute(call.arguments.clone(), &ctx).await {
-                Ok(val) => {
-                    info!(
-                        tool = %call.name,
-                        platform = ?ctx.platform,
-                        caller = %ctx.caller_name,
-                        "Tool executed"
-                    );
-                    format_tool_value(val, MAX_TOOL_OUTPUT_CHARS)
-                }
-                Err(e) => {
-                    error!(tool = %call.name, platform = ?ctx.platform, error = %e, "Tool failed");
-                    format_tool_error(&e, MAX_TOOL_OUTPUT_CHARS)
-                }
-            };
+            let outcome = module.execute(call.arguments.clone(), &ctx).await;
+            return finish_tool_result(&call.name, ctx.platform, &ctx.caller_name, outcome);
         }
 
         if !is_tool_allowed(&call.name, allowed_tools) {
@@ -357,13 +360,16 @@ impl ToolRegistry {
         {
             return match music::parse_load_modules_args(&call.arguments) {
                 Ok(requested) => {
-                    let (newly_loaded, already_loaded, active) =
-                        state.load_music_modules(&requested);
+                    let result = state.load_music_modules(&requested);
                     let loaded_names: Vec<&str> =
-                        newly_loaded.iter().map(|m| m.tool_name()).collect();
-                    let already_names: Vec<&str> =
-                        already_loaded.iter().map(|m| m.tool_name()).collect();
-                    let active_names: Vec<&str> = active.iter().map(|m| m.tool_name()).collect();
+                        result.newly_loaded.iter().map(|m| m.tool_name()).collect();
+                    let already_names: Vec<&str> = result
+                        .already_loaded
+                        .iter()
+                        .map(|m| m.tool_name())
+                        .collect();
+                    let active_names: Vec<&str> =
+                        result.active.iter().map(|m| m.tool_name()).collect();
                     info!(
                         tool = "music_control",
                         action = "load_modules",
@@ -390,21 +396,8 @@ impl ToolRegistry {
         }
 
         if let Some(tool) = self.get(&call.name) {
-            match tool.execute(call.arguments.clone(), &ctx).await {
-                Ok(val) => {
-                    info!(
-                        tool = %call.name,
-                        platform = ?ctx.platform,
-                        caller = %ctx.caller_name,
-                        "Tool executed"
-                    );
-                    format_tool_value(val, MAX_TOOL_OUTPUT_CHARS)
-                }
-                Err(e) => {
-                    error!(tool = %call.name, platform = ?ctx.platform, error = %e, "Tool failed");
-                    format_tool_error(&e, MAX_TOOL_OUTPUT_CHARS)
-                }
-            }
+            let outcome = tool.execute(call.arguments.clone(), &ctx).await;
+            finish_tool_result(&call.name, ctx.platform, &ctx.caller_name, outcome)
         } else {
             warn!(tool = %call.name, platform = ?ctx.platform, "Tool not found");
             "Tool not found".to_string()
@@ -453,6 +446,29 @@ impl ToolRegistry {
     }
 }
 
+fn finish_tool_result(
+    tool_name: &str,
+    platform: Platform,
+    caller_name: &str,
+    outcome: Result<Value>,
+) -> String {
+    match outcome {
+        Ok(val) => {
+            info!(
+                tool = %tool_name,
+                platform = ?platform,
+                caller = %caller_name,
+                "Tool executed"
+            );
+            format_tool_value(val, MAX_TOOL_OUTPUT_CHARS)
+        }
+        Err(e) => {
+            error!(tool = %tool_name, platform = ?platform, error = %e, "Tool failed");
+            format_tool_error(&e, MAX_TOOL_OUTPUT_CHARS)
+        }
+    }
+}
+
 fn format_tool_value(val: Value, max_chars: usize) -> String {
     let rendered = val.to_string();
     if rendered.chars().count() <= max_chars {
@@ -471,38 +487,34 @@ fn format_tool_error(err: &anyhow::Error, max_chars: usize) -> String {
 }
 
 fn truncate_tool_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let notice_chars = TOOL_OUTPUT_TRUNCATION_NOTICE.chars().count();
-    if max_chars <= notice_chars + 1 {
-        return truncate_chars(text, max_chars.saturating_sub(1));
-    }
-    let head_cap = max_chars - notice_chars - 1;
-    format!(
-        "{}{}",
-        truncate_chars(text, head_cap),
-        TOOL_OUTPUT_TRUNCATION_NOTICE
-    )
+    truncate_with_suffix(text, max_chars, TOOL_OUTPUT_TRUNCATION_NOTICE)
 }
 
-/// 对 `web_fetch` / `web_search` 这类自截断 JSON 信封，在超出总字符预算时优先收缩 `result` 字段，
-/// 保持外层 JSON 合法且不重复拼接第二条截断提示。
+/// 对 `web_fetch` / `web_search` 的 `untrusted_external` JSON 信封，在超出总字符预算时优先收缩
+/// `result` 字段，保持外层 JSON 合法：`web_fetch` 保留其显式声明的 `TRUNCATION_FOOTER`，
+/// `web_search` 剥离可能因二次截断而失真的来源条数尾注并改挂统一截断提示。
 fn fit_truncated_result_envelope(
     mut obj: serde_json::Map<String, Value>,
     max_chars: usize,
 ) -> Option<String> {
+    if obj.get("trust").and_then(Value::as_str) != Some("untrusted_external") {
+        return None;
+    }
     let was_truncated = obj.get("truncated")?.as_bool()?;
     let result = obj.get("result")?.as_str()?.to_string();
     obj.insert("truncated".to_string(), Value::Bool(true));
 
-    let (body, suffix) = if was_truncated {
-        match result.rsplit_once("\n\n(") {
-            Some((head, tail)) if tail.ends_with(')') => (head, format!("\n\n({tail}")),
-            _ => (result.as_str(), TOOL_OUTPUT_TRUNCATION_NOTICE.to_string()),
+    let (body, suffix): (&str, &str) = if was_truncated {
+        if let Some(head) = result.strip_suffix(web_fetch::TRUNCATION_FOOTER) {
+            (head, web_fetch::TRUNCATION_FOOTER)
+        } else {
+            (
+                web_search::render::strip_search_truncation_footer(&result),
+                TOOL_OUTPUT_TRUNCATION_NOTICE,
+            )
         }
     } else {
-        (result.as_str(), TOOL_OUTPUT_TRUNCATION_NOTICE.to_string())
+        (result.as_str(), TOOL_OUTPUT_TRUNCATION_NOTICE)
     };
 
     let body_chars: Vec<char> = body.chars().collect();
@@ -511,7 +523,7 @@ fn fit_truncated_result_envelope(
         if count < body_chars.len() && !candidate.ends_with('…') {
             candidate.push('…');
         }
-        candidate.push_str(&suffix);
+        candidate.push_str(suffix);
         obj.insert("result".to_string(), Value::String(candidate));
         Value::Object(obj.clone()).to_string()
     };
@@ -891,9 +903,10 @@ mod tests {
             ]
         );
 
-        // 非 tsbot_backend（例如 ts3audiobot）禁止加载或调用子工具
+        // 非 tsbot_backend（例如 ts3audiobot）禁止加载或调用子工具，且不污染 TurnToolState
         let legacy_reg = registry_with_music_backend("ts3audiobot", "");
-        let legacy_ctx = UnifiedExecutionContext {
+        let legacy_state = TurnToolState::default();
+        let make_legacy_ctx = || UnifiedExecutionContext {
             config: Arc::new(AppConfig {
                 music_backend: Some(MusicBackendConfig {
                     backend: "ts3audiobot".to_string(),
@@ -904,6 +917,30 @@ mod tests {
             }),
             ..unified_context(Platform::TeamSpeak)
         };
+        let legacy_load = legacy_reg
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "c6a".to_string(),
+                    name: "music_control".to_string(),
+                    arguments: json!({"action": "load_modules", "modules": ["music_queue"]}),
+                },
+                make_legacy_ctx(),
+                &allow_music,
+                &legacy_state,
+            )
+            .await;
+        assert!(
+            legacy_load.starts_with("Tool execution failed:"),
+            "legacy backend must reject load_modules, got: {legacy_load}"
+        );
+        assert!(
+            legacy_state.loaded_music_modules().is_empty(),
+            "rejected load_modules on legacy backend must not mutate TurnToolState"
+        );
+        let legacy_schemas = legacy_reg.to_tool_schemas_for_turn(&allow_music, &legacy_state);
+        assert_eq!(legacy_schemas.len(), 1);
+        assert_eq!(legacy_schemas[0]["function"]["name"], "music_control");
+
         let legacy_sub = legacy_reg
             .execute_tool_in_turn(
                 &ToolCall {
@@ -911,9 +948,9 @@ mod tests {
                     name: "music_queue".to_string(),
                     arguments: json!({"action": "queue_list"}),
                 },
-                legacy_ctx,
+                make_legacy_ctx(),
                 &allow_music,
-                &TurnToolState::default(),
+                &legacy_state,
             )
             .await;
         assert_eq!(legacy_sub, "Tool not found");
@@ -1044,6 +1081,38 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with(TOOL_OUTPUT_TRUNCATION_NOTICE));
+
+        // web_search 已带条数尾注但整包仍超限时：剥离会失真的条数尾注，改挂统一字符截断提示
+        let search_envelope = json!({
+            "status": "ok",
+            "trust": "untrusted_external",
+            "truncated": true,
+            "result": format!(
+                "External web content follows.\n\nSources:\n{}\n\n(Showing the first 20 sources. Refine the query for more.)",
+                "- [item](https://example.com) — 摘要内容\n".repeat(1_000)
+            ),
+        });
+        let fitted_search = format_tool_value(search_envelope, MAX_TOOL_OUTPUT_CHARS);
+        assert!(fitted_search.chars().count() <= MAX_TOOL_OUTPUT_CHARS);
+        let parsed: Value = serde_json::from_str(&fitted_search).expect("must remain valid JSON");
+        assert_eq!(parsed["truncated"], true);
+        let search_result = parsed["result"].as_str().unwrap();
+        assert!(
+            !search_result.contains("Showing the first 20 sources"),
+            "stale source count footer must not remain after char-budget truncation"
+        );
+        assert!(search_result.ends_with(TOOL_OUTPUT_TRUNCATION_NOTICE));
+
+        // 非 external-web 工具即便碰巧含 truncated + result + `\n\n(...)`，也不走外部信封分支，
+        // 统一走文本截断并附带 TOOL_OUTPUT_TRUNCATION_NOTICE
+        let non_web_envelope = json!({
+            "truncated": true,
+            "result": format!("{}\n\n(ordinary note)", "数据".repeat(MAX_TOOL_OUTPUT_CHARS)),
+        });
+        let fitted_non_web = format_tool_value(non_web_envelope, MAX_TOOL_OUTPUT_CHARS);
+        assert!(fitted_non_web.chars().count() <= MAX_TOOL_OUTPUT_CHARS);
+        assert!(fitted_non_web.ends_with(TOOL_OUTPUT_TRUNCATION_NOTICE));
+        assert!(!fitted_non_web.contains("(ordinary note)"));
     }
 
     #[test]

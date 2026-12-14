@@ -32,9 +32,7 @@ pub struct StreamCallbacks {
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
     /// 返回当前步骤暴露给模型的工具 schema 列表；每轮循环开始前重新读取。
-    fn tool_schemas(&self) -> Vec<Value> {
-        Vec::new()
-    }
+    fn tool_schemas(&self) -> Vec<Value>;
 
     async fn execute(&self, call: &ToolCall) -> String;
 }
@@ -334,6 +332,10 @@ mod tests {
 
         #[async_trait]
         impl ToolExecutor for CancellingExecutor {
+            fn tool_schemas(&self) -> Vec<Value> {
+                Vec::new()
+            }
+
             async fn execute(&self, _call: &ToolCall) -> String {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.cancel.cancel();
@@ -360,6 +362,10 @@ mod tests {
 
     #[async_trait]
     impl ToolExecutor for CountingExecutor {
+        fn tool_schemas(&self) -> Vec<Value> {
+            Vec::new()
+        }
+
         async fn execute(&self, _call: &ToolCall) -> String {
             self.calls.fetch_add(1, Ordering::SeqCst);
             "ok".to_string()
@@ -658,6 +664,10 @@ mod tests {
 
         #[async_trait]
         impl ToolExecutor for RecordingExecutor {
+            fn tool_schemas(&self) -> Vec<Value> {
+                Vec::new()
+            }
+
             async fn execute(&self, call: &ToolCall) -> String {
                 self.events
                     .lock()

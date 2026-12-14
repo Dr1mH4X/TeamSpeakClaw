@@ -34,25 +34,12 @@ pub(crate) const CORE_ACTIONS: &[&str] = &[
     "volume",
 ];
 
-const CORE_SCHEMA_ACTIONS: &[&str] = &[
-    "status",
-    "features",
-    "play",
-    "pause",
-    "stop",
-    "next",
-    "previous",
-    "skip",
-    "seek",
-    "search",
-    "queue_netease",
-    "queue_qqmusic",
-    "resolve_share",
-    "repeat",
-    "shuffle",
-    "volume",
-    LOAD_MODULES_ACTION,
-];
+fn core_schema_actions() -> Vec<&'static str> {
+    let mut actions = Vec::with_capacity(CORE_ACTIONS.len() + 1);
+    actions.extend_from_slice(CORE_ACTIONS);
+    actions.push(LOAD_MODULES_ACTION);
+    actions
+}
 
 const SOURCES_ACTIONS: &[&str] = &[
     "queue_bilibili",
@@ -155,7 +142,7 @@ impl MusicModule {
                 "Inspect and manage the NeteaseTSBot playback queue (list, jump, remove, clear, deduplicate, shuffle order). Destructive: 'queue_clear' empties the entire playback queue; only call it when the user explicitly requests clearing the queue."
             }
             Self::SavedQueues => {
-                "List, save, load, and delete NeteaseTSBot saved queues. Destructive: 'delete_saved_queue' irreversibly deletes a saved queue, and 'save_queue' defaults to overwrite=true (overwriting any existing saved queue with the same name); only delete or overwrite when the user explicitly requests it."
+                "List, save, load, and delete NeteaseTSBot saved queues. Destructive: 'delete_saved_queue' irreversibly deletes a saved queue, and 'save_queue' with overwrite=true replaces an existing saved queue with the same name (defaults to false); only delete or overwrite when the user explicitly requests it."
             }
             Self::Extras => {
                 "Access NeteaseTSBot play history, listening stats, history replay, lyrics, audio FX presets, and the sleep timer."
@@ -434,14 +421,15 @@ fn tsbot_core_schema() -> Value {
             json!({
                 "type": "string",
                 "description": "Action or 'load_modules'.",
-                "enum": CORE_SCHEMA_ACTIONS
+                "enum": core_schema_actions()
             }),
         ),
         (
             "modules",
             json!({
                 "type": "array",
-                "description": "Modules to load for 'load_modules'.",
+                "description": "Non-empty modules to load for 'load_modules'.",
+                "minItems": 1,
                 "items": {
                     "type": "string",
                     "enum": MusicModule::NAMES
@@ -739,7 +727,7 @@ fn tsbot_saved_queues_schema() -> Value {
             "action",
             json!({
                 "type": "string",
-                "description": "Saved-queue action. Destructive: 'delete_saved_queue' irreversibly deletes a saved queue; 'save_queue' overwrites same-name queues by default (overwrite=true). Only delete or overwrite when explicitly requested.",
+                "description": "Saved-queue action. Destructive: 'delete_saved_queue' irreversibly deletes a saved queue; 'save_queue' defaults overwrite=false and overwrites same-name queues only when overwrite=true. Only delete or overwrite when explicitly requested.",
                 "enum": SAVED_QUEUES_ACTIONS
             }),
         ),
@@ -769,7 +757,7 @@ fn tsbot_saved_queues_schema() -> Value {
             "overwrite",
             json!({
                 "type": "boolean",
-                "description": "For 'save_queue': defaults to true and overwrites an existing saved queue with the same name. Set false unless the user explicitly asks to overwrite."
+                "description": "For 'save_queue': defaults to false. Set true only when the user explicitly asks to overwrite an existing saved queue with the same name."
             }),
         ),
         (
@@ -979,7 +967,8 @@ mod tests {
         }
 
         let core_schema = tool.parameters();
-        assert_eq!(enum_values(&core_schema, "action"), CORE_SCHEMA_ACTIONS);
+        assert_eq!(enum_values(&core_schema, "action"), core_schema_actions());
+        assert_eq!(core_schema["properties"]["modules"]["minItems"], 1);
         assert_eq!(
             core_schema["properties"]["modules"]["items"]["enum"]
                 .as_array()
@@ -1103,7 +1092,7 @@ mod tests {
         assert!(saved_desc.to_lowercase().contains("destructive"));
         assert!(saved_action_desc.contains("delete_saved_queue"));
         assert!(saved_action_desc.contains("save_queue"));
-        assert!(overwrite_desc.contains("true"));
+        assert!(overwrite_desc.contains("false"));
         assert!(overwrite_desc.to_lowercase().contains("overwrite"));
     }
 

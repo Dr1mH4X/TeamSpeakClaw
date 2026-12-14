@@ -23,7 +23,7 @@ const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_BODY_CHARS: usize = 100_000;
 const MAX_OUTPUT_CHARS: usize = 20_000;
 const MAX_REDIRECTS: usize = 5;
-const TRUNCATION_FOOTER: &str =
+pub(crate) const TRUNCATION_FOOTER: &str =
     "\n\n(Content truncated. Fetch a more specific URL or section for the full text.)";
 
 pub struct WebFetch;

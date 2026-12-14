@@ -44,6 +44,25 @@ impl SearchOutcome {
     }
 }
 
+const SEARCH_TRUNCATION_PREFIX: &str = "\n\n(Showing the first ";
+const SEARCH_TRUNCATION_SUFFIX: &str = " sources. Refine the query for more.)";
+
+/// 若文本末尾带有 `render_search_output` 生成的来源条数截断尾注，则将其剥离，
+/// 便于外层字符预算二次截断时替换为统一提示而不保留失真的条数声明。
+pub(crate) fn strip_search_truncation_footer(text: &str) -> &str {
+    let Some(without_suffix) = text.strip_suffix(SEARCH_TRUNCATION_SUFFIX) else {
+        return text;
+    };
+    let Some((head, count)) = without_suffix.rsplit_once(SEARCH_TRUNCATION_PREFIX) else {
+        return text;
+    };
+    if !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) {
+        head
+    } else {
+        text
+    }
+}
+
 /// Render one search result as the single model-facing text block.
 pub(crate) fn render_search_output(outcome: &SearchOutcome) -> String {
     let mut parts = vec![EXTERNAL_WEB_CONTENT_NOTICE.to_string()];
@@ -79,8 +98,10 @@ pub(crate) fn render_search_output(outcome: &SearchOutcome) -> String {
 
     if outcome.truncated {
         parts.push(format!(
-            "(Showing the first {} sources. Refine the query for more.)",
-            outcome.sources.len()
+            "{}{}{}",
+            SEARCH_TRUNCATION_PREFIX.trim_start_matches('\n'),
+            outcome.sources.len(),
+            SEARCH_TRUNCATION_SUFFIX
         ));
     }
     parts.join("\n\n")
