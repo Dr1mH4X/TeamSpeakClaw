@@ -7,10 +7,6 @@
     "message": "Docs",
     "description": "Navbar item with label 文档"
   },
-  "item.label.博客": {
-    "message": "Blog",
-    "description": "Navbar item with label 博客"
-  },
   "logo.alt": {
     "message": "TeamSpeakClaw Logo",
     "description": "The alt text of navbar logo"
@@ -18,5 +14,9 @@
   "item.label.GitHub": {
     "message": "GitHub",
     "description": "Navbar item with label GitHub"
+  },
+  "item.label.赞助": {
+    "message": "Sponsor",
+    "description": "Navbar item with label 赞助"
   }
 }
