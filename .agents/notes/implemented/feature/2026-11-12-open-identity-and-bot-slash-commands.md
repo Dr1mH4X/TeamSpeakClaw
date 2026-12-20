@@ -9,7 +9,7 @@ Status: implemented
 ## Decision
 
 - **两阶段开放协议挂载**（`src/adapter/headless/open_protocol.rs`）：依托 `tsclient-rs` 的 `open-protocol` 托管能力（含进房防抖、按对端与动作隔离的冷却窗口及全局令牌桶限流），第一阶段经 `tsclient:identity` 轻量声明 `bot` 类型、`TeamSpeakClaw` 名称、版本与按需的 `chat:slash_commands` 标签；第二阶段仅在收到单播 `tsclient:commands` `list_req` 时回执 `list_ack`。
-- **仅宣告首个合法原生直呼主命令**：从 `config.voice_replay.direct_commands` 过滤掉裸命令、多前缀、含空白或超长项，只下发首个合法的本地语音回放主命令及其单字符 `command_prefix`（默认 `!` + `replay`），不下发别名、外部音乐机器人命令或大模型通用工具；无可用命令时自动撤下 `chat:slash_commands` 能力标签。
+- **仅宣告兼容的单个主触发前缀与主直呼命令**：从 `config.bot.trigger_prefixes` 与 `config.voice_replay.direct_commands` 过滤掉裸前缀、多前缀、含空白或控制字符、超长及超单包预算的条目，在 OpenProtocol v1 单个列表级 `command_prefix` 约束下（兼容 `!` 与 `/` 的对称回放匹配）优先同时下发不重名的首个主触发前缀（默认 `!` + `tsclaw`）与首个原生语音回放主命令（默认 `!` + `replay`）；无法共享前缀或重名时回退为仅下发主回放命令，未启用语音回放时仅下发主触发前缀。不下发别名、外部音乐机器人命令或大模型通用工具；两者均无可用命令时自动撤下 `chat:slash_commands` 能力标签。
 - **对称前缀直通**（`src/tools/voice_replay.rs`）：`parse_direct_command` 对称识别 `/` 与 `!` 前缀（如 `/replay` 与 `!replay`、`/回放` 与 `!回放`），私信与频道触发均直接本地回放，零模型调用开销。
 - **三态在线状态与 `away_message` 剥离**（`src/adapter/headless/event.rs`、`src/tools/information.rs`）：在线快照与 `GetClientInfo` 暴露 `away`、`input_muted`、`output_muted`、`channel_commander` 的 `Option<bool>` 三态语义；合入快照前必须同时校验 `clid` 与非空 `uid` 一致，并全局剔除 `client_away_message` 自由文本。
 
@@ -21,4 +21,4 @@ Status: implemented
 
 ## Consequences
 
-FlSpeak 等兼容客户端可自动点亮机器人徽标并在私信 `/` 输入时补全原生语音回放指令，同时保持单包体积与请求频率处于服务端 Anti-Flood 安全边界内。
+FlSpeak 等兼容客户端可自动点亮机器人徽标，并在命令补全中提示频道对话触发前缀与原生语音回放指令，同时保持单包体积与请求频率处于服务端 Anti-Flood 安全边界内。

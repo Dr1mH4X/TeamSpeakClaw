@@ -6,7 +6,7 @@
 
 - 管理身份文件读写与安全等级升级，开启 `tsclient-rs` 内置 `ReconnectOptions`，在 `on_view_ready` 中按 `client.session()` 幂等恢复全服订阅、静音硬件标志与默认频道。
 - `actor` 独占出站音频节拍发送，并将入站语音帧按 `session` 隔离分发至 `SpeakerRings` 与 gRPC 事件流；`text_util::send_text_message()` 独占出站 UTF-8 字节分片发送。
-- `open_protocol` 挂载 `tsclient-rs` 托管的 `bot` 身份声明与原生语音回放主命令发现。
+- `open_protocol` 挂载 `tsclient-rs` 托管的 `bot` 身份声明，以及主频道触发前缀（`bot.trigger_prefixes`）与原生语音回放主命令（`voice_replay.direct_commands`）发现。
 
 ## 关键路径与序列
 
