@@ -776,13 +776,19 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
 fn website_bilingual_docs_stay_structurally_mirrored() {
     let root = repo_root();
     assert!(
-        root.join("website/pnpm-lock.yaml").exists(),
-        "website/pnpm-lock.yaml must exist"
+        root.join("website/bun.lock").exists(),
+        "website/bun.lock must exist"
     );
-    assert!(
-        !root.join("website/package-lock.json").exists(),
-        "website uses pnpm exclusively; stale package-lock.json must not exist"
-    );
+    for stale_lock in [
+        "website/package-lock.json",
+        "website/pnpm-lock.yaml",
+        "website/pnpm-workspace.yaml",
+    ] {
+        assert!(
+            !root.join(stale_lock).exists(),
+            "website uses bun exclusively; stale {stale_lock} must not exist"
+        );
+    }
 
     let zh_dir = root.join("website/docs");
     let en_dir = root.join("website/i18n/en/docusaurus-plugin-content-docs/current");
