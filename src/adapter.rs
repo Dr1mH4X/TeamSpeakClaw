@@ -22,7 +22,7 @@ use crate::adapter::reconnect::wait_with_timeout;
 use crate::config::AppConfig;
 use crate::llm::LlmEngine;
 use crate::permission::PermissionGate;
-use crate::router::{EventRouter, RouterContext, RouterExit};
+use crate::router::{EventRouter, ImRouterHandles, RouterContext, RouterExit};
 use crate::tools::ToolRegistry;
 use crate::ui::{ImUiStatus, Ui};
 
@@ -237,22 +237,29 @@ async fn run_connected_session(
 
     // IM 连接器非阻塞启动且完全故障隔离：单个或全部 IM 连接器初始化/建连失败，
     // 仅在 UI 呈现降级/离线状态，绝不阻止或中断 TeamSpeak 主会话。
-    let connectors = match im::start_connectors(&context.config.im_connectors, im_shutdown.clone())
-    {
-        Some(registry) => {
-            ui.set_im_status(aggregate_im_status(&registry.snapshot_states()));
-            if registry.len() > 0 {
-                ui.step_ok("im", format!("{} connector(s) starting", registry.len()));
-                Some(registry)
-            } else {
-                None
+    // 启动后立即同步预订阅事件流，避免 headless/TS 就绪等待期间连接器收到的首批事件在零订阅者时被静默丢弃。
+    let (connectors, im_router_handles) =
+        match im::start_connectors(&context.config.im_connectors, im_shutdown.clone()) {
+            Some(registry) => {
+                ui.set_im_status(aggregate_im_status(&registry.snapshot_states()));
+                if registry.len() > 0 {
+                    ui.step_ok("im", format!("{} connector(s) starting", registry.len()));
+                    let subscriptions = registry.subscribe_all();
+                    let handles = ImRouterHandles {
+                        connectors: registry.clone(),
+                        subscriptions,
+                        shutdown: im_shutdown.clone(),
+                    };
+                    (Some(registry), Some(handles))
+                } else {
+                    (None, None)
+                }
             }
-        }
-        None => {
-            ui.set_im_status(ImUiStatus::Off);
-            None
-        }
-    };
+            None => {
+                ui.set_im_status(ImUiStatus::Off);
+                (None, None)
+            }
+        };
 
     let voice_bridge_state = lifecycle::BridgeReadiness::default();
     let ts_router = EventRouter::new_with_clients(
@@ -320,21 +327,25 @@ async fn run_connected_session(
         }
     };
 
-    let routers = crate::router::run_routers(
-        context,
-        adapter.clone(),
-        ts_router,
-        connectors.clone(),
-        shutdown,
-    );
-    tokio::pin!(routers);
+    // 将 routers future 严格限定在独立作用域内：若 headless 组件故障抢先退出，
+    // routers 立即释放并触发 IM 路由任务停机/中止，避免僵尸任务残留至断连清理或下一次重连。
+    let result = {
+        let routers = crate::router::run_routers(
+            context,
+            adapter.clone(),
+            ts_router,
+            im_router_handles,
+            shutdown,
+        );
+        tokio::pin!(routers);
 
-    let result = tokio::select! {
-        biased;
-        result = &mut routers => result,
-        component = wait_headless_failure(headless_runtime.failure_receiver()) => {
-            error!("Headless component {component} failed; ending session to trigger reconnection");
-            Err(anyhow::anyhow!("headless component {component} failed"))
+        tokio::select! {
+            biased;
+            result = &mut routers => result,
+            component = wait_headless_failure(headless_runtime.failure_receiver()) => {
+                error!("Headless component {component} failed; ending session to trigger reconnection");
+                Err(anyhow::anyhow!("headless component {component} failed"))
+            }
         }
     };
 

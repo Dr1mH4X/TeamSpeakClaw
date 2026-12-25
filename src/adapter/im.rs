@@ -17,8 +17,37 @@ pub use crate::config::{ChatKind, ConnectorPlatform, ImConnectorConfig};
 use crate::llm::context::SessionSource;
 
 pub(crate) const CONNECTOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 注册表外层停机看门狗必须宽于单个连接器的内部 `join_or_abort` 超时，
+/// 否则外层超时会抢先取消 `shutdown()` future，导致内层无法执行 `handle.abort()`。
+const REGISTRY_SHUTDOWN_GUARD_TIMEOUT: Duration = Duration::from_secs(6);
 /// 上游 IM HTTP 响应体最大读取字节数（保护内存免受异常网关或反代超大响应体拖垮）。
 pub(crate) const MAX_IM_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// 停机护栏：若 `shutdown()` 在等待后台任务退出期间被外部提前取消或丢弃，
+/// 确保在 `Drop` 时强制 `abort()` 后台任务，避免泄漏悬空任务。
+pub(crate) struct AbortHandleOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortHandleOnDrop {
+    pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(crate) fn handle_mut(&mut self) -> Option<&mut tokio::task::JoinHandle<()>> {
+        self.0.as_mut()
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortHandleOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// 单个 IM 连接器的实时连接状态，供 UI 聚合展示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +151,18 @@ impl ConnectorRegistry {
         &self.entries
     }
 
+    /// 同步预订阅全部已启动连接器的事件流，消除连接器启动后与路由消费前之间的启动窗口丢消息竞态。
+    pub fn subscribe_all(&self) -> Vec<(ConnectorEntry, broadcast::Receiver<ImInboundEvent>)> {
+        self.entries
+            .iter()
+            .cloned()
+            .map(|entry| {
+                let rx = entry.connector.subscribe();
+                (entry, rx)
+            })
+            .collect()
+    }
+
     /// 采集所有已启用连接器的当前状态快照（包含初始化失败的实例，计为 `ConnectorState::Down`）。
     pub fn snapshot_states(&self) -> Vec<ConnectorState> {
         let mut states = Vec::with_capacity(self.entries.len() + self.init_failed_count);
@@ -188,13 +229,13 @@ impl ConnectorRegistry {
     /// 并发关闭全部连接器，避免单连接器停机卡顿放大为串行 `N * timeout`。
     pub async fn shutdown_all(&self) {
         let shutdowns = self.entries.iter().map(|entry| async move {
-            if wait_with_timeout(entry.connector.shutdown(), CONNECTOR_SHUTDOWN_TIMEOUT)
+            if wait_with_timeout(entry.connector.shutdown(), REGISTRY_SHUTDOWN_GUARD_TIMEOUT)
                 .await
                 .is_none()
             {
                 warn!(
                     connector_id = %entry.config.id,
-                    timeout_secs = CONNECTOR_SHUTDOWN_TIMEOUT.as_secs(),
+                    timeout_secs = REGISTRY_SHUTDOWN_GUARD_TIMEOUT.as_secs(),
                     "Timed out while shutting down IM connector"
                 );
             }
@@ -372,8 +413,14 @@ pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     text.replace(secret, "[REDACTED]")
 }
 
+/// 先脱敏再按字符上限截断上游 HTTP 错误体，防止敏感凭据跨截断边界时残留明文前缀。
+pub(crate) fn redact_and_bound_error_body(body: &str, secret: &str, max_chars: usize) -> String {
+    let redacted = redact_secret(body, secret);
+    bound_error_body(&redacted, max_chars)
+}
+
 /// 有界截断上游 HTTP 错误体，防止日志与工具错误被超大响应撑爆。
-pub(crate) fn bound_error_body(body: &str, max_chars: usize) -> String {
+fn bound_error_body(body: &str, max_chars: usize) -> String {
     let trimmed = body.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
@@ -597,5 +644,29 @@ mod tests {
         let cleaned = redact_secret(&raw, secret);
         assert!(!cleaned.contains(secret));
         assert!(cleaned.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_and_bound_error_body_never_leaks_partial_secret_at_truncation_boundary() {
+        let secret = "123456:SUPER-SECRET-TOKEN";
+        // 让密文恰好横跨 300 字符截断边界
+        let prefix = "x".repeat(295);
+        let raw = format!("{prefix}{secret}/sendMessage");
+        let safe = redact_and_bound_error_body(&raw, secret, 300);
+        assert!(
+            !safe.contains("123456"),
+            "partial secret prefix leaked across truncation boundary: {safe}"
+        );
+        assert!(safe.chars().count() <= 301);
+    }
+
+    #[tokio::test]
+    async fn abort_handle_on_drop_aborts_pending_task() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let abort_check = handle.abort_handle();
+        let guard = AbortHandleOnDrop::new(handle);
+        drop(guard);
+        tokio::task::yield_now().await;
+        assert!(abort_check.is_finished());
     }
 }

@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::adapter::im::{
-    bound_error_body, read_bounded_body, redact_secret, split_text_utf16, ChatKind,
-    ConnectorPlatform, ConnectorState, ImConnector, ImInboundEvent, CONNECTOR_SHUTDOWN_TIMEOUT,
+    read_bounded_body, redact_and_bound_error_body, redact_secret, split_text_utf16,
+    AbortHandleOnDrop, ChatKind, ConnectorPlatform, ConnectorState, ImConnector, ImInboundEvent,
+    CONNECTOR_SHUTDOWN_TIMEOUT,
 };
 use crate::adapter::lifecycle::{run_retry_loop, AttemptOutcome, ReconnectState};
 use crate::adapter::reconnect::join_or_abort;
@@ -170,50 +171,101 @@ impl SatoriIdentity {
     }
 
     fn apply_ready(&mut self, logins: &[SatoriLogin]) {
+        // 优先选择同时携带完整 platform 与 self_id 的匹配登录项，避免残缺条目导致后续回填歧义；
+        // 重连收到新的 READY 时按该登录项原子刷新未配置字段，防止跨平台旧值残留。
         let matched = logins
             .iter()
-            .find(|login| self.matches_filter(login.platform.as_deref(), login.resolved_self_id()));
+            .find(|login| {
+                self.matches_configured_filter(login.platform.as_deref(), login.resolved_self_id())
+                    && login
+                        .platform
+                        .as_deref()
+                        .and_then(non_empty_trimmed)
+                        .is_some()
+                    && login
+                        .resolved_self_id()
+                        .and_then(non_empty_trimmed)
+                        .is_some()
+            })
+            .or_else(|| {
+                logins.iter().find(|login| {
+                    self.matches_configured_filter(
+                        login.platform.as_deref(),
+                        login.resolved_self_id(),
+                    )
+                })
+            });
         if let Some(login) = matched {
             if self.configured_platform.is_none() {
-                if let Some(platform) = login.platform.as_deref().and_then(non_empty_trimmed) {
-                    self.resolved_platform = Some(platform);
-                }
+                self.resolved_platform = login.platform.as_deref().and_then(non_empty_trimmed);
             }
             if self.configured_self_id.is_none() {
-                if let Some(self_id) = login.resolved_self_id().and_then(non_empty_trimmed) {
-                    self.resolved_self_id = Some(self_id);
-                }
+                self.resolved_self_id = login.resolved_self_id().and_then(non_empty_trimmed);
             }
         }
     }
 
-    /// 仅当事件先命中配置的 platform/self_id 过滤条件时，才回填缺失的运行期路由身份，
-    /// 避免多平台 Satori 桥上的其他平台事件污染本连接器的出站路由头。
+    /// 仅当事件命中当前活跃路由身份且与已解析字段一致时，才回填缺失字段，
+    /// 避免多平台 Satori 桥将不同平台的 `platform` 与 `self_id` 拼接污染出站路由头。
     fn apply_event_fallback(&mut self, platform: Option<&str>, self_id: Option<&str>) {
-        if !self.matches_filter(platform, self_id) {
+        let platform = platform.and_then(non_empty_trimmed);
+        let self_id = self_id.and_then(non_empty_trimmed);
+        if !self.matches_active_identity(platform.as_deref(), self_id.as_deref()) {
             return;
         }
-        if self.resolved_platform.is_none() {
-            if let Some(platform) = platform.and_then(non_empty_trimmed) {
+        let can_fill_platform = self.resolved_platform.is_none()
+            && (self.resolved_self_id.is_none()
+                || self_id.as_deref() == self.resolved_self_id.as_deref());
+        let can_fill_self_id = self.resolved_self_id.is_none()
+            && (self.resolved_platform.is_none()
+                || platform.as_deref() == self.resolved_platform.as_deref());
+
+        if can_fill_platform {
+            if let Some(platform) = platform {
                 self.resolved_platform = Some(platform);
             }
         }
-        if self.resolved_self_id.is_none() {
-            if let Some(self_id) = self_id.and_then(non_empty_trimmed) {
+        if can_fill_self_id {
+            if let Some(self_id) = self_id {
                 self.resolved_self_id = Some(self_id);
             }
         }
     }
 
-    fn matches_filter(&self, platform: Option<&str>, self_id: Option<&str>) -> bool {
+    fn matches_configured_filter(&self, platform: Option<&str>, self_id: Option<&str>) -> bool {
+        let platform = platform.and_then(non_empty_trimmed);
+        let self_id = self_id.and_then(non_empty_trimmed);
         let platform_ok = self
             .configured_platform
             .as_deref()
-            .is_none_or(|want| platform == Some(want));
+            .is_none_or(|want| platform.as_deref() == Some(want));
         let self_ok = self
             .configured_self_id
             .as_deref()
-            .is_none_or(|want| self_id == Some(want));
+            .is_none_or(|want| self_id.as_deref() == Some(want));
+        platform_ok && self_ok
+    }
+
+    /// 检查事件是否归属本连接器当前绑定的活跃登录身份（配置过滤严格匹配；运行期绑定后拒绝异平台事件）。
+    fn matches_active_identity(&self, platform: Option<&str>, self_id: Option<&str>) -> bool {
+        let platform = platform.and_then(non_empty_trimmed);
+        let self_id = self_id.and_then(non_empty_trimmed);
+        let platform_ok = match (
+            self.configured_platform.as_deref(),
+            self.resolved_platform.as_deref(),
+        ) {
+            (Some(want), _) => platform.as_deref() == Some(want),
+            (None, Some(active)) => platform.as_deref().is_none_or(|p| p == active),
+            (None, None) => true,
+        };
+        let self_ok = match (
+            self.configured_self_id.as_deref(),
+            self.resolved_self_id.as_deref(),
+        ) {
+            (Some(want), _) => self_id.as_deref() == Some(want),
+            (None, Some(active)) => self_id.as_deref().is_none_or(|s| s == active),
+            (None, None) => true,
+        };
         platform_ok && self_ok
     }
 
@@ -271,7 +323,7 @@ pub struct SatoriConnector {
     token: String,
     http: reqwest::Client,
     identity: Arc<StdMutex<SatoriIdentity>>,
-    event_tx: broadcast::Sender<ImInboundEvent>,
+    event_tx: StdMutex<Option<broadcast::Sender<ImInboundEvent>>>,
     state_tx: watch::Sender<ConnectorState>,
     shutdown: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -308,7 +360,7 @@ impl SatoriConnector {
             token,
             http,
             identity,
-            event_tx,
+            event_tx: StdMutex::new(Some(event_tx)),
             state_tx,
             shutdown,
             task: Mutex::new(Some(task)),
@@ -331,7 +383,15 @@ impl ImConnector for SatoriConnector {
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ImInboundEvent> {
-        self.event_tx.subscribe()
+        let guard = self.event_tx.lock().expect("satori event_tx lock poisoned");
+        match guard.as_ref() {
+            Some(tx) => tx.subscribe(),
+            None => {
+                let (tx, rx) = broadcast::channel(1);
+                drop(tx);
+                rx
+            }
+        }
     }
 
     async fn send_text(&self, chat_id: &str, text: &str) -> Result<()> {
@@ -387,10 +447,8 @@ impl ImConnector for SatoriConnector {
                 let raw_body = read_bounded_body(response, MAX_ERROR_BODY_BYTES, true, &self.token)
                     .await
                     .unwrap_or_default();
-                let safe_body = redact_secret(
-                    &bound_error_body(&raw_body, MAX_API_ERROR_BODY_CHARS),
-                    &self.token,
-                );
+                let safe_body =
+                    redact_and_bound_error_body(&raw_body, &self.token, MAX_API_ERROR_BODY_CHARS);
                 anyhow::bail!(
                     "Satori message.create HTTP {}: {}",
                     status.as_u16(),
@@ -405,17 +463,25 @@ impl ImConnector for SatoriConnector {
     async fn shutdown(&self) {
         self.shutdown.cancel();
         self.state_tx.send_replace(ConnectorState::Down);
+        self.event_tx
+            .lock()
+            .expect("satori event_tx lock poisoned")
+            .take();
         let handle = self.task.lock().await.take();
-        if let Some(mut handle) = handle {
-            if let Err(err) =
-                join_or_abort(&mut handle, "Satori connector", CONNECTOR_SHUTDOWN_TIMEOUT).await
-            {
-                warn!(
-                    connector_id = %self.id,
-                    error = %err,
-                    "Satori runtime task failed during shutdown"
-                );
+        if let Some(handle) = handle {
+            let mut guard = AbortHandleOnDrop::new(handle);
+            if let Some(task) = guard.handle_mut() {
+                if let Err(err) =
+                    join_or_abort(task, "Satori connector", CONNECTOR_SHUTDOWN_TIMEOUT).await
+                {
+                    warn!(
+                        connector_id = %self.id,
+                        error = %err,
+                        "Satori runtime task failed during shutdown"
+                    );
+                }
             }
+            guard.disarm();
         }
     }
 }
@@ -423,6 +489,14 @@ impl ImConnector for SatoriConnector {
 impl Drop for SatoriConnector {
     fn drop(&mut self) {
         self.shutdown.cancel();
+        if let Ok(mut guard) = self.event_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.task.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -673,7 +747,7 @@ fn parse_satori_event(
     let event_platform = event.resolved_platform();
     let event_self_id = event.resolved_self_id();
 
-    if !identity.matches_filter(event_platform, event_self_id) {
+    if !identity.matches_active_identity(event_platform, event_self_id) {
         return None;
     }
     let effective_self = identity.effective_self_id(event_self_id);
@@ -967,6 +1041,54 @@ mod tests {
     }
 
     #[test]
+    fn multi_login_ready_filters_other_platforms_and_blocks_cross_platform_splice() {
+        // 默认未显式指定 platform/self_id 时，READY 应绑定首个完整登录项并拦截其他平台事件
+        let cfg = ImConnectorConfig::test_satori("sat-multi");
+        let mut identity = SatoriIdentity::from_config(&cfg);
+        identity.apply_ready(&[
+            SatoriLogin {
+                platform: Some("qq".to_string()),
+                self_id: Some("bot-qq".to_string()),
+                user: None,
+            },
+            SatoriLogin {
+                platform: Some("discord".to_string()),
+                self_id: Some("bot-dc".to_string()),
+                user: None,
+            },
+        ]);
+        assert_eq!(
+            identity.outbound_headers(),
+            Some(("qq".to_string(), "bot-qq".to_string()))
+        );
+
+        let discord_event: SatoriEvent = serde_json::from_value(serde_json::json!({
+            "type": "message-created",
+            "login": { "platform": "discord", "self_id": "bot-dc" },
+            "channel": { "id": "dc-1", "type": 1 },
+            "user": { "id": "u-1", "name": "Alice" },
+            "message": { "content": "hi" }
+        }))
+        .unwrap();
+        assert!(
+            parse_satori_event("sat-multi", &identity, discord_event).is_none(),
+            "events from non-bound login must not enter this connector and misroute replies"
+        );
+
+        // READY 为空时，不得将事件 1 的 platform 与事件 2 的异平台 self_id 拼在一起
+        let mut fallback = SatoriIdentity::from_config(&cfg);
+        fallback.apply_event_fallback(Some("qq"), None);
+        fallback.apply_event_fallback(Some("discord"), Some("bot-dc"));
+        fallback.apply_event_fallback(None, Some("bot-dc"));
+        assert_eq!(fallback.outbound_headers(), None);
+        fallback.apply_event_fallback(Some("qq"), Some("bot-qq"));
+        assert_eq!(
+            fallback.outbound_headers(),
+            Some(("qq".to_string(), "bot-qq".to_string()))
+        );
+    }
+
+    #[test]
     fn parses_satori_events_with_filters_and_self_exclusion() {
         let mut cfg = ImConnectorConfig::test_satori("sat-qq");
         cfg.satori_platform = "qq".to_string();
@@ -1127,6 +1249,12 @@ mod tests {
 
         connector.shutdown().await;
         assert_eq!(*connector.connection_state().borrow(), ConnectorState::Down);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("subscriber must observe closure after Satori shutdown"),
+            Err(broadcast::error::RecvError::Closed)
+        ));
         server.await.unwrap();
     }
 

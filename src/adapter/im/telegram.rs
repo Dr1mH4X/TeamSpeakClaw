@@ -10,9 +10,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::adapter::im::{
-    bound_error_body, read_bounded_body, redact_secret, split_text_utf16, ChatKind,
-    ConnectorPlatform, ConnectorState, ImConnector, ImInboundEvent, CONNECTOR_SHUTDOWN_TIMEOUT,
-    MAX_IM_HTTP_RESPONSE_BYTES,
+    read_bounded_body, redact_and_bound_error_body, redact_secret, split_text_utf16,
+    AbortHandleOnDrop, ChatKind, ConnectorPlatform, ConnectorState, ImConnector, ImInboundEvent,
+    CONNECTOR_SHUTDOWN_TIMEOUT, MAX_IM_HTTP_RESPONSE_BYTES,
 };
 use crate::adapter::lifecycle::{run_retry_loop, AttemptOutcome, ReconnectState};
 use crate::adapter::reconnect::join_or_abort;
@@ -132,10 +132,8 @@ impl TelegramClient {
             let raw_body = read_bounded_body(response, MAX_ERROR_BODY_BYTES, true, &self.bot_token)
                 .await
                 .unwrap_or_default();
-            let safe_body = redact_secret(
-                &bound_error_body(&raw_body, MAX_API_ERROR_BODY_CHARS),
-                &self.bot_token,
-            );
+            let safe_body =
+                redact_and_bound_error_body(&raw_body, &self.bot_token, MAX_API_ERROR_BODY_CHARS);
             anyhow::bail!(
                 "Telegram {} HTTP {}: {}",
                 method,
@@ -160,12 +158,7 @@ impl TelegramClient {
             let desc = envelope
                 .description
                 .as_deref()
-                .map(|d| {
-                    redact_secret(
-                        &bound_error_body(d, MAX_API_ERROR_BODY_CHARS),
-                        &self.bot_token,
-                    )
-                })
+                .map(|d| redact_and_bound_error_body(d, &self.bot_token, MAX_API_ERROR_BODY_CHARS))
                 .unwrap_or_else(|| "unknown error".to_string());
             anyhow::bail!("Telegram {} API error ({}): {}", method, code, desc);
         }
@@ -209,7 +202,7 @@ impl TelegramClient {
 /// 基于 `reqwest` Long Polling 的 Telegram Bot 连接器。
 pub struct TelegramConnector {
     client: TelegramClient,
-    event_tx: broadcast::Sender<ImInboundEvent>,
+    event_tx: StdMutex<Option<broadcast::Sender<ImInboundEvent>>>,
     state_tx: watch::Sender<ConnectorState>,
     shutdown: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -255,7 +248,7 @@ impl TelegramConnector {
 
         Ok(Arc::new(Self {
             client,
-            event_tx,
+            event_tx: StdMutex::new(Some(event_tx)),
             state_tx,
             shutdown,
             task: Mutex::new(Some(task)),
@@ -278,7 +271,18 @@ impl ImConnector for TelegramConnector {
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ImInboundEvent> {
-        self.event_tx.subscribe()
+        let guard = self
+            .event_tx
+            .lock()
+            .expect("telegram event_tx lock poisoned");
+        match guard.as_ref() {
+            Some(tx) => tx.subscribe(),
+            None => {
+                let (tx, rx) = broadcast::channel(1);
+                drop(tx);
+                rx
+            }
+        }
     }
 
     async fn send_text(&self, chat_id: &str, text: &str) -> Result<()> {
@@ -299,21 +303,25 @@ impl ImConnector for TelegramConnector {
     async fn shutdown(&self) {
         self.shutdown.cancel();
         self.state_tx.send_replace(ConnectorState::Down);
+        self.event_tx
+            .lock()
+            .expect("telegram event_tx lock poisoned")
+            .take();
         let handle = self.task.lock().await.take();
-        if let Some(mut handle) = handle {
-            if let Err(err) = join_or_abort(
-                &mut handle,
-                "Telegram connector",
-                CONNECTOR_SHUTDOWN_TIMEOUT,
-            )
-            .await
-            {
-                warn!(
-                    connector_id = %self.client.connector_id,
-                    error = %err,
-                    "Telegram polling task failed during shutdown"
-                );
+        if let Some(handle) = handle {
+            let mut guard = AbortHandleOnDrop::new(handle);
+            if let Some(task) = guard.handle_mut() {
+                if let Err(err) =
+                    join_or_abort(task, "Telegram connector", CONNECTOR_SHUTDOWN_TIMEOUT).await
+                {
+                    warn!(
+                        connector_id = %self.client.connector_id,
+                        error = %err,
+                        "Telegram polling task failed during shutdown"
+                    );
+                }
             }
+            guard.disarm();
         }
     }
 }
@@ -321,6 +329,14 @@ impl ImConnector for TelegramConnector {
 impl Drop for TelegramConnector {
     fn drop(&mut self) {
         self.shutdown.cancel();
+        if let Ok(mut guard) = self.event_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.task.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -1003,5 +1019,25 @@ mod tests {
 
         server_cancel.cancel();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn telegram_shutdown_closes_subscriber_event_channel() {
+        let mut cfg = ImConnectorConfig::test_telegram("tg-close");
+        cfg.enabled = true;
+        cfg.bot_token = "123:tok".to_string();
+        cfg.api_base_url = "http://127.0.0.1:1".to_string();
+
+        let connector =
+            TelegramConnector::start_with_poll_timeout(&cfg, CancellationToken::new(), 1).unwrap();
+        let mut rx = connector.subscribe();
+
+        connector.shutdown().await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("subscriber must observe closure promptly"),
+            Err(broadcast::error::RecvError::Closed)
+        ));
     }
 }

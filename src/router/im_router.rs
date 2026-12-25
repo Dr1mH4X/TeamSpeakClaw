@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -56,22 +57,35 @@ impl ImRouter {
     }
 
     /// 并发消费所有已启用连接器的事件，直至 `shutdown` 取消；任何单个连接器的事件流关闭都不会向上传播错误。
+    #[cfg(test)]
     pub async fn run(&self, shutdown: CancellationToken) {
-        let entries = self.connectors.entries();
-        if entries.is_empty() {
+        self.run_with_subscriptions(self.connectors.subscribe_all(), shutdown)
+            .await;
+    }
+
+    /// 使用调用方在连接器启动时同步预订阅的事件接收端并发消费入站事件，
+    /// 避免启动阶段异步等待期间连接器收到的首批消息在无人订阅时被直接丢弃。
+    pub async fn run_with_subscriptions(
+        &self,
+        subscriptions: Vec<(ConnectorEntry, broadcast::Receiver<ImInboundEvent>)>,
+        shutdown: CancellationToken,
+    ) {
+        if subscriptions.is_empty() {
             return;
         }
         info!(
-            connectors = entries.len(),
+            connectors = subscriptions.len(),
             "ImRouter: listening for IM connector events"
         );
 
         let mut listeners = JoinSet::new();
-        for entry in entries.iter().cloned() {
+        for (entry, rx) in subscriptions {
             let router = self.clone();
             let listener_shutdown = shutdown.clone();
             listeners.spawn(async move {
-                router.run_connector_loop(entry, listener_shutdown).await;
+                router
+                    .run_connector_loop(entry, rx, listener_shutdown)
+                    .await;
             });
         }
 
@@ -82,15 +96,29 @@ impl ImRouter {
         }
     }
 
-    async fn run_connector_loop(&self, entry: ConnectorEntry, shutdown: CancellationToken) {
+    async fn run_connector_loop(
+        &self,
+        entry: ConnectorEntry,
+        mut rx: broadcast::Receiver<ImInboundEvent>,
+        shutdown: CancellationToken,
+    ) {
         let connector_id = entry.config.id.clone();
-        let mut rx = entry.connector.subscribe();
         let mut tasks = JoinSet::new();
 
         loop {
             let event = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
+                Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Err(err) = res {
+                        error!(
+                            connector_id = %connector_id,
+                            error = %err,
+                            "IM message task failed"
+                        );
+                    }
+                    continue;
+                }
                 received = rx.recv() => received,
             };
 

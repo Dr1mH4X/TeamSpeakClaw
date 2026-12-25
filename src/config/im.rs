@@ -200,6 +200,9 @@ fn validate_http_url(connector_id: &str, field: &str, raw: &str) -> Result<()> {
     if parsed.host_str().is_none() {
         anyhow::bail!("im_connectors[{connector_id}].{field} must include a host");
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("im_connectors[{connector_id}].{field} must not embed URL credentials");
+    }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         anyhow::bail!(
             "im_connectors[{connector_id}].{field} must be a base URL without query or fragment"
@@ -333,6 +336,12 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("http or https"));
+
+        tg.api_base_url = "https://user:pass@api.telegram.org".to_string();
+        assert!(validate_connectors(&[tg.clone()])
+            .unwrap_err()
+            .to_string()
+            .contains("credentials"));
 
         tg.api_base_url = "https://api.telegram.org".to_string();
         validate_connectors(&[tg]).unwrap();
