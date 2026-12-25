@@ -17,6 +17,10 @@
   </a>
 
   <img src="https://img.shields.io/badge/TeamSpeak-2580C3?style=for-the-badge&logo=teamspeak&logoColor=white" alt="TeamSpeak Support">
+
+  <a href="https://t.me/+6SV537naGlg2NmRl">
+    <img src="https://img.shields.io/badge/Telegram-OpenTeamSpeak-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="OpenTeamSpeak Telegram 群组">
+  </a>
 </div>
 
 <div align="center">
@@ -47,6 +51,10 @@ TeamSpeakClaw 是一个基于 LLM (大语言模型) 的 TeamSpeak 智能助手�
 ## 文档
 
  - [用户 & 开发者文档](http://tsclaw.dreamhax.cc/)
+
+## 社区
+
+- [OpenTeamSpeak Telegram 群组](https://t.me/+6SV537naGlg2NmRl) — FlSpeak 与 TeamSpeakClaw 交流及正式版发版通知。
 
 ## 致谢
 

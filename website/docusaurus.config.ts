@@ -113,6 +113,10 @@ const config: Config = {
               label: "GitHub Issues",
               href: "https://github.com/Dr1mH4X/TeamSpeakClaw/issues",
             },
+            {
+              label: "交流群组",
+              href: "https://t.me/+6SV537naGlg2NmRl",
+            },
           ],
         },
         {

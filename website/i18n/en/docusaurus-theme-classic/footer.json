@@ -27,6 +27,10 @@
     "message": "GitHub Issues",
     "description": "The label of footer link with label=GitHub Issues linking to https://github.com/Dr1mH4X/TeamSpeakClaw/issues"
   },
+  "link.item.label.交流群组": {
+    "message": "Community",
+    "description": "The label of footer link with label=交流群组 linking to https://t.me/+6SV537naGlg2NmRl"
+  },
   "link.item.label.Blog": {
     "message": "Blog",
     "description": "The label of footer link with label=Blog linking to https://dreamhax.cc"

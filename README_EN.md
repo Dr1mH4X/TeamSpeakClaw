@@ -17,6 +17,10 @@
   </a>
 
   <img src="https://img.shields.io/badge/TeamSpeak-2580C3?style=for-the-badge&logo=teamspeak&logoColor=white" alt="TeamSpeak Support">
+
+  <a href="https://t.me/+6SV537naGlg2NmRl">
+    <img src="https://img.shields.io/badge/Telegram-OpenTeamSpeak-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="OpenTeamSpeak Telegram Group">
+  </a>
 </div>
 
 <div align="center">
@@ -45,6 +49,10 @@ It connects to your TeamSpeak server via a headless client, allowing users to in
 ## Documentation
 
  - [User & Developer Docs](http://tsclaw.dreamhax.cc/)
+
+## Community
+
+- [OpenTeamSpeak Telegram Group](https://t.me/+6SV537naGlg2NmRl) — Discussion and formal release notifications for FlSpeak and TeamSpeakClaw.
 
 ## Acknowledgements
 
