@@ -659,13 +659,13 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
     let mut release_files = Vec::new();
     collect_files_with_ext(&root.join("docs/release"), "md", &mut release_files);
 
-    const ALLOWED_H2: &[&str] = &[
-        "## 新增",
-        "## 修复",
-        "## 优化",
-        "## 其他",
-        "## 升级注意",
-        "## 贡献者",
+    const ALLOWED_H2: &[&[&str]] = &[
+        &["## 新增", "## 新增 / Added"],
+        &["## 修复", "## 修复 / Fixed"],
+        &["## 优化", "## 优化 / Improved"],
+        &["## 其他", "## 其他 / Other"],
+        &["## 升级注意", "## 升级注意 / Upgrade Notes"],
+        &["## 贡献者", "## 贡献者 / Contributors"],
     ];
     const BANNED_DEIXIS_AND_FILLER: &[&str] = &[
         "这一版",
@@ -727,7 +727,7 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
         for h2 in &h2s {
             let pos = ALLOWED_H2
                 .iter()
-                .position(|allowed| allowed == h2)
+                .position(|variants| variants.contains(h2))
                 .unwrap_or_else(|| panic!("{rel_path}: disallowed section heading `{h2}`"));
             if pos < 4 {
                 has_change_category = true;
@@ -745,7 +745,11 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
             "{rel_path}: release note must include at least one of 新增/修复/优化/其他"
         );
 
-        if let Some(after_upgrade) = stripped.split("## 升级注意").nth(1) {
+        if let Some(after_upgrade) = stripped
+            .split("## 升级注意")
+            .nth(1)
+            .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
+        {
             let section_body = after_upgrade.split("\n## ").next().unwrap_or("").trim();
             assert!(
                 !section_body.is_empty() && section_body != "无" && section_body != "- 无",
