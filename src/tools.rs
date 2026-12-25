@@ -10,7 +10,9 @@ pub mod web_search;
 mod http;
 
 use crate::adapter::headless::{convert_server_groups, TsAdapter};
-use crate::adapter::napcat::NapCatAdapter;
+use crate::adapter::im::ConnectorRegistry;
+use crate::config::im::ConnectorPlatform;
+pub use crate::config::im::ImCallerOrigin;
 use crate::config::AppConfig;
 use crate::config::MusicBackendConfig;
 use crate::llm::ToolCall;
@@ -66,14 +68,14 @@ pub(crate) fn truncate_with_suffix(text: &str, max_chars: usize, suffix: &str) -
     format!("{}{}", truncate_chars(text, head_cap), suffix)
 }
 
-/// 统一上下文中取 TS 适配器（NapCat 跨适配器分支共用）
+/// 统一上下文中取 TS 适配器（跨平台 IM 分支共用）
 pub(crate) fn unified_ts_adapter(ctx: &UnifiedExecutionContext) -> Result<Arc<TsAdapter>> {
     ctx.ts_adapter
         .clone()
         .ok_or_else(|| anyhow::anyhow!("TeamSpeak adapter not available"))
 }
 
-/// 按 clid 在 TS 在线列表中解析目标客户端及其服务器组（NapCat 跨适配器分支共用）
+/// 按 clid 在 TS 在线列表中解析目标客户端及其服务器组（跨平台 IM 分支共用）
 pub(crate) async fn resolve_ts_client(
     ctx: &UnifiedExecutionContext,
     clid: u32,
@@ -95,7 +97,7 @@ pub(crate) async fn resolve_ts_client(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
     TeamSpeak,
-    NapCat,
+    Im(ConnectorPlatform),
 }
 
 // ─────────────────────────────────────────────
@@ -105,13 +107,12 @@ pub enum Platform {
 pub struct UnifiedExecutionContext {
     pub platform: Platform,
     pub ts_adapter: Option<Arc<TsAdapter>>,
-    pub nc_adapter: Option<Arc<NapCatAdapter>>,
+    pub connectors: Option<Arc<ConnectorRegistry>>,
     pub caller_id: u32,
-    pub caller_id_nc: i64,
     pub caller_name: String,
     pub caller_groups: Vec<u32>,
     pub caller_channel_group_id: u32,
-    pub nc_group_id: Option<i64>,
+    pub im_origin: Option<ImCallerOrigin>,
     pub gate: Arc<PermissionGate>,
     pub config: Arc<AppConfig>,
 }
@@ -123,16 +124,15 @@ pub struct TsCaller {
     pub caller_name: String,
     pub caller_groups: Vec<u32>,
     pub caller_channel_group_id: u32,
-    pub nc_adapter: Option<Arc<NapCatAdapter>>,
+    pub connectors: Option<Arc<ConnectorRegistry>>,
 }
 
-/// NapCat 调用者信息
-pub struct NcCaller {
-    pub adapter: Arc<NapCatAdapter>,
-    pub caller_id: i64,
+/// 外部 IM 连接器调用者信息
+pub struct ImCaller {
+    pub connectors: Arc<ConnectorRegistry>,
+    pub origin: ImCallerOrigin,
     pub caller_name: String,
     pub caller_groups: Vec<u32>,
-    pub group_id: Option<i64>,
     pub ts_adapter: Option<Arc<TsAdapter>>,
 }
 
@@ -141,29 +141,27 @@ impl UnifiedExecutionContext {
         Self {
             platform: Platform::TeamSpeak,
             ts_adapter: Some(caller.adapter),
-            nc_adapter: caller.nc_adapter,
+            connectors: caller.connectors,
             caller_id: caller.caller_id,
-            caller_id_nc: 0,
             caller_name: caller.caller_name,
             caller_groups: caller.caller_groups,
             caller_channel_group_id: caller.caller_channel_group_id,
-            nc_group_id: None,
+            im_origin: None,
             gate,
             config,
         }
     }
 
-    pub fn for_nc(caller: NcCaller, gate: Arc<PermissionGate>, config: Arc<AppConfig>) -> Self {
+    pub fn for_im(caller: ImCaller, gate: Arc<PermissionGate>, config: Arc<AppConfig>) -> Self {
         Self {
-            platform: Platform::NapCat,
+            platform: Platform::Im(caller.origin.platform),
             ts_adapter: caller.ts_adapter,
-            nc_adapter: Some(caller.adapter),
+            connectors: Some(caller.connectors),
             caller_id: 0,
-            caller_id_nc: caller.caller_id,
             caller_name: caller.caller_name,
             caller_groups: caller.caller_groups,
             caller_channel_group_id: 0,
-            nc_group_id: caller.group_id,
+            im_origin: Some(caller.origin),
             gate,
             config,
         }
@@ -553,8 +551,8 @@ static DEFAULT_TOOLS: &[(&str, ToolFactory)] = &[
     ("poke_client", |_| {
         Box::new(communication::PokeClient) as Box<dyn Tool>
     }),
-    ("send_message", |_| {
-        Box::new(communication::SendMessage) as Box<dyn Tool>
+    ("send_message", |ctx| {
+        Box::new(communication::SendMessage::new(&ctx.config.im_connectors)) as Box<dyn Tool>
     }),
     ("kick_client", |_| {
         Box::new(moderation::KickClient) as Box<dyn Tool>
@@ -616,13 +614,12 @@ mod tests {
         UnifiedExecutionContext {
             platform,
             ts_adapter: None,
-            nc_adapter: None,
+            connectors: None,
             caller_id: 1,
-            caller_id_nc: 2,
             caller_name: "test".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
-            nc_group_id: None,
+            im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig::default()),
         }
@@ -664,11 +661,14 @@ mod tests {
             .unwrap();
         assert_eq!(ts_ok, json!("ts"));
 
-        let nc_ok = tool
-            .execute(json!({}), &unified_context(Platform::NapCat))
+        let im_ok = tool
+            .execute(
+                json!({}),
+                &unified_context(Platform::Im(ConnectorPlatform::Telegram)),
+            )
             .await
             .unwrap();
-        assert_eq!(nc_ok, json!("ts"));
+        assert_eq!(im_ok, json!("ts"));
     }
 
     #[test]
@@ -747,13 +747,12 @@ mod tests {
         UnifiedExecutionContext {
             platform: Platform::TeamSpeak,
             ts_adapter: None,
-            nc_adapter: None,
+            connectors: None,
             caller_id: 1,
-            caller_id_nc: 0,
             caller_name: "tester".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
-            nc_group_id: None,
+            im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig {
                 music_backend: Some(MusicBackendConfig {
@@ -1160,46 +1159,71 @@ mod tests {
             name
         }
 
+        let writable_im_variants: &[Vec<crate::config::ImConnectorConfig>] = &[
+            Vec::new(),
+            vec![
+                {
+                    let mut tg = crate::config::ImConnectorConfig::test_telegram("tg-main");
+                    tg.enabled = true;
+                    tg.writable = true;
+                    tg.allowed_chats = vec!["-1001".to_string()];
+                    tg
+                },
+                {
+                    let mut sat = crate::config::ImConnectorConfig::test_satori("satori-qq");
+                    sat.enabled = true;
+                    sat.writable = true;
+                    sat.allowed_chats = vec!["grp-1".to_string()];
+                    sat
+                },
+            ],
+        ];
+
         for backend in ["ts3audiobot", "tsmusicbot", "tsbot_backend"] {
             for provider in [SearchProvider::Exa, SearchProvider::Parallel] {
-                let config = Arc::new(AppConfig {
-                    music_backend: Some(MusicBackendConfig {
-                        backend: backend.to_string(),
-                        base_url: if backend == "tsbot_backend" {
-                            "http://127.0.0.1:8009".to_string()
-                        } else {
-                            String::new()
+                for im_connectors in writable_im_variants {
+                    let config = Arc::new(AppConfig {
+                        music_backend: Some(MusicBackendConfig {
+                            backend: backend.to_string(),
+                            base_url: if backend == "tsbot_backend" {
+                                "http://127.0.0.1:8009".to_string()
+                            } else {
+                                String::new()
+                            },
+                            musicbot_name: "Bot".to_string(),
+                        }),
+                        im_connectors: im_connectors.clone(),
+                        voice_replay: VoiceReplayConfig {
+                            enabled: true,
+                            ..VoiceReplayConfig::default()
                         },
-                        musicbot_name: "Bot".to_string(),
-                    }),
-                    voice_replay: VoiceReplayConfig {
-                        enabled: true,
-                        ..VoiceReplayConfig::default()
-                    },
-                    web_search: WebSearchConfig { provider },
-                    ..AppConfig::default()
-                });
-                let registry = ToolRegistry::with_defaults(config, VoiceAudioHandles::default());
-                let schemas = registry.to_tool_schemas(&["*".to_string()]);
-                assert_eq!(schemas.len(), DEFAULT_TOOLS.len());
+                        web_search: WebSearchConfig { provider },
+                        ..AppConfig::default()
+                    });
+                    let registry =
+                        ToolRegistry::with_defaults(config, VoiceAudioHandles::default());
+                    let schemas = registry.to_tool_schemas(&["*".to_string()]);
+                    assert_eq!(schemas.len(), DEFAULT_TOOLS.len());
 
-                let mut prev_name: Option<&str> = None;
-                for schema in &schemas {
-                    let name = assert_valid_schema(schema);
-                    if let Some(prev) = prev_name {
-                        assert!(
-                            prev < name,
-                            "resident tool schemas must be strictly sorted by name ({prev} >= {name})"
-                        );
+                    let mut prev_name: Option<&str> = None;
+                    for schema in &schemas {
+                        let name = assert_valid_schema(schema);
+                        if let Some(prev) = prev_name {
+                            assert!(
+                                prev < name,
+                                "resident tool schemas must be strictly sorted by name ({prev} >= {name})"
+                            );
+                        }
+                        prev_name = Some(name);
                     }
-                    prev_name = Some(name);
-                }
 
-                let total_chars = Value::Array(schemas).to_string().chars().count();
-                assert!(
-                    total_chars <= MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS,
-                    "resident tool schemas total ({backend}, {provider:?}) is {total_chars} chars (budget <= {MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS})"
-                );
+                    let total_chars = Value::Array(schemas).to_string().chars().count();
+                    assert!(
+                        total_chars <= MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS,
+                        "resident tool schemas total ({backend}, {provider:?}, im={}) is {total_chars} chars (budget <= {MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS})",
+                        im_connectors.len()
+                    );
+                }
             }
         }
 

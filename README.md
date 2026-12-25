@@ -41,7 +41,7 @@ TeamSpeakClaw 是一个基于 LLM (大语言模型) 的 TeamSpeak 智能助手�
     - **信息查询**：获取在线用户列表/信息、服务器状态等。
     - **语音回放**：回放120秒内指定说话人/所有频道内成员的语音。
     - **etc.**
-- **📱 NapCat(QQ) 支持**：跨平台交互、灵活的触发机制、细粒度权限等
+- **📱 多平台 IM 连接器**：内置 Telegram Long Polling 与 Satori v1 协议桥（兼容 QQ/微信/Discord 等），支持故障隔离、显式 ACL 映射与 fail-closed 出站门控
 - **🤖 广泛的模型支持**：兼容 OpenAI 接口格式，轻松接入 DeepSeek、Xiaomi Mimo 等多种大模型。
 
 ## 文档
@@ -54,7 +54,7 @@ TeamSpeakClaw 是一个基于 LLM (大语言模型) 的 TeamSpeak 智能助手�
 - [NetEaseCloudmusic-plugin](https://github.com/ZHANGTIANYAO1/TS3AudioBot-NetEaseCloudmusic-plugin)
 - [TSMusicBot](https://github.com/ZHANGTIANYAO1/teamspeak-music-bot)
 - [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot)
-- [NapCatQQ](https://github.com/NapNeko/NapCatQQ)
+- [Satori Protocol](https://satori.chat/)
 
 ## 声明
 

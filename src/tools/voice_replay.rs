@@ -484,13 +484,12 @@ mod tests {
         UnifiedExecutionContext {
             platform: Platform::TeamSpeak,
             ts_adapter: None,
-            nc_adapter: None,
+            connectors: None,
             caller_id: 1,
-            caller_id_nc: 0,
             caller_name: "tester".into(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
-            nc_group_id: None,
+            im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config,
         }
@@ -613,12 +612,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn napcat_platform_is_rejected() {
+    async fn im_platform_is_rejected() {
         let config = enabled_config(30);
         let handles = handles_with_rings(30);
         let tool = VoiceReplay::new(config.clone(), handles);
         let mut ctx = ts_ctx(config);
-        ctx.platform = Platform::NapCat;
+        ctx.platform = Platform::Im(crate::config::ConnectorPlatform::Telegram);
         assert!(tool
             .execute(json!({"action": "replay"}), &ctx)
             .await

@@ -1,11 +1,11 @@
 # 架构
 
-TeamSpeakClaw 是单二进制 `teamspeakclaw` 机器人，连接 TeamSpeak 无头客户端与可选的 NapCat OneBot 11（QQ）适配器，经 OpenAI 兼容接口驱动工具调用。子系统级跨文件契约见 `docs/subsystems/`，设计取舍见 [.agents/notes/](../.agents/notes/AGENTS.md)。
+TeamSpeakClaw 是单二进制 `teamspeakclaw` 机器人，连接 TeamSpeak 无头客户端与可选的多平台 IM 连接器（Telegram、Satori 等），经 OpenAI 兼容接口驱动工具调用。子系统级跨文件契约见 `docs/subsystems/`，设计取舍见 [.agents/notes/](../.agents/notes/AGENTS.md)。
 
 ## 分层与数据流
 
 - `main.rs` 只负责配置加载、核心依赖装配与停机信号监听；`adapter/` 负责连接建立、状态恢复与退避生命周期；`router/` 只消费事件并驱动回合，不持有连接重连状态（分层边界由 `tests/repo_rules.rs` 校验）。
-- 语音特性启用且 `BridgeReadiness`（Service、Stream、Actor 全就绪）成立时，TeamSpeak 文本由 `VoiceRouter` 接管以与语音共享回合取消和 TTS 出声；未就绪或未启用语音时回退至 `EventRouter`。三条入站路径（`EventRouter`、`NcRouter`、`VoiceRouter`）统一经 `router/turn.rs` 进入 `LlmEngine`、`ToolRegistry` 与 `PermissionGate`。
+- 语音特性启用且 `BridgeReadiness`（Service、Stream、Actor 全就绪）成立时，TeamSpeak 文本由 `VoiceRouter` 接管以与语音共享回合取消和 TTS 出声；未就绪或未启用语音时回退至 `EventRouter`。三条入站路径（`EventRouter`、`ImRouter`、`VoiceRouter`）统一经 `router/turn.rs` 进入 `LlmEngine`、`ToolRegistry` 与 `PermissionGate`。
 
 ## 子系统索引
 
@@ -15,7 +15,7 @@ TeamSpeakClaw 是单二进制 `teamspeakclaw` 机器人，连接 TeamSpeak 无�
 | [TeamSpeak 无头客户端](subsystems/ts-client.md) | 连接与原地重连恢复、音频节拍发送、消息分片、OpenProtocol | `adapter/headless.rs`、`adapter/headless/` |
 | [唤醒门](subsystems/wakeword.md) | OpenWakeWord 流式推理、开门窗口与插话触发 | `adapter/headless/wakeword.rs`、`adapter/headless/wakeword/` |
 | [语音回合与 gRPC 语音桥](subsystems/voice-turns.md) | 进程内 gRPC 桥、STT/TTS 流水线、活跃回合取消、出站音频总线 | `adapter/headless/voice_service.rs`、`proto/voice.proto`、`router/voice_router.rs`、`router/voice_turns.rs` |
-| [NapCat OneBot 11 适配器](subsystems/napcat.md) | QQ WebSocket 重连、echo 动作匹配、上行事件解析 | `adapter/napcat.rs`、`adapter/napcat/` |
+| [多平台 IM 连接器](subsystems/im-connectors.md) | `ImConnector` 抽象、`ConnectorRegistry` 受控出站、Telegram 轮询与 Satori v1 协议客户端 | `adapter/im.rs`、`adapter/im/`、`router/im_router.rs` |
 | [事件路由与回合准入](subsystems/routing.md) | 触发判定、同步准入占位、到达顺序票据与回合骨架 | `router.rs`、`router/turn.rs`、`router/trigger.rs` |
 | [LLM 引擎与上下文](subsystems/llm.md) | 流式补全、wire 音频体积预算、工具循环与失败分类收缩 | `llm.rs`、`llm/` |
 | [模型可见提示词装配](subsystems/prompt.md) | 编译期有序段落渲染、严格变量插值、运行期上下文快照 | `prompt.rs`、`prompt/` |
@@ -28,13 +28,13 @@ TeamSpeakClaw 是单二进制 `teamspeakclaw` 机器人，连接 TeamSpeak 无�
 flowchart TD
     main["main.rs：装配与信号监听"] --> adapt["adapter::run()"]
     adapt --> ts["TeamSpeak 无头客户端"]
-    adapt --> nc["NapCat OneBot 11（可选）"]
+    adapt --> im["ConnectorRegistry（Telegram / Satori，故障隔离）"]
     ts --> er["EventRouter（TS 文本回退）"]
-    nc --> ncr["NcRouter（QQ 文本）"]
+    im --> imr["ImRouter（多平台 IM 文本）"]
     ts --> hl["headless 运行时 + gRPC 127.0.0.1:50051"]
     hl --> vr["VoiceRouter（语音与就绪期 TS 文本）"]
     er --> turn["router/turn.rs → LlmEngine"]
-    ncr --> turn
+    imr --> turn
     vr --> turn
     turn --> tools["ToolRegistry → PermissionGate"]
 ```

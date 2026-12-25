@@ -2,19 +2,19 @@ pub(crate) mod lifecycle;
 pub(crate) mod reconnect;
 
 pub mod headless;
-pub mod napcat;
+pub mod im;
 
 use headless::{wakeword::WakewordModels, TsAdapter, TsEvent};
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use tokio::sync::{broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{broadcast, watch, Notify};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
+use crate::adapter::im::{ConnectorRegistry, ConnectorState};
 use crate::adapter::lifecycle::{
     retry_after_failure, FailureKind, ReconnectState, RetryAction, SessionCompletion,
 };
@@ -22,9 +22,9 @@ use crate::adapter::reconnect::wait_with_timeout;
 use crate::config::AppConfig;
 use crate::llm::LlmEngine;
 use crate::permission::PermissionGate;
-use crate::router::{EventRouter, RouterContext, RouterExit};
+use crate::router::{EventRouter, ImRouterHandles, RouterContext, RouterExit};
 use crate::tools::ToolRegistry;
-use crate::ui::Ui;
+use crate::ui::{ImUiStatus, Ui};
 
 const COMPONENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -221,74 +221,45 @@ async fn run_connected_session(
     context: RouterContext,
     adapter: Arc<TsAdapter>,
     event_rx: broadcast::Receiver<TsEvent>,
-    mut disconnect_rx: watch::Receiver<bool>,
+    disconnect_rx: watch::Receiver<bool>,
     shutdown: CancellationToken,
     voice_audio: crate::tools::VoiceAudioHandles,
     wakeword_models: Option<Arc<WakewordModels>>,
 ) -> SessionCompletion {
     let ui = context.ui.clone();
-    let napcat_enabled = context.config.napcat.enabled;
-    if napcat_enabled {
-        ui.nc_connecting();
-    } else {
-        ui.nc_disabled();
-    }
-    let mut nc_phase = napcat_enabled.then(|| ui.phase("NapCat", "connecting"));
-    let napcat_shutdown = shutdown.child_token();
-    let nc_adapter = match wait_for_initialization(
-        napcat::ws::connect_if_enabled(context.config.clone(), napcat_shutdown.clone()),
-        &mut disconnect_rx,
-        &shutdown,
-    )
-    .await
-    {
-        Ok(InitializationWait::Completed(Ok(adapter))) => {
-            if let Some(nc_adapter) = &adapter {
-                ui.nc_connected();
-                if let Some(phase) = nc_phase.take() {
-                    phase.ok(format!("connected · QQ {}", nc_adapter.get_self_id()));
+    let im_shutdown = shutdown.child_token();
+    let enabled_im_count = context
+        .config
+        .im_connectors
+        .iter()
+        .filter(|cfg| cfg.enabled)
+        .count();
+
+    // IM 连接器非阻塞启动且完全故障隔离：单个或全部 IM 连接器初始化/建连失败，
+    // 仅在 UI 呈现降级/离线状态，绝不阻止或中断 TeamSpeak 主会话。
+    // 启动后立即同步预订阅事件流，避免 headless/TS 就绪等待期间连接器收到的首批事件在零订阅者时被静默丢弃。
+    let (connectors, im_router_handles) =
+        match im::start_connectors(&context.config.im_connectors, im_shutdown.clone()) {
+            Some(registry) => {
+                ui.set_im_status(aggregate_im_status(&registry.snapshot_states()));
+                if registry.len() > 0 {
+                    ui.step_ok("im", format!("{} connector(s) starting", registry.len()));
+                    let subscriptions = registry.subscribe_all();
+                    let handles = ImRouterHandles {
+                        connectors: registry.clone(),
+                        subscriptions,
+                        shutdown: im_shutdown.clone(),
+                    };
+                    (Some(registry), Some(handles))
+                } else {
+                    (None, None)
                 }
-            } else {
-                ui.nc_disabled();
-                if let Some(phase) = nc_phase.take() {
-                    phase.ok("disabled");
-                }
             }
-            adapter
-        }
-        Ok(InitializationWait::Completed(Err(error))) => {
-            ui.nc_down();
-            if let Some(phase) = nc_phase.take() {
-                phase.fail(format!("failed · {error}"));
+            None => {
+                ui.set_im_status(ImUiStatus::Off);
+                (None, None)
             }
-            napcat_shutdown.cancel();
-            disconnect_adapter(&adapter).await;
-            return SessionCompletion::initialization(Err(error));
-        }
-        Ok(InitializationWait::Shutdown) => {
-            napcat_shutdown.cancel();
-            disconnect_adapter(&adapter).await;
-            return SessionCompletion::initialization(Ok(RouterExit::Shutdown));
-        }
-        Ok(InitializationWait::Disconnected) => {
-            ui.nc_down();
-            if let Some(phase) = nc_phase.take() {
-                phase.fail("disconnected");
-            }
-            napcat_shutdown.cancel();
-            disconnect_adapter(&adapter).await;
-            return SessionCompletion::initialization(Ok(RouterExit::TeamSpeakDisconnected));
-        }
-        Err(error) => {
-            ui.nc_down();
-            if let Some(phase) = nc_phase.take() {
-                phase.fail(format!("failed · {error}"));
-            }
-            napcat_shutdown.cancel();
-            disconnect_adapter(&adapter).await;
-            return SessionCompletion::initialization(Err(error));
-        }
-    };
+        };
 
     let voice_bridge_state = lifecycle::BridgeReadiness::default();
     let ts_router = EventRouter::new_with_clients(
@@ -296,7 +267,7 @@ async fn run_connected_session(
         adapter.clone(),
         event_rx,
         disconnect_rx,
-        nc_adapter.clone(),
+        connectors.clone(),
         voice_bridge_state.clone(),
     );
 
@@ -314,12 +285,13 @@ async fn run_connected_session(
             voice_bridge_state.clone(),
         )));
     }
-    if let Some(nc_adapter) = &nc_adapter {
-        status_tasks.push(tokio::spawn(observe_napcat_connection(
+    if let Some(connectors) = &connectors {
+        status_tasks.push(tokio::spawn(observe_im_connectors(
             ui.clone(),
-            nc_adapter.connection_state(),
+            connectors.clone(),
         )));
     }
+
     let headless_runtime = match headless::Runtime::start(
         context.config.clone(),
         context.gate.clone(),
@@ -327,6 +299,7 @@ async fn run_connected_session(
         context.registry.clone(),
         headless::HeadlessStartHandles {
             ts_adapter: adapter.clone(),
+            connectors: connectors.clone(),
             bridge_state: voice_bridge_state,
             voice_audio,
             wakeword_models,
@@ -348,46 +321,44 @@ async fn run_connected_session(
                 phase.fail(format!("failed · {error}"));
             }
             error!("Headless runtime failed to start: {error}");
-            napcat_shutdown.cancel();
+            shutdown_im_connectors(connectors.as_deref(), &im_shutdown).await;
             disconnect_adapter(&adapter).await;
             return SessionCompletion::initialization(Err(error));
         }
     };
 
-    // 路由期间同时观察 NapCat supervisor 与 headless 组件的异常退出
-    let nc_supervisor_status = nc_adapter
-        .as_ref()
-        .map(|adapter| adapter.supervisor_status());
-    let routers = crate::router::run_routers(
-        context,
-        adapter.clone(),
-        ts_router,
-        nc_adapter.clone(),
-        shutdown,
-    );
-    tokio::pin!(routers);
+    // 将 routers future 严格限定在独立作用域内：若 headless 组件故障抢先退出，
+    // routers 立即释放并触发 IM 路由任务停机/中止，避免僵尸任务残留至断连清理或下一次重连。
+    let result = {
+        let routers = crate::router::run_routers(
+            context,
+            adapter.clone(),
+            ts_router,
+            im_router_handles,
+            shutdown,
+        );
+        tokio::pin!(routers);
 
-    let result = tokio::select! {
-        biased;
-        result = &mut routers => result,
-        nc_exit = wait_nc_supervisor_failure(nc_supervisor_status) => {
-            warn!("NapCat supervisor exited unexpectedly ({nc_exit:?}); ending session to trigger reconnection");
-            Err(anyhow::anyhow!("NapCat supervisor exited unexpectedly ({nc_exit:?})"))
-        }
-        component = wait_headless_failure(headless_runtime.failure_receiver()) => {
-            error!("Headless component {component} failed; ending session to trigger reconnection");
-            Err(anyhow::anyhow!("headless component {component} failed"))
+        tokio::select! {
+            biased;
+            result = &mut routers => result,
+            component = wait_headless_failure(headless_runtime.failure_receiver()) => {
+                error!("Headless component {component} failed; ending session to trigger reconnection");
+                Err(anyhow::anyhow!("headless component {component} failed"))
+            }
         }
     };
 
     stop_status_tasks(&mut status_tasks).await;
-    shutdown_napcat(nc_adapter.as_deref(), &napcat_shutdown).await;
+    shutdown_im_connectors(connectors.as_deref(), &im_shutdown).await;
     headless_runtime.shutdown().await;
     disconnect_adapter(&adapter).await;
-    if napcat_enabled {
-        ui.nc_down();
+    if enabled_im_count > 0 {
+        ui.set_im_status(ImUiStatus::Down {
+            total: enabled_im_count,
+        });
     } else {
-        ui.nc_disabled();
+        ui.set_im_status(ImUiStatus::Off);
     }
     if voice_enabled {
         ui.voice_down();
@@ -412,19 +383,56 @@ async fn observe_voice_bridge(ui: Ui, readiness: lifecycle::BridgeReadiness) {
     }
 }
 
-async fn observe_napcat_connection(
-    ui: Ui,
-    mut state: watch::Receiver<napcat::NapCatConnectionState>,
-) {
+fn aggregate_im_status(states: &[ConnectorState]) -> ImUiStatus {
+    let total = states.len();
+    if total == 0 {
+        return ImUiStatus::Off;
+    }
+    let connected = states
+        .iter()
+        .filter(|&&state| state == ConnectorState::Connected)
+        .count();
+    let connecting = states
+        .iter()
+        .filter(|&&state| state == ConnectorState::Connecting)
+        .count();
+    let down = states
+        .iter()
+        .filter(|&&state| state == ConnectorState::Down)
+        .count();
+
+    if connected == total {
+        ImUiStatus::Connected { total }
+    } else if down == total {
+        ImUiStatus::Down { total }
+    } else if connecting == total {
+        ImUiStatus::Connecting { total }
+    } else {
+        ImUiStatus::Degraded { connected, total }
+    }
+}
+
+async fn observe_im_connectors(ui: Ui, connectors: Arc<ConnectorRegistry>) {
+    let notify = Arc::new(Notify::new());
+    let mut watchers = JoinSet::new();
+
+    for entry in connectors.entries() {
+        let mut rx = entry.connector.connection_state();
+        let _ = *rx.borrow_and_update();
+        let notify = notify.clone();
+        watchers.spawn(async move {
+            while rx.changed().await.is_ok() {
+                let _ = *rx.borrow_and_update();
+                notify.notify_one();
+            }
+            notify.notify_one();
+        });
+    }
+
+    ui.set_im_status(aggregate_im_status(&connectors.snapshot_states()));
     loop {
-        match *state.borrow_and_update() {
-            napcat::NapCatConnectionState::Connected => ui.nc_connected(),
-            napcat::NapCatConnectionState::Reconnecting => ui.nc_reconnecting(),
-            napcat::NapCatConnectionState::Down => ui.nc_down(),
-        }
-        if state.changed().await.is_err() {
-            break;
-        }
+        notify.notified().await;
+        ui.set_im_status(aggregate_im_status(&connectors.snapshot_states()));
     }
 }
 
@@ -432,25 +440,6 @@ async fn stop_status_tasks(tasks: &mut Vec<JoinHandle<()>>) {
     for task in tasks.drain(..) {
         task.abort();
         let _ = task.await;
-    }
-}
-
-/// 等待 NapCat supervisor 异常退出信号；NapCat 禁用时永不触发
-async fn wait_nc_supervisor_failure(
-    status: Option<watch::Receiver<Option<napcat::ConnectionExit>>>,
-) -> napcat::ConnectionExit {
-    let Some(mut status) = status else {
-        return std::future::pending::<napcat::ConnectionExit>().await;
-    };
-    loop {
-        if let Some(exit) = *status.borrow() {
-            return exit;
-        }
-        match status.changed().await {
-            Ok(()) => {}
-            // 通道关闭（sender 随 adapter 销毁）视为异常退出，fail-closed
-            Err(_) => return napcat::ConnectionExit::Disconnected,
-        }
     }
 }
 
@@ -467,55 +456,13 @@ async fn wait_headless_failure(mut status: watch::Receiver<Option<&'static str>>
     }
 }
 
-enum InitializationWait<T> {
-    Completed(T),
-    Shutdown,
-    Disconnected,
-}
-
-async fn wait_for_initialization<F, T>(
-    future: F,
-    disconnect_rx: &mut watch::Receiver<bool>,
+async fn shutdown_im_connectors(
+    connectors: Option<&ConnectorRegistry>,
     shutdown: &CancellationToken,
-) -> Result<InitializationWait<T>>
-where
-    F: Future<Output = T>,
-{
-    tokio::pin!(future);
-
-    loop {
-        if *disconnect_rx.borrow() {
-            return Ok(InitializationWait::Disconnected);
-        }
-
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return Ok(InitializationWait::Shutdown),
-            changed = disconnect_rx.changed() => {
-                changed.map_err(|_| anyhow::anyhow!("TS connection state stream closed during initialization"))?;
-                if *disconnect_rx.borrow_and_update() {
-                    return Ok(InitializationWait::Disconnected);
-                }
-            }
-            output = &mut future => return Ok(InitializationWait::Completed(output)),
-        }
-    }
-}
-
-async fn shutdown_napcat(adapter: Option<&napcat::NapCatAdapter>, shutdown: &CancellationToken) {
+) {
     shutdown.cancel();
-    let Some(adapter) = adapter else {
-        return;
-    };
-
-    if wait_with_timeout(adapter.shutdown(), COMPONENT_SHUTDOWN_TIMEOUT)
-        .await
-        .is_none()
-    {
-        warn!(
-            timeout_secs = COMPONENT_SHUTDOWN_TIMEOUT.as_secs(),
-            "Timed out while shutting down NapCat adapter"
-        );
+    if let Some(connectors) = connectors {
+        connectors.shutdown_all().await;
     }
 }
 
@@ -537,44 +484,15 @@ async fn disconnect_adapter(adapter: &TsAdapter) {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_terminal_disconnect_error, load_wakeword_models, wait_for_initialization,
-        wait_headless_failure, wait_nc_supervisor_failure, wait_with_timeout, InitializationWait,
+        aggregate_im_status, format_terminal_disconnect_error, load_wakeword_models,
+        wait_headless_failure, wait_with_timeout,
     };
-    use crate::adapter::napcat::ConnectionExit;
+    use crate::adapter::im::ConnectorState;
     use crate::config::AppConfig;
+    use crate::ui::ImUiStatus;
     use std::future::pending;
     use std::time::Duration;
     use tokio::sync::watch;
-    use tokio_util::sync::CancellationToken;
-
-    #[tokio::test]
-    async fn initialization_observes_disconnect_before_first_poll() {
-        let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
-        disconnect_tx.send_replace(true);
-
-        let outcome = wait_for_initialization(
-            pending::<()>(),
-            &mut disconnect_rx,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(outcome, InitializationWait::Disconnected));
-    }
-
-    #[tokio::test]
-    async fn initialization_observes_root_shutdown() {
-        let (_disconnect_tx, mut disconnect_rx) = watch::channel(false);
-        let shutdown = CancellationToken::new();
-        shutdown.cancel();
-
-        let outcome = wait_for_initialization(pending::<()>(), &mut disconnect_rx, &shutdown)
-            .await
-            .unwrap();
-
-        assert!(matches!(outcome, InitializationWait::Shutdown));
-    }
 
     #[test]
     fn wakeword_models_are_skipped_when_disabled() {
@@ -591,38 +509,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nc_supervisor_abnormal_signal_wakes_observation() {
-        let (tx, rx) = watch::channel(None);
-        tx.send(Some(ConnectionExit::Disconnected)).unwrap();
-
-        let exit = wait_nc_supervisor_failure(Some(rx)).await;
-
-        assert_eq!(exit, ConnectionExit::Disconnected);
-    }
-
-    #[tokio::test]
-    async fn nc_supervisor_clean_shutdown_never_wakes_observation() {
-        let (tx, rx) = watch::channel(None);
-        let observation = tokio::spawn(wait_nc_supervisor_failure(Some(rx)));
-
-        tx.send(None).unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        assert!(!observation.is_finished());
-        observation.abort();
-    }
-
-    #[tokio::test]
-    async fn nc_supervisor_observation_is_inert_when_napcat_disabled() {
-        let observation = tokio::spawn(wait_nc_supervisor_failure(None));
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        assert!(!observation.is_finished());
-        observation.abort();
-    }
-
-    #[tokio::test]
     async fn headless_component_failure_wakes_observation() {
         let (tx, rx) = watch::channel(None);
         tx.send(Some("headless service")).unwrap();
@@ -630,6 +516,37 @@ mod tests {
         let component = wait_headless_failure(rx).await;
 
         assert_eq!(component, "headless service");
+    }
+
+    #[test]
+    fn aggregate_im_status_maps_all_connector_combinations() {
+        assert_eq!(aggregate_im_status(&[]), ImUiStatus::Off);
+        assert_eq!(
+            aggregate_im_status(&[ConnectorState::Connecting, ConnectorState::Connecting]),
+            ImUiStatus::Connecting { total: 2 }
+        );
+        assert_eq!(
+            aggregate_im_status(&[ConnectorState::Connected, ConnectorState::Connected]),
+            ImUiStatus::Connected { total: 2 }
+        );
+        assert_eq!(
+            aggregate_im_status(&[ConnectorState::Connected, ConnectorState::Reconnecting]),
+            ImUiStatus::Degraded {
+                connected: 1,
+                total: 2
+            }
+        );
+        assert_eq!(
+            aggregate_im_status(&[ConnectorState::Connected, ConnectorState::Down]),
+            ImUiStatus::Degraded {
+                connected: 1,
+                total: 2
+            }
+        );
+        assert_eq!(
+            aggregate_im_status(&[ConnectorState::Down, ConnectorState::Down]),
+            ImUiStatus::Down { total: 2 }
+        );
     }
 
     #[test]

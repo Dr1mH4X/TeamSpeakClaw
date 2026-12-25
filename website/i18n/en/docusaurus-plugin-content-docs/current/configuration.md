@@ -53,35 +53,34 @@ Grant `web_search` to the relevant user groups in `config/acl.toml`, then ask th
 
 One fetch reads at most 5 MiB of response bytes, decodes at most 100000 characters, and returns at most 20000 model-visible characters; truncation adds a notice. Scripts, styles, hidden nodes, and embedded objects are removed before Markdown conversion; HTML that cannot be converted safely becomes a fixed omission marker. Every result begins with a notice identifying the page content as external, untrusted data.
 
-### NapCat Configuration Details
+### Multi-Platform IM Connector Configuration
 
-The `[napcat]` section configures the QQ bot functionality via NapCat (OneBot 11 protocol implementation).
+The `[[im_connectors]]` array connects external chat platforms and supports multiple instances with no public webhook domain required. Built-in platforms are `telegram` (Bot API Long Polling) and `satori` ([Satori v1](https://satori.chat/) protocol bridge compatible with QQ, WeChat, Discord, and other external bridges).
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | bool | `false` | Whether to enable the NapCat adapter |
-| `ws_url` | string | `ws://127.0.0.1:3001` | NapCat WebSocket service URL |
-| `access_token` | string | `""` | Access token (fill if NapCat has authentication) |
-| `listen_groups` | array | `[]` | List of group IDs to listen to, empty means all groups |
-| `trigger_prefixes` | array | `["!claw", "!bot"]` | Group chat trigger prefixes (PM requires no prefix) |
-| `trusted_groups` | array | `[]` | List of trusted group IDs, all members in these groups can use the bot |
-| `trusted_users` | array | `[]` | List of trusted user QQ numbers, usable in PM and group chat |
-
-**Prerequisites**:
-
-1. Install and run [NapCat](https://napneko.github.io/)
-2. Ensure NapCat's WebSocket service is enabled (default port 3001)
-
-**Usage**:
-
-- **QQ PM**: Trusted users can directly send messages to the bot without a prefix
-- **QQ Group Chat**: Use trigger prefixes (e.g., `!claw play music`) or @bot to trigger
+| `id` | string | required | Globally unique connector ID (ASCII letters, digits, `-`, `_` only) |
+| `platform` | string | required | Platform type: `telegram` or `satori` |
+| `enabled` | bool | `false` | Whether to enable this connector instance |
+| `writable` | bool | `false` | Allow `send_message` tool outbound delivery to `allowed_chats` (requires non-empty `allowed_chats` when enabled) |
+| `allowed_chats` | array | `[]` | Allowed chat ID allowlist (strings) |
+| `allowed_users` | array | `[]` | Allowed sender ID allowlist (strings) |
+| `trigger_prefixes` | array | `["!claw", "!bot"]` | Group chat trigger prefixes (DM, @bot mentions, and direct replies require no prefix) |
+| `acl_groups` | array | `[]` | Base `server_group_ids` mapped into `acl.toml` |
+| `trusted_users` | array | `[]` | Trusted sender ID list |
+| `trusted_acl_groups` | array | `[]` | Additional `server_group_ids` granted when sender matches `trusted_users` |
+| `bot_token` | string | `""` | Telegram Bot Token (required when `telegram` is enabled) |
+| `api_base_url` | string | `https://api.telegram.org` | Telegram Bot API base URL (HTTP/HTTPS only) |
+| `endpoint` | string | `""` | Satori v1 HTTP base URL, e.g. `http://127.0.0.1:5500/v1` (required when `satori` is enabled; derives `ws(s)://.../events`) |
+| `token` | string | `""` | Satori access token (required when `satori` is enabled) |
+| `satori_platform` | string | `""` | Optional: filter Satori upstream platform (e.g. `qq`); empty uses first `READY` login |
+| `satori_self_id` | string | `""` | Optional: filter Satori bot account ID; empty uses first `READY` login |
 
 **Security Notes**:
 
-- Only users in `trusted_users` can PM the bot
-- Only members in `trusted_groups` or users in `trusted_users` can use the bot in group chats
-- It is recommended to only add trusted users and groups to avoid abuse
+- Inbound admission is fail-closed: when both `allowed_chats` and `allowed_users` are empty, all external inbound messages are denied; when both are non-empty, both must match
+- Proactive cross-platform sending is off by default (`writable = false`); when enabled, outbound messages are restricted to `allowed_chats` to prevent prompt injection from messaging unauthorized chats
+- Disconnection or retry of one or all IM connectors is reflected in the terminal status bar (`IM 2/2` / `IM degraded` / `IM off`) and never interrupts or restarts the TeamSpeak session
 
 ### Music Backend Configuration
 
@@ -156,7 +155,7 @@ Controls which user groups can use which features. **All matching rules' allowed
 | Skill Name | Description |
 |---|---|
 | `poke_client` | Poke a user |
-| `send_message` | Send message (cross-platform routing, supports TS or NapCat) |
+| `send_message` | Send message (supports TeamSpeak and `writable` IM connectors) |
 | `kick_client` | Kick a user |
 | `ban_client` | Ban a user |
 | `move_client` | Move a user to a specified channel |
@@ -166,18 +165,16 @@ Controls which user groups can use which features. **All matching rules' allowed
 | `web_fetch` | Fetch the body of a specified public HTTP(S) URL as Markdown |
 | `voice_replay` | Voice window replay via `!replay [N] [@Name]`; per-speaker is more sensitive |
 
-### NapCat and Cross-platform Behavior Notes
+### IM Connector and Cross-platform Behavior Notes
 
-- When `enabled = false`, the program only runs TeamSpeak routing and will not exit early due to NapCat branch completion.
-- Group chats are affected by `listen_groups` and trusted rules; PM only accepts users in `trusted_users`.
+- When no `[[im_connectors]]` instances are enabled, the program runs TeamSpeak routing only and displays `IM off`.
+- TeamSpeak-only tools (`kick_client`, `ban_client`, `move_client`, `voice_replay`) explicitly return an unsupported error in external IM contexts.
 
-### NapCat Permission Mapping (ACL)
+### IM Connector Permission Mapping (ACL)
 
-NapCat has no TeamSpeak server/channel group concept, so the project uses "virtual group IDs" mapped to `server_group_ids` in `acl.toml` for permission checks:
+External IM platforms do not have TeamSpeak server groups; configure explicit group ID mappings on each `[[im_connectors]]` instance in `settings.toml`:
 
-- `9000`: Any NapCat user
-- `9001`: NapCat group chat context
-- `9002`: Users in `trusted_users`
-- `9003`: Members of groups in `trusted_groups`
+- `acl_groups`: base `server_group_ids` for admitted callers on that connector (for example `[8]` to reuse Guest rules, or custom group IDs)
+- `trusted_users` + `trusted_acl_groups`: additional `server_group_ids` added when the sender ID matches `trusted_users`
 
-You can configure rules for these group IDs in `acl.toml` to implement NC-specific permission control.
+All mapped group IDs share the same union-based matching logic with `server_group_ids` rules in `acl.toml`.

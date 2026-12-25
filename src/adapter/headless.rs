@@ -8,6 +8,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use crate::adapter::im::ConnectorRegistry;
 use crate::adapter::lifecycle::{
     run_retry_loop, AttemptOutcome, BridgeComponent, BridgeReadiness, ReconnectState,
 };
@@ -379,6 +380,7 @@ fn service_exit_signal(result: &Result<()>) -> Option<&'static str> {
 /// headless Runtime::start 入参（避免参数列表过长）
 pub(crate) struct HeadlessStartHandles {
     pub(crate) ts_adapter: Arc<TsAdapter>,
+    pub(crate) connectors: Option<Arc<ConnectorRegistry>>,
     pub(crate) bridge_state: BridgeReadiness,
     pub(crate) voice_audio: VoiceAudioHandles,
     /// 连接前已加载的唤醒词模型；`[headless.wakeword]` 未启用时为 None
@@ -396,6 +398,7 @@ impl Runtime {
     ) -> Result<Self> {
         let HeadlessStartHandles {
             ts_adapter,
+            connectors,
             bridge_state,
             voice_audio,
             wakeword_models,
@@ -478,6 +481,7 @@ impl Runtime {
         let bridge_llm = llm.clone();
         let bridge_registry = registry.clone();
         let bridge_ts_adapter = ts_adapter.clone();
+        let bridge_connectors = connectors;
         let shutdown_for_bridge = shutdown.clone();
         let bridge_state_for_router = bridge_state.clone();
         let bridge_audio_output = router_audio_output.clone();
@@ -499,6 +503,7 @@ impl Runtime {
                         llm: bridge_llm.clone(),
                         registry: bridge_registry.clone(),
                         ts_adapter: bridge_ts_adapter.clone(),
+                        connectors: bridge_connectors.clone(),
                         bridge_state: bridge_state_for_router.clone(),
                         audio_output: bridge_audio_output.clone(),
                         voice_audio: bridge_voice_audio.clone(),

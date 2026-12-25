@@ -1,19 +1,19 @@
 pub mod acl;
 pub mod bot;
 pub mod headless;
+pub mod im;
 pub mod llm;
 pub mod logging;
 pub mod music_backend;
-pub mod napcat;
 pub mod voice_replay;
 pub mod web_search;
 pub use acl::AclConfig;
 pub use bot::BotConfig;
 pub use headless::HeadlessConfig;
+pub use im::{ChatKind, ConnectorPlatform, ImConnectorConfig};
 pub use llm::LlmConfig;
 pub use logging::LogConfig;
 pub use music_backend::MusicBackendConfig;
-pub use napcat::NapCatConfig;
 pub use voice_replay::VoiceReplayConfig;
 pub use web_search::WebSearchConfig;
 
@@ -64,7 +64,7 @@ pub struct AppConfig {
     pub llm: LlmConfig,
     pub bot: BotConfig,
     pub music_backend: Option<MusicBackendConfig>,
-    pub napcat: NapCatConfig,
+    pub im_connectors: Vec<ImConnectorConfig>,
     pub headless: HeadlessConfig,
     pub logging: LogConfig,
     pub voice_replay: VoiceReplayConfig,
@@ -129,6 +129,8 @@ impl AppConfig {
                 );
             }
         }
+
+        im::validate_connectors(&self.im_connectors)?;
         Ok(())
     }
 
@@ -194,7 +196,7 @@ max_context_turns = 3
         assert!(config.llm.omni_model);
         assert_eq!(config.llm.max_context_turns, 3);
         assert_eq!(config.bot.default_reply_mode, "private");
-        assert!(!config.napcat.enabled);
+        assert!(config.im_connectors.is_empty());
         assert_eq!(config.logging.max_log_days, 7);
         assert!(config.voice_replay.enabled);
         assert_eq!(config.voice_replay.window_secs, 30);
@@ -369,6 +371,10 @@ window_secs = 15
                 base_url: String::new(),
                 musicbot_name: "TS3AudioBot".to_string(),
             }),
+            im_connectors: vec![
+                ImConnectorConfig::test_telegram("tg-main"),
+                ImConnectorConfig::test_satori("satori-qq"),
+            ],
             ..AppConfig::default()
         };
         let schema_value =

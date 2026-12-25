@@ -16,7 +16,7 @@ Status: implemented
 
 **耗尽日志不再经 `exhaustion_log` 常量映射。** 模板常量、`error!` 分支与测试断言各写一份、靠字符串相等维系；耗尽分支改为直接 match `FailureKind`：Subscription 静默、Connection 与 Initialization/Running 各一条日志。「订阅耗尽静默」改由行为级测试固定，不再由 `Option<&'static str>` 映射固定。
 
-**NapCat 的两处重试循环不复用共享驱动。** 它们的有界与无界语义、耗尽日志与控制流各不相同，复用驱动会改动其可观测行为，因此留在 `adapter/napcat/ws.rs`。
+**外部 IM 连接器的独立自愈循环复用了 `run_retry_loop`。** 每个连接器在各自后台任务内预标记会话已建立后按共享退避序列独立重连，不中断 TeamSpeak 主会话，见 [通用多平台 IM 连接器架构与故障隔离](../../implemented/architecture/2026-12-25-im-connector-architecture.md)。
 
 **headless 的三条重复就绪测试不做保留。** 三者只覆盖组件标志的置位与全 Up 判定，现由 `lifecycle.rs` 的 `BridgeReadiness` 测试覆盖，随旧门面一并删除。
 
@@ -26,4 +26,4 @@ Status: implemented
 
 组件侧只剩「上报 Up/Down」与「读 `is_ready()`」两种用法，`ts_router` 只在三者全 Up 时把文本交给语音桥；桥接重试的记账、重置与等待不再由 headless 拥有，行为由 `lifecycle.rs` 单测覆盖。代价是 `headless.rs` 需按 `AttemptOutcome` 报告单次尝试的结局；桥接循环预标记会话已建立后 `run_retry_loop` 不会返回 `Err`，该分支写作 `unreachable!`（release 的 `panic = "abort"` 下直接终止进程），不再给读者「这里可能耗尽」的暗示。
 
-验证：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --all-targets --locked`（341 通过）、`cargo build --release` 全部通过；订阅取出失败耗尽时保持静默，由 `subscription_exhaustion_stays_silent` 驱动至尝试预算用尽并断言无 error 级事件固定，`connection_exhaustion_logs_the_last_error` 作正向对照（把订阅分支改成打日志，前者即失败）。`grep -rn "VoiceBridgeState\|set_service_running\|set_stream_ready\|set_actor_ready\|take_connected_since_retry" src/` 与 `grep -rn "let mut attempt" src/` 无匹配，`record_failure` 只出现在 `lifecycle.rs` 与 `adapter/napcat/ws.rs`，`wait_for_retry(` 在 `lifecycle.rs` 之外只剩 NapCat 两处调用与一处测试。
+验证：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --all-targets --locked` 全部通过；订阅取出失败耗尽时保持静默，由 `subscription_exhaustion_stays_silent` 驱动至尝试预算用尽并断言无 error 级事件固定，`connection_exhaustion_logs_the_last_error` 作正向对照。`record_failure` 与 `wait_for_retry` 均收拢在 `lifecycle.rs` 内部，外层与各子系统统一经 `retry_after_failure` 或 `run_retry_loop` 驱动退避重试。

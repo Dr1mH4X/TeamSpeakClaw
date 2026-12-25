@@ -53,35 +53,34 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 
 单次抓取最多读取 5 MiB 响应体、解码 100000 字符，模型可见输出最多 20000 字符，超限会追加截断提示。脚本、样式、隐藏节点和嵌入对象在转 Markdown 前移除，无法安全转换的 HTML 会以固定省略标记代替。抓取结果以固定提示开头，标明页面内容是外部不可信数据。
 
-### NapCat 配置详解
+### 多平台 IM 连接器配置
 
-`[napcat]` 区段用于配置 QQ 机器人功能，通过 NapCat（OneBot 11 协议实现）连接 QQ。
+`[[im_connectors]]` 数组用于接入外部聊天平台，支持同时配置多个实例，均无需公网回调域名。当前内置 `telegram`（Bot API Long Polling）与 `satori`（[Satori v1](https://satori.chat/) 协议桥，兼容 QQ、微信、Discord 等外部协议端）。
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `enabled` | bool | `false` | 是否启用 NapCat 适配器 |
-| `ws_url` | string | `ws://127.0.0.1:3001` | NapCat WebSocket 服务地址 |
-| `access_token` | string | `""` | 访问令牌（若 NapCat 设置了鉴权则填写） |
-| `listen_groups` | 数组 | `[]` | 监听的群 ID 列表，空列表表示监听所有群 |
-| `trigger_prefixes` | 数组 | `["!claw", "!bot"]` | 群聊触发前缀（私聊无需前缀） |
-| `trusted_groups` | 数组 | `[]` | 信任的群 ID 列表，群内所有成员可使用机器人 |
-| `trusted_users` | 数组 | `[]` | 信任的用户 QQ 号列表，私聊和群聊均可使用 |
-
-**前置要求**：
-
-1. 安装并运行 [NapCat](https://napneko.github.io/)
-2. 确保 NapCat 的 WebSocket 服务已启用（默认端口 3001）
-
-**使用方式**：
-
-- **QQ 私聊**：信任用户直接发送消息给机器人，无需前缀
-- **QQ 群聊**：使用触发前缀（如 `!claw 播放音乐`）或 @机器人 触发
+| `id` | string | 必填 | 全局唯一连接器 ID（仅限 ASCII 字母、数字、`-`、`_`） |
+| `platform` | string | 必填 | 平台类型：`telegram` 或 `satori` |
+| `enabled` | bool | `false` | 是否启用该连接器实例 |
+| `writable` | bool | `false` | 是否允许 `send_message` 工具主动向 `allowed_chats` 发消息（开启时必须配置非空 `allowed_chats`） |
+| `allowed_chats` | 数组 | `[]` | 允许的会话 ID 白名单（字符串） |
+| `allowed_users` | 数组 | `[]` | 允许的发送者 ID 白名单（字符串） |
+| `trigger_prefixes` | 数组 | `["!claw", "!bot"]` | 群聊触发前缀（私聊、@机器人或回复机器人无需前缀） |
+| `acl_groups` | 数组 | `[]` | 映射到 `acl.toml` 的基础 `server_group_ids` |
+| `trusted_users` | 数组 | `[]` | 受信任发送者 ID 列表 |
+| `trusted_acl_groups` | 数组 | `[]` | `trusted_users` 额外叠加的 `server_group_ids` |
+| `bot_token` | string | `""` | Telegram Bot Token（`telegram` 启用时必填） |
+| `api_base_url` | string | `https://api.telegram.org` | Telegram Bot API 基地址（仅支持 HTTP/HTTPS） |
+| `endpoint` | string | `""` | Satori v1 HTTP 基地址，如 `http://127.0.0.1:5500/v1`（`satori` 启用时必填，自动派生 `ws(s)://.../events`） |
+| `token` | string | `""` | Satori 访问令牌（`satori` 启用时必填） |
+| `satori_platform` | string | `""` | 可选：限定 Satori 上游平台（如 `qq`）；留空取 `READY` 首个登录态 |
+| `satori_self_id` | string | `""` | 可选：限定 Satori 机器人账号 ID；留空取 `READY` 首个登录态 |
 
 **安全说明**：
 
-- 仅 `trusted_users` 中的用户可以私聊机器人
-- 仅 `trusted_groups` 中的群成员或 `trusted_users` 中的用户可以在群聊中使用机器人
-- 建议仅添加信任的用户和群组，避免滥用
+- 入站默认 fail-closed：`allowed_chats` 与 `allowed_users` 均为空时拒绝所有外部入站消息；两者均非空时取交集
+- 主动跨平台发送默认关闭（`writable = false`），开启后仅允许向 `allowed_chats` 白名单中的会话发送，防止提示词注入向未授权群外发消息
+- 单个或全部 IM 连接器断连重连仅体现在终端状态栏（`IM 2/2` / `IM degraded` / `IM off`），不会中断或重启 TeamSpeak 主会话
 
 ### 音乐后端配置
 
@@ -156,7 +155,7 @@ musicbot_name = "TSBot"
 | 技能名 | 说明 |
 |---|---|
 | `poke_client` | 戳一戳用户 |
-| `send_message` | 发送消息（跨平台路由，支持 TS 或 NapCat） |
+| `send_message` | 发送消息（支持 TeamSpeak 与开启 `writable` 的 IM 连接器） |
 | `kick_client` | 踢出用户 |
 | `ban_client` | 封禁用户 |
 | `move_client` | 移动用户到指定频道 |
@@ -166,18 +165,16 @@ musicbot_name = "TSBot"
 | `web_fetch` | 抓取指定公网 HTTP(S) URL 的正文并转为 Markdown |
 | `voice_replay` | 语音窗口回放：可对窗内说话人执行 `!replay [N] [@Name]`；单人回放更敏感 |
 
-### NapCat 与跨平台行为说明
+### IM 连接器与跨平台行为说明
 
-- `enabled = false` 时，程序仅运行 TeamSpeak 路由，不会因 NapCat 分支提前退出。
-- 群聊受 `listen_groups` 与 trusted 规则影响；私聊仅接受 `trusted_users` 列表中的用户。
+- 未启用任何 `[[im_connectors]]` 实例时，程序仅运行 TeamSpeak 路由，状态栏显示 `IM off`。
+- TeamSpeak 专属工具（`kick_client`、`ban_client`、`move_client`、`voice_replay`）在外部 IM 上下文中显式拒绝执行。
 
-### NapCat 权限映射（ACL）
+### IM 连接器权限映射（ACL）
 
-NapCat 不存在 TeamSpeak 的服务器组/频道组概念，因此项目在权限检查时使用"虚拟组 ID"映射到 `acl.toml` 的 `server_group_ids`：
+外部 IM 平台不存在 TeamSpeak 的服务器组概念，请在 `settings.toml` 的每个 `[[im_connectors]]` 实例中显式配置组 ID 映射：
 
-- `9000`：任意 NapCat 用户
-- `9001`：NapCat 群聊上下文
-- `9002`：`trusted_users` 中的用户
-- `9003`：`trusted_groups` 中群成员
+- `acl_groups`：该连接器全部准入用户的基础 `server_group_ids`（例如设 `[8]` 复用 Guest 规则，或自定专用组 ID）
+- `trusted_users` + `trusted_acl_groups`：当发送者 ID 命中 `trusted_users` 时额外叠加的 `server_group_ids`
 
-您可以在 `acl.toml` 中为这些组配置规则，实现 NC 专用权限控制。
+所有映射组 ID 与 `acl.toml` 的 `server_group_ids` 规则共用同一并集鉴权逻辑。

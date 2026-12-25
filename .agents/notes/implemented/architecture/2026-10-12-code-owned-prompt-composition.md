@@ -12,7 +12,7 @@ Status: implemented
 
 - `PromptSection { name, order, text }` 按 `(order, name)` 升序渲染编译期段落常量，`{{name}}` 变量在装配期严格校验解析（未注册或未闭合的 `{{` 直接报错并通过 `TurnRequest::run` 的 `fail_with_notice` 告知用户，引用外的孤立 `}}` 按普通文本保留）。
 - 工具跨平台路由等具体参数用法归回各 `Tool` 自身的 `description` 与参数 schema，不在 system 段落重复。
-- 调用者与在线成员等易变运行期状态统一由 `context::{ts_context, nc_context}` 构造为当前 `user` 消息的 `runtime_context`，脱离 `system` 消息；TTS 语调提示固定为 `prompt::TTS_STYLE_PROMPT` 常量。
+- 调用者与在线成员等易变运行期状态统一由 `context::{ts_context, im_context}` 构造为当前 `user` 消息的 `runtime_context`，脱离 `system` 消息；TTS 语调提示固定为 `prompt::TTS_STYLE_PROMPT` 常量。
 
 ## Alternatives considered
 

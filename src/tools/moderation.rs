@@ -3,12 +3,13 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-/// TS-only 管理操作：NapCat 调用者没有 TS clid，自操作保护与目标语义均不成立
+/// TS-only 管理操作：外部 IM 调用者没有 TS clid，自操作保护与目标语义均不成立
 fn require_ts_platform(ctx: &UnifiedExecutionContext, tool: &str) -> Result<()> {
-    if ctx.platform == Platform::NapCat {
+    if let Platform::Im(platform) = ctx.platform {
         return Err(anyhow::anyhow!(
-            "Tool '{}' does not support the NapCat platform",
-            tool
+            "Tool '{}' is only supported on TeamSpeak (not {})",
+            tool,
+            platform.as_str()
         ));
     }
     Ok(())
@@ -165,51 +166,44 @@ impl Tool for MoveClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AclConfig, AppConfig};
+    use crate::config::{AclConfig, AppConfig, ConnectorPlatform};
     use crate::permission::PermissionGate;
     use std::sync::Arc;
 
-    fn nc_ctx() -> UnifiedExecutionContext {
+    fn im_ctx() -> UnifiedExecutionContext {
         UnifiedExecutionContext {
-            platform: Platform::NapCat,
+            platform: Platform::Im(ConnectorPlatform::Telegram),
             ts_adapter: None,
-            nc_adapter: None,
+            connectors: None,
             caller_id: 0,
-            caller_id_nc: 42,
-            caller_name: "qq-user".to_string(),
+            caller_name: "tg-user".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
-            nc_group_id: None,
+            im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig::default()),
         }
     }
 
     #[tokio::test]
-    async fn moderation_tools_reject_napcat_callers() {
-        let ctx = nc_ctx();
+    async fn moderation_tools_reject_im_connector_callers() {
+        let ctx = im_ctx();
         let err = KickClient
             .execute(json!({"clid": 1}), &ctx)
             .await
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("does not support the NapCat platform"));
+        assert!(err.to_string().contains("only supported on TeamSpeak"));
 
         let err = BanClient
             .execute(json!({"clid": 1, "time": 0}), &ctx)
             .await
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("does not support the NapCat platform"));
+        assert!(err.to_string().contains("only supported on TeamSpeak"));
 
         let err = MoveClient
             .execute(json!({"clid": 1, "channel_id": 2}), &ctx)
             .await
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("does not support the NapCat platform"));
+        assert!(err.to_string().contains("only supported on TeamSpeak"));
     }
 }

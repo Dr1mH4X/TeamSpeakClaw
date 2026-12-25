@@ -23,9 +23,17 @@ enum LinkState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImUiStatus {
+    Off,
+    Connecting { total: usize },
+    Connected { total: usize },
+    Degraded { connected: usize, total: usize },
+    Down { total: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Link {
     Ts,
-    Nc,
     Voice,
 }
 
@@ -38,7 +46,7 @@ enum Color {
 
 struct UiState {
     ts: LinkState,
-    nc: LinkState,
+    im: ImUiStatus,
     voice: LinkState,
     listening: bool,
     active: usize,
@@ -156,7 +164,7 @@ impl Ui {
                 color,
                 state: Mutex::new(UiState {
                     ts: LinkState::Connecting,
-                    nc: LinkState::Disabled,
+                    im: ImUiStatus::Off,
                     voice: LinkState::Disabled,
                     listening: false,
                     active: 0,
@@ -267,9 +275,13 @@ impl Ui {
             let mut state = self.inner.state.lock().expect("ui state poisoned");
             state.listening = false;
             state.ts = LinkState::Reconnecting;
-            if state.nc != LinkState::Disabled {
-                state.nc = LinkState::Down;
-            }
+            state.im = match state.im {
+                ImUiStatus::Off => ImUiStatus::Off,
+                ImUiStatus::Connecting { total }
+                | ImUiStatus::Connected { total, .. }
+                | ImUiStatus::Degraded { total, .. }
+                | ImUiStatus::Down { total } => ImUiStatus::Down { total },
+            };
             if state.voice != LinkState::Disabled {
                 state.voice = LinkState::Down;
             }
@@ -277,24 +289,12 @@ impl Ui {
         self.refresh_status();
     }
 
-    pub(crate) fn nc_connecting(&self) {
-        self.set_link(Link::Nc, LinkState::Connecting);
-    }
-
-    pub(crate) fn nc_connected(&self) {
-        self.set_link(Link::Nc, LinkState::Connected);
-    }
-
-    pub(crate) fn nc_reconnecting(&self) {
-        self.set_link(Link::Nc, LinkState::Reconnecting);
-    }
-
-    pub(crate) fn nc_down(&self) {
-        self.set_link(Link::Nc, LinkState::Down);
-    }
-
-    pub(crate) fn nc_disabled(&self) {
-        self.set_link(Link::Nc, LinkState::Disabled);
+    pub(crate) fn set_im_status(&self, status: ImUiStatus) {
+        {
+            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            state.im = status;
+        }
+        self.refresh_status();
     }
 
     pub(crate) fn voice_connecting(&self) {
@@ -461,7 +461,6 @@ impl Ui {
             let mut state = self.inner.state.lock().expect("ui state poisoned");
             match link {
                 Link::Ts => state.ts = next,
-                Link::Nc => state.nc = next,
                 Link::Voice => state.voice = next,
             }
         }
@@ -837,6 +836,19 @@ fn status_text(state: &UiState, rich: bool, color: bool) -> String {
         let text = format!("{mark} {name}");
         paint(&text, code)
     };
+    let im_slot = {
+        let (rich_mark, plain_mark, code, label) = match state.im {
+            ImUiStatus::Off => ("–", "-", "2", "IM off".to_string()),
+            ImUiStatus::Connecting { total } => ("◌", "o", "33", format!("IM 0/{total}")),
+            ImUiStatus::Connected { total } => ("●", "*", "32", format!("IM {total}/{total}")),
+            ImUiStatus::Degraded { connected, total } => {
+                ("↻", "r", "33", format!("IM degraded {connected}/{total}"))
+            }
+            ImUiStatus::Down { total } => ("○", "x", "31", format!("IM down 0/{total}")),
+        };
+        let mark = if rich { rich_mark } else { plain_mark };
+        paint(&format!("{mark} {label}"), code)
+    };
     let status = if state.listening {
         ""
     } else if state.ts == LinkState::Reconnecting {
@@ -857,7 +869,7 @@ fn status_text(state: &UiState, rich: bool, color: bool) -> String {
     format!(
         "{}   {}   {}   {} active · {} queued{}{}",
         link("TS", state.ts),
-        link("NC", state.nc),
+        im_slot,
         link("voice", state.voice),
         state.active,
         state.queued,
@@ -870,7 +882,7 @@ fn status_text(state: &UiState, rich: bool, color: bool) -> String {
 mod tests {
     use super::{
         format_duration, pad_width, status_text, terminal_safe, truncate_width, ActivityGuard,
-        ActivityLabel, LinkState, Ui, UiMode, UiState,
+        ActivityLabel, ImUiStatus, LinkState, Ui, UiMode, UiState,
     };
     use std::time::{Duration, Instant};
 
@@ -901,10 +913,10 @@ mod tests {
     }
 
     #[test]
-    fn status_text_reports_disabled_links_and_work_counts() {
-        let state = UiState {
+    fn status_text_reports_im_aggregate_states_and_work_counts() {
+        let mut state = UiState {
             ts: LinkState::Connected,
-            nc: LinkState::Disabled,
+            im: ImUiStatus::Off,
             voice: LinkState::Down,
             listening: true,
             active: 2,
@@ -921,12 +933,24 @@ mod tests {
         let text = status_text(&state, false, false);
         assert!(!text.starts_with(' '));
         assert!(text.contains("* TS"));
-        assert!(text.contains("- NC"));
+        assert!(text.contains("- IM off"));
         assert!(text.contains("x voice"));
         assert!(text.contains("2 active · 1 queued"));
         assert!(text.contains("! warn 2"));
         assert!(text.contains("✖ error 1"));
         assert!(!text.contains("starting"));
+
+        state.im = ImUiStatus::Connected { total: 2 };
+        assert!(status_text(&state, false, false).contains("* IM 2/2"));
+
+        state.im = ImUiStatus::Degraded {
+            connected: 1,
+            total: 2,
+        };
+        assert!(status_text(&state, false, false).contains("r IM degraded 1/2"));
+
+        state.im = ImUiStatus::Down { total: 2 };
+        assert!(status_text(&state, false, false).contains("x IM down 0/2"));
     }
 
     #[test]
@@ -955,7 +979,7 @@ mod tests {
     #[test]
     fn failed_activity_updates_the_failure_count_once() {
         let ui = Ui::new(UiMode::Plain);
-        let guard = ActivityGuard::new(ui.clone(), ActivityLabel::new("NC", "Group 981"));
+        let guard = ActivityGuard::new(ui.clone(), ActivityLabel::new("TG", "Group 981"));
         guard.activate();
         guard.handle().failed("backend");
         guard.handle().failed("backend");

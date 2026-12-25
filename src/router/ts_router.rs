@@ -2,8 +2,8 @@ use crate::adapter::headless::{
     should_route_text_through_bridge, voice_features_enabled, MainSubscriptions, TextMessageEvent,
     TsAdapter, TsEvent,
 };
+use crate::adapter::im::ConnectorRegistry;
 use crate::adapter::lifecycle::BridgeReadiness;
-use crate::adapter::napcat::NapCatAdapter;
 use crate::adapter::reconnect::drain_managed_tasks;
 use crate::config::AppConfig;
 use crate::llm::context::SessionSource;
@@ -30,7 +30,7 @@ pub struct EventRouter {
     gate: Arc<PermissionGate>,
     llm: Arc<LlmEngine>,
     registry: Arc<ToolRegistry>,
-    nc_adapter: Option<Arc<NapCatAdapter>>,
+    connectors: Option<Arc<ConnectorRegistry>>,
     voice_bridge_state: BridgeReadiness,
     voice_audio: crate::tools::VoiceAudioHandles,
     subscriptions: Arc<Mutex<Option<MainSubscriptions>>>,
@@ -43,7 +43,7 @@ impl EventRouter {
         adapter: Arc<TsAdapter>,
         event_rx: broadcast::Receiver<TsEvent>,
         disconnect_rx: watch::Receiver<bool>,
-        nc_adapter: Option<Arc<NapCatAdapter>>,
+        connectors: Option<Arc<ConnectorRegistry>>,
         voice_bridge_state: BridgeReadiness,
     ) -> Self {
         let RouterContext {
@@ -61,7 +61,7 @@ impl EventRouter {
             gate,
             llm,
             registry,
-            nc_adapter,
+            connectors,
             voice_bridge_state,
             voice_audio,
             subscriptions: Arc::new(Mutex::new(Some(MainSubscriptions {
@@ -269,7 +269,7 @@ impl EventRouter {
                             caller_name: event.invoker_name.clone(),
                             caller_groups: groups.clone(),
                             caller_channel_group_id: channel_group_id,
-                            nc_adapter: self.nc_adapter.clone(),
+                            connectors: self.connectors.clone(),
                         },
                         self.gate.clone(),
                         self.config.clone(),

@@ -1,6 +1,8 @@
 //! 运行期上下文快照：调用者、在线名单等易变事实按命名有序字段拼成一段文本，
 //! 由 `LlmEngine` 放进本回合的 user 消息，不进入 system 提示词。
 
+use crate::config::im::ImCallerOrigin;
+
 /// 字段位置：数值升序拼接，同序按名字升序
 pub mod field_order {
     pub const CALLER: i32 = 100;
@@ -49,12 +51,16 @@ pub fn ts_context(invoker_name: &str, clid: u32, channel_id: u64, online: &str) 
         .render()
 }
 
-/// NapCat 调用者与（可选的）TeamSpeak 在线名单快照
-pub fn nc_context(sender_name: &str, user_id: i64, group_id: Option<i64>, online: &str) -> String {
-    let caller = match group_id {
-        Some(group_id) => format!("User: {sender_name} (QQ: {user_id}, Group: {group_id})"),
-        None => format!("User: {sender_name} (QQ: {user_id}, Private Chat)"),
-    };
+/// 外部 IM 连接器调用者与（可选的）TeamSpeak 在线名单快照
+pub fn im_context(origin: &ImCallerOrigin, sender_name: &str, online: &str) -> String {
+    let caller = format!(
+        "User: {sender_name} (platform: {}, connector: {}, sender_id: {}, chat_kind: {}, chat_id: {})",
+        origin.platform.as_str(),
+        origin.connector_id,
+        origin.sender_id,
+        origin.chat_kind.as_str(),
+        origin.chat_id,
+    );
     let online = if online.is_empty() {
         String::new()
     } else {
@@ -69,6 +75,7 @@ pub fn nc_context(sender_name: &str, user_id: i64, group_id: Option<i64>, online
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ChatKind, ConnectorPlatform};
 
     #[test]
     fn fields_render_in_order_and_empty_fields_are_dropped() {
@@ -90,14 +97,29 @@ mod tests {
     }
 
     #[test]
-    fn nc_context_names_the_group_or_private_chat_and_omits_absent_online_list() {
+    fn im_context_renders_connector_origin_and_omits_absent_online_list() {
+        let group_origin = ImCallerOrigin {
+            connector_id: "tg-main".to_string(),
+            platform: ConnectorPlatform::Telegram,
+            chat_kind: ChatKind::Group,
+            chat_id: "-10020002".to_string(),
+            sender_id: "10001".to_string(),
+        };
         assert_eq!(
-            nc_context("bob", 10001, Some(-20002), ""),
-            "User: bob (QQ: 10001, Group: -20002)"
+            im_context(&group_origin, "bob", ""),
+            "User: bob (platform: telegram, connector: tg-main, sender_id: 10001, chat_kind: group, chat_id: -10020002)"
         );
+
+        let dm_origin = ImCallerOrigin {
+            connector_id: "satori-qq".to_string(),
+            platform: ConnectorPlatform::Satori,
+            chat_kind: ChatKind::Private,
+            chat_id: "private:u-1".to_string(),
+            sender_id: "u-1".to_string(),
+        };
         assert_eq!(
-            nc_context("bob", 10001, None, r#"[{"name":"alice"}]"#),
-            "User: bob (QQ: 10001, Private Chat)\nOnline: [{\"name\":\"alice\"}]"
+            im_context(&dm_origin, "bob", r#"[{"name":"alice"}]"#),
+            "User: bob (platform: satori, connector: satori-qq, sender_id: u-1, chat_kind: private, chat_id: private:u-1)\nOnline: [{\"name\":\"alice\"}]"
         );
     }
 }

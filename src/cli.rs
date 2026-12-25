@@ -27,7 +27,7 @@ pub fn banner(rich: bool) -> String {
         .is_some_and(|columns| columns < 90);
     if !rich || narrow {
         return format!(
-            "TeamSpeakClaw v{}\nTeamSpeak + NapCat · OpenAI-compatible\n{}",
+            "TeamSpeakClaw v{}\nTeamSpeak + IM Connectors · OpenAI-compatible\n{}",
             env!("CARGO_PKG_VERSION"),
             "-".repeat(60)
         );

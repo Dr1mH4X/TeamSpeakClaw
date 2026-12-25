@@ -333,14 +333,14 @@ impl Tool for MusicControl {
                 tsbot_http::execute(action, &args, &cfg.base_url).await
             }
             "ts3audiobot" => {
-                if ctx.platform == Platform::NapCat {
-                    info!("MusicControl: NC request forwarded to TS");
+                if matches!(ctx.platform, Platform::Im(_)) {
+                    info!("MusicControl: IM request forwarded to TS");
                 }
                 ts3audiobot::execute(action, &args, ctx).await
             }
             "tsmusicbot" => {
-                if ctx.platform == Platform::NapCat {
-                    info!("MusicControl: NC request forwarded to TS");
+                if matches!(ctx.platform, Platform::Im(_)) {
+                    info!("MusicControl: IM request forwarded to TS");
                 }
                 tsmusicbot::execute(action, &args, ctx).await
             }
@@ -937,13 +937,12 @@ mod tests {
         UnifiedExecutionContext {
             platform: Platform::TeamSpeak,
             ts_adapter: None,
-            nc_adapter: None,
+            connectors: None,
             caller_id: 1,
-            caller_id_nc: 0,
             caller_name: "tester".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
-            nc_group_id: None,
+            im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig {
                 music_backend: backend,

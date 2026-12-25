@@ -51,7 +51,7 @@ pub(crate) enum TurnInput<'a> {
     Audio(&'a [u8]),
 }
 
-/// 回复落点：TS 文本、语音桥通知、NapCat 发送各实现一份
+/// 回复落点：TS 文本、语音桥通知、IM 连接器发送各实现一份
 #[async_trait]
 pub(crate) trait TurnSink: Send + Sync {
     async fn send(&self, text: &str) -> anyhow::Result<()>;
@@ -189,7 +189,7 @@ impl TurnRequest<'_> {
                 Err(error)
                     if retries < MAX_SHRINK_RETRIES && shrinkable_failure(&error).is_some() =>
                 {
-                    // 没有可收缩的会话（NapCat）或已无音频可丢时原样返回，不做无意义的重试
+                    // 没有可收缩的会话（纯文本 IM 会话）或已无音频可丢时原样返回，不做无意义的重试
                     let Some(history) = self.llm.shrink_for_rejection_retry(self.source) else {
                         break Err(error);
                     };
@@ -609,8 +609,16 @@ mod tests {
             SessionSource::TeamSpeak {
                 uid: "ordered-text".to_string(),
             },
-            SessionSource::NapCatPrivate { user_id: 42 },
-            SessionSource::NapCatGroup { group_id: 42 },
+            SessionSource::Connector {
+                connector_id: "tg-main".to_string(),
+                chat_kind: crate::config::ChatKind::Private,
+                chat_id: "42".to_string(),
+            },
+            SessionSource::Connector {
+                connector_id: "satori-qq".to_string(),
+                chat_kind: crate::config::ChatKind::Group,
+                chat_id: "42".to_string(),
+            },
         ] {
             let provider = Arc::new(FakeProvider::new(vec![
                 FakeOutcome::Reply("r-first"),
@@ -936,13 +944,12 @@ mod tests {
                 || UnifiedExecutionContext {
                     platform: crate::tools::Platform::TeamSpeak,
                     ts_adapter: None,
-                    nc_adapter: None,
+                    connectors: None,
                     caller_id: 1,
-                    caller_id_nc: 0,
                     caller_name: "test".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
-                    nc_group_id: None,
+                    im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
                         crate::config::AclConfig::default(),
                     )),
@@ -1260,13 +1267,12 @@ mod tests {
                 || UnifiedExecutionContext {
                     platform: crate::tools::Platform::TeamSpeak,
                     ts_adapter: None,
-                    nc_adapter: None,
+                    connectors: None,
                     caller_id: 1,
-                    caller_id_nc: 0,
                     caller_name: "test".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
-                    nc_group_id: None,
+                    im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
                         crate::config::AclConfig::default(),
                     )),
@@ -1426,13 +1432,12 @@ mod tests {
                 move || UnifiedExecutionContext {
                     platform: crate::tools::Platform::TeamSpeak,
                     ts_adapter: None,
-                    nc_adapter: None,
+                    connectors: None,
                     caller_id: 1,
-                    caller_id_nc: 0,
                     caller_name: "tester".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
-                    nc_group_id: None,
+                    im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
                         crate::config::AclConfig::default(),
                     )),
