@@ -16,7 +16,7 @@ If configured correctly, an interactive terminal shows startup phases, connectio
 
 ```
 INFO Starting TeamSpeakClaw v0.x.x
-INFO Bot ready. Listening for TS + NapCat events.
+INFO Bot ready. Listening for TeamSpeak + 1 IM connector(s) events.
 ```
 
 At this point, the bot should be connected to your TeamSpeak server.
@@ -71,7 +71,7 @@ You can interact with the bot in the following ways:
     - **Privacy**: per-speaker replay is more sensitive than channel mix; tighten via ACL.
     - `buffered_ms` = actual playback duration (not a padded full window when the ring is young).
 
-5.  **NapCat / QQ** (Optional): Enable NapCat to interact via QQ private messages or group chats.
+5.  **Multi-Platform IM Connectors** (Optional): Configure `[[im_connectors]]` (Telegram or Satori bridge) in `settings.toml` to interact via private or group chats on those platforms.
 
 ## Available Skills
 

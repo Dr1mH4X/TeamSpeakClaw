@@ -237,15 +237,14 @@ mod tests {
 
     fn context() -> UnifiedExecutionContext {
         UnifiedExecutionContext {
-            platform: Platform::NapCat,
+            platform: Platform::Im(crate::config::ConnectorPlatform::Telegram),
             ts_adapter: None,
-            nc_adapter: None,
+            connectors: None,
             caller_id: 0,
-            caller_id_nc: 42,
             caller_name: "test".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
-            nc_group_id: None,
+            im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig::default()),
         }

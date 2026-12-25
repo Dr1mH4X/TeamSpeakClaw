@@ -217,7 +217,9 @@ fn architectural_boundaries_and_single_entry_points_hold() {
         let prod_code = production_code(&raw);
         for forbidden in [
             "TsAdapter::connect",
-            "NapCatAdapter::connect",
+            "start_connectors",
+            "TelegramConnector::start",
+            "SatoriConnector::start",
             "ReconnectOptions",
             "ReconnectState",
             "run_retry_loop",

@@ -88,7 +88,7 @@ impl Tool for GetClientInfo {
     async fn execute(&self, args: Value, ctx: &UnifiedExecutionContext) -> Result<Value> {
         let clid = required_u32(&args, "clid")?;
 
-        if ctx.platform == Platform::NapCat {
+        if matches!(ctx.platform, Platform::Im(_)) {
             let (client, groups) = resolve_ts_client(ctx, clid).await?;
             let status_str = format_client_status_summary(&client);
             let reply = format!(

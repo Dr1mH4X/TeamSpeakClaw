@@ -1,3 +1,4 @@
+use crate::config::ChatKind;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -5,14 +6,16 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// 会话来源
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSource {
     /// TeamSpeak 客户端（文本路由与语音桥共用同一 uid 空间）
     TeamSpeak { uid: String },
-    /// NapCat 私聊
-    NapCatPrivate { user_id: i64 },
-    /// NapCat 群聊
-    NapCatGroup { group_id: i64 },
+    /// 外部 IM 连接器会话（私聊或群聊）
+    Connector {
+        connector_id: String,
+        chat_kind: ChatKind,
+        chat_id: String,
+    },
 }
 
 impl SessionSource {
@@ -20,8 +23,11 @@ impl SessionSource {
     pub(crate) fn canonical_key(&self) -> String {
         match self {
             SessionSource::TeamSpeak { uid } => format!("sq:{uid}"),
-            SessionSource::NapCatPrivate { user_id } => format!("nc:private:{user_id}"),
-            SessionSource::NapCatGroup { group_id } => format!("nc:group:{group_id}"),
+            SessionSource::Connector {
+                connector_id,
+                chat_kind,
+                chat_id,
+            } => format!("im:{connector_id}:{}:{chat_id}", chat_kind.as_str()),
         }
     }
 }
@@ -61,7 +67,7 @@ impl std::fmt::Debug for TurnSessionGuard {
 /// 每会话「到达顺序链」的清扫阈值。
 ///
 /// 链上每个会话留一个条目（最后一条回合的完成信号接收端），会话数没有上限
-/// （NapCat 用户 id 可以一直新增），超过阈值时扫掉已经完成的条目。
+/// （外部 IM 会话 ID 可持续新增），超过阈值时扫掉已经完成的条目。
 const SESSION_CHAIN_SWEEP_THRESHOLD: usize = 1024;
 
 /// 同会话到达顺序票据：在单一到达点（事件循环）同步登记，任务里先等前一条回合结束再取会话锁。
@@ -1026,13 +1032,30 @@ mod tests {
         let teamspeak = SessionSource::TeamSpeak {
             uid: "42".to_string(),
         };
-        let private = SessionSource::NapCatPrivate { user_id: 42 };
-        let group = SessionSource::NapCatGroup { group_id: 42 };
+        let private = SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: ChatKind::Private,
+            chat_id: "42".to_string(),
+        };
+        let group = SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: ChatKind::Group,
+            chat_id: "42".to_string(),
+        };
+        let other_connector = SessionSource::Connector {
+            connector_id: "satori-qq".to_string(),
+            chat_kind: ChatKind::Private,
+            chat_id: "42".to_string(),
+        };
+
+        assert_eq!(private.canonical_key(), "im:tg-main:private:42");
+        assert_eq!(group.canonical_key(), "im:tg-main:group:42");
 
         let keys = [
             teamspeak.canonical_key(),
             private.canonical_key(),
             group.canonical_key(),
+            other_connector.canonical_key(),
         ];
         let unique: std::collections::HashSet<_> = keys.iter().collect();
 
@@ -1140,7 +1163,11 @@ mod tests {
     #[tokio::test]
     async fn a_ticket_whose_predecessor_already_finished_does_not_wait() {
         let coordinator = TurnCoordinator::new(8);
-        let source = SessionSource::NapCatPrivate { user_id: 7 };
+        let source = SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: ChatKind::Private,
+            chat_id: "7".to_string(),
+        };
         drop(coordinator.enqueue_ticket(&source));
 
         let next = coordinator.enqueue_ticket(&source);
@@ -1157,8 +1184,10 @@ mod tests {
         let _live = coordinator.enqueue_ticket(&live_source);
 
         for index in 0..(SESSION_CHAIN_SWEEP_THRESHOLD - 1) {
-            let source = SessionSource::NapCatPrivate {
-                user_id: index as i64,
+            let source = SessionSource::Connector {
+                connector_id: "tg-main".to_string(),
+                chat_kind: ChatKind::Private,
+                chat_id: index.to_string(),
             };
             drop(coordinator.enqueue_ticket(&source));
         }
@@ -1167,7 +1196,11 @@ mod tests {
             SESSION_CHAIN_SWEEP_THRESHOLD
         );
 
-        let next = coordinator.enqueue_ticket(&SessionSource::NapCatPrivate { user_id: -1 });
+        let next = coordinator.enqueue_ticket(&SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: ChatKind::Private,
+            chat_id: "extra".to_string(),
+        });
         let chain = coordinator.chain.lock().unwrap();
         assert_eq!(
             chain.len(),
@@ -1220,8 +1253,16 @@ mod tests {
     #[tokio::test]
     async fn full_capacity_returns_queue_full_without_waiting() {
         let coordinator = TurnCoordinator::new(2);
-        let source = SessionSource::NapCatPrivate { user_id: 1 };
-        let other = SessionSource::NapCatPrivate { user_id: 2 };
+        let source = SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: ChatKind::Private,
+            chat_id: "1".to_string(),
+        };
+        let other = SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: ChatKind::Private,
+            chat_id: "2".to_string(),
+        };
 
         let first = reserve(&coordinator, &source).await;
         let second = reserve(&coordinator, &other).await;
@@ -1237,7 +1278,11 @@ mod tests {
     #[tokio::test]
     async fn cancelled_waiter_releases_capacity_for_successors() {
         let coordinator = Arc::new(TurnCoordinator::new(1));
-        let source = SessionSource::NapCatPrivate { user_id: 1 };
+        let source = SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: ChatKind::Private,
+            chat_id: "1".to_string(),
+        };
         let holder = reserve(&coordinator, &source).await;
 
         let waiting = tokio::spawn({

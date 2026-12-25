@@ -5,12 +5,12 @@
 ## 职责
 
 - `system_prompt()` 按 `(order, name)` 升序拼接 `PromptSection` 常量，解析 `{{name}}` 变量并省略空段落。
-- `context::{ts_context, nc_context}` 将调用者身份与在线成员组装为每回合 `user` 消息内的 `runtime_context` 快照。
+- `context::{ts_context, im_context}` 将调用者身份与在线成员组装为每回合 `user` 消息内的 `runtime_context` 快照。
 - 持有 `TTS_STYLE_PROMPT` 编译期常量供语音合成客户端注入。
 
 ## 关键路径与序列
 
-`TurnRequest::run` 在每回合发起请求前调用 `prompt::system_prompt()`；变量解析失败直接按回合失败通知用户且不请求模型。调用者与在线列表经 `ts_context` 或 `nc_context` 随当前 `user` 消息下发，不进入 `system` 消息。
+`TurnRequest::run` 在每回合发起请求前调用 `prompt::system_prompt()`；变量解析失败直接按回合失败通知用户且不请求模型。调用者与在线列表经 `ts_context` 或 `im_context` 随当前 `user` 消息下发，不进入 `system` 消息。
 
 ## 不变量
 

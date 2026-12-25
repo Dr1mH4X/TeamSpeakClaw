@@ -16,7 +16,7 @@ sidebar_position: 4
 
 ```
 INFO Starting TeamSpeakClaw v0.x.x
-INFO Bot ready. Listening for TS + NapCat events.
+INFO Bot ready. Listening for TeamSpeak + 1 IM connector(s) events.
 ```
 
 此时，机器人应该已经连接到您的 TeamSpeak 服务器。
@@ -71,7 +71,7 @@ INFO Bot ready. Listening for TS + NapCat events.
     - **隐私**：单人回放比频道混音更敏感，请用 ACL 按组收紧。
     - `buffered_ms` = 实际回放时长（窗不足/新建环时不是假想满窗）。
 
-5.  **NapCat / QQ**（可选）：启用 NapCat 后可通过 QQ 私聊或群聊交互。
+5.  **多平台 IM 连接器**（可选）：在 `settings.toml` 中配置 `[[im_connectors]]`（Telegram 或 Satori 协议桥）后，可通过对应平台的私聊或群聊交互。
 
 ## 可用技能 (Skills)
 

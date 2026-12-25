@@ -394,7 +394,11 @@ mod tests {
     #[tokio::test]
     async fn engine_exposes_the_central_turn_coordinator() {
         let engine = engine_with_history();
-        let source = SessionSource::NapCatPrivate { user_id: 42 };
+        let source = SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: crate::config::ChatKind::Private,
+            chat_id: "42".to_string(),
+        };
 
         let capacity = engine.try_reserve_turn_capacity().unwrap();
         let session = engine.acquire_turn_session(&source).await;
@@ -406,7 +410,11 @@ mod tests {
     #[tokio::test]
     async fn turn_reservation_serializes_same_session() {
         let engine = Arc::new(engine_with_history());
-        let source = SessionSource::NapCatPrivate { user_id: 42 };
+        let source = SessionSource::Connector {
+            connector_id: "tg-main".to_string(),
+            chat_kind: crate::config::ChatKind::Private,
+            chat_id: "42".to_string(),
+        };
         let first_capacity = engine.try_reserve_turn_capacity().unwrap();
         let first_session = engine.acquire_turn_session(&source).await;
 

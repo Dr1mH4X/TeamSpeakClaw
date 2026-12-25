@@ -65,16 +65,39 @@ backend = "ts3audiobot"  # "ts3audiobot"（TS3AudioBot插件 私信控制）| "t
 # base_url = "http://127.0.0.1:8009"  # 仅 backend = "tsbot_backend" 时必填
 musicbot_name = "TS3AudioBot"  # 音乐机器人昵称（子串匹配）。不会送入 STT；语音回放也不录制它的音频
 
-# NapCat 配置（可选，用于 QQ 机器人功能）
-# 前置要求：安装并运行 NapCat（https://napneko.github.io/）
-[napcat]
-enabled = false                           # 是否启用 NapCat 适配器
-ws_url = "ws://127.0.0.1:3001"           # NapCat WebSocket 服务地址
-access_token = ""                         # 访问令牌（若 NapCat 配置了鉴权则填写）
-listen_groups = []                        # 监听的群 ID 列表，空列表表示监听所有群
-trigger_prefixes = ["!claw", "!bot"]      # 群聊触发前缀（私聊无需前缀）
-trusted_groups = []                       # 信任的群 ID 列表，群内所有成员可使用机器人
-trusted_users = []                        # 信任的用户 QQ 号列表，私聊和群聊均可使用
+# 多平台 IM 连接器（可选，支持配置多个 [[im_connectors]] 实例）
+# 平台支持：telegram（Long Polling）、satori（Satori v1 协议桥，兼容 QQ/微信/Discord 等）
+# 准入默认 fail-closed：allowed_chats 与 allowed_users 均为空时拒绝入站；
+# writable = true 允许通过 send_message 工具主动出站，且必须配置非空 allowed_chats。
+[[im_connectors]]
+id = "tg-main"                           # 全局唯一连接器 ID（ASCII 字母/数字/-/_）
+platform = "telegram"                    # 平台类型："telegram" | "satori"
+enabled = false                          # 是否启用该连接器
+writable = false                         # 是否允许 send_message 工具主动向 allowed_chats 外发
+allowed_chats = []                       # 允许的会话 ID 白名单（字符串）
+allowed_users = []                       # 允许的发送者 ID 白名单（字符串）
+trigger_prefixes = ["!claw", "!bot"]     # 群聊触发前缀（私聊或 @bot 无需前缀）
+acl_groups = []                          # 映射到 acl.toml 的基础 server_group_ids（例如 [8]）
+trusted_users = []                       # 受信任发送者 ID 列表
+trusted_acl_groups = []                  # trusted_users 额外叠加的 server_group_ids（例如 [7]）
+bot_token = ""                           # Telegram Bot Token（启用时必填）
+api_base_url = "https://api.telegram.org" # Telegram Bot API 基地址
+
+[[im_connectors]]
+id = "satori-qq"                         # 全局唯一连接器 ID（ASCII 字母/数字/-/_）
+platform = "satori"                      # Satori v1 协议桥
+enabled = false                          # 是否启用该连接器
+writable = false                         # 是否允许 send_message 工具主动向 allowed_chats 外发
+allowed_chats = []                       # 允许的频道/私聊 ID 白名单（字符串）
+allowed_users = []                       # 允许的发送者 ID 白名单（字符串）
+trigger_prefixes = ["!claw", "!bot"]     # 群聊触发前缀（私聊或 @bot 无需前缀）
+acl_groups = []                          # 映射到 acl.toml 的基础 server_group_ids
+trusted_users = []                       # 受信任发送者 ID 列表
+trusted_acl_groups = []                  # trusted_users 额外叠加的 server_group_ids
+endpoint = "http://127.0.0.1:5500/v1"    # Satori v1 HTTP 基地址（自动派生 ws(s)://.../events）
+token = ""                               # Satori 访问令牌（启用时必填）
+satori_platform = ""                     # 可选：限定 Satori 上游平台（如 "qq"）；留空取 READY 首个登录态
+satori_self_id = ""                      # 可选：限定 Satori 机器人账号 ID；留空取 READY 首个登录态
 
 # 日志配置
 [logging]

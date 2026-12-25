@@ -1,6 +1,6 @@
 # AGENTS.md
 
-TeamSpeakClaw 是单二进制 Rust 聊天机器人，集成 TeamSpeak 无头客户端（含进程内 gRPC 语音桥）与 NapCat OneBot 11（QQ）适配器，通过 OpenAI 兼容接口驱动工具调用。
+TeamSpeakClaw 是单二进制 Rust 聊天机器人，集成 TeamSpeak 无头客户端（含进程内 gRPC 语音桥）与通用多平台 IM 连接器（Telegram、Satori 等），通过 OpenAI 兼容接口驱动工具调用。
 
 ## 工作前置约定
 

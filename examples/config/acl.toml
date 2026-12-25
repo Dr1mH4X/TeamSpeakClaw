@@ -13,15 +13,13 @@
 #   - 8: Guest         访客
 # 频道组是另一套编号（「频道管理员」是 5），不要和服务器组混用。
 #
-# NapCat 虚拟组 ID 映射：
-#   - 9000: 任意 NapCat 用户
-#   - 9001: NapCat 群聊上下文
-#   - 9002: trusted_users 中的用户
-#   - 9003: trusted_groups 中群成员
+# 外部 IM 连接器（[[im_connectors]]）权限映射：
+#   - 在 settings.toml 中为每个连接器显式配置 acl_groups（基础组）与 trusted_users / trusted_acl_groups（受信任用户附加组）
+#   - 这些组 ID 直接匹配本文件的 server_group_ids 规则（例如设 acl_groups = [8] 复用 Guest 规则，或自定专用组 ID 如 100）
 #
 # 可用技能名称：
 #   - poke_client: 戳一戳用户
-#   - send_message: 发送消息（跨平台路由）
+#   - send_message: 发送消息（支持 TeamSpeak 与已开启 writable 的 IM 连接器）
 #   - kick_client: 踢出用户
 #   - ban_client: 封禁用户
 #   - move_client: 移动用户到指定频道
@@ -73,17 +71,6 @@ allowed_tools = [
   "music_control",
   "kick_client",
   "voice_replay"
-]
-can_target_admins = false
-
-# NapCat 映射规则（可按需启用）
-[[rules]]
-server_group_ids = [9000]  # 任意 NapCat 用户
-channel_group_ids = []
-allowed_tools = [
-  "send_message",
-  "get_client_info",
-  "music_control"
 ]
 can_target_admins = false
 

@@ -20,6 +20,7 @@ use crate::adapter::headless::wakeword::{WakeFrame, WakeVerdict, WakewordGate, W
 use crate::adapter::headless::{
     checked_channel_group_id, convert_server_groups, TsAdapter, INTERNAL_GRPC_ADDR,
 };
+use crate::adapter::im::ConnectorRegistry;
 use crate::adapter::lifecycle::{BridgeComponent, BridgeReadiness};
 use crate::adapter::reconnect::{abort_managed_tasks, now_unix_ms};
 use crate::config::{reply_target_mode, AppConfig};
@@ -564,6 +565,7 @@ pub struct VoiceRouter {
     llm: Arc<LlmEngine>,
     registry: Arc<ToolRegistry>,
     ts_adapter: Arc<TsAdapter>,
+    connectors: Option<Arc<ConnectorRegistry>>,
     audio_pipeline: Mutex<Option<OpusSttPipeline>>,
     speech_provider: Option<Arc<OpenAiSpeechProvider>>,
     /// 完整语音回合在飞上限，覆盖 caller 查询与 STT，不只限制待处理队列
@@ -592,6 +594,7 @@ pub struct VoiceRouterHandles {
     pub(crate) llm: Arc<LlmEngine>,
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) ts_adapter: Arc<TsAdapter>,
+    pub(crate) connectors: Option<Arc<ConnectorRegistry>>,
     pub(crate) bridge_state: BridgeReadiness,
     pub(crate) audio_output: AudioOutput,
     pub(crate) voice_audio: crate::tools::VoiceAudioHandles,
@@ -738,6 +741,7 @@ impl VoiceRouter {
             llm,
             registry,
             ts_adapter,
+            connectors,
             bridge_state,
             audio_output,
             voice_audio,
@@ -768,6 +772,7 @@ impl VoiceRouter {
             llm,
             registry,
             ts_adapter,
+            connectors,
             speech_provider,
             audio_turn_slots: Arc::new(Semaphore::new(AUDIO_MAX_IN_FLIGHT)),
             bridge_state,
@@ -1697,7 +1702,7 @@ impl VoiceRouter {
                             caller_name: ctx.caller_name.clone(),
                             caller_groups: ctx.groups.clone(),
                             caller_channel_group_id: ctx.channel_group_id,
-                            nc_adapter: None,
+                            connectors: self.connectors.clone(),
                         },
                         self.gate.clone(),
                         self.config.clone(),
@@ -1790,7 +1795,7 @@ impl VoiceRouter {
                             caller_name: ctx.caller_name.clone(),
                             caller_groups: ctx.groups.clone(),
                             caller_channel_group_id: ctx.channel_group_id,
-                            nc_adapter: None,
+                            connectors: self.connectors.clone(),
                         },
                         self.gate.clone(),
                         self.config.clone(),
@@ -3586,6 +3591,7 @@ mod tests {
             llm,
             registry: Arc::new(ToolRegistry::default()),
             ts_adapter,
+            connectors: None,
             bridge_state: BridgeReadiness::default(),
             audio_output: bus.output,
             voice_audio: crate::tools::VoiceAudioHandles::default(),

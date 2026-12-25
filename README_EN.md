@@ -39,7 +39,7 @@ It connects to your TeamSpeak server via a headless client, allowing users to in
   - **Information Query**: Get online user list/info, server status, etc.
   - **Voice Replay**: Replay the voice of a specified speaker or all channel members within the last 120 seconds.
   - **etc.**
-- **📱 NapCat (QQ) Support**: Cross-platform interaction, flexible trigger mechanisms, fine-grained permissions, etc.
+- **📱 Multi-Platform IM Connectors**: Built-in Telegram Long Polling and Satori v1 protocol bridge (compatible with QQ, WeChat, Discord, etc.) with fault isolation, explicit ACL mapping, and fail-closed outbound gating
 - **🤖 Broad Model Support**: Compatible with OpenAI API format, easily integrates with DeepSeek, Xiaomi Mimo, and various other LLMs.
 
 ## Documentation
@@ -52,7 +52,7 @@ It connects to your TeamSpeak server via a headless client, allowing users to in
 - [NetEaseCloudmusic-plugin](https://github.com/ZHANGTIANYAO1/TS3AudioBot-NetEaseCloudmusic-plugin)
 - [TSMusicBot](https://github.com/ZHANGTIANYAO1/teamspeak-music-bot)
 - [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot)
-- [NapCatQQ](https://github.com/NapNeko/NapCatQQ)
+- [Satori Protocol](https://satori.chat/)
 
 ## Statement
 
