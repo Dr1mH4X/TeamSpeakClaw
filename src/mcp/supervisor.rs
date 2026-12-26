@@ -12,7 +12,7 @@ use rmcp::service::{NotificationContext, Peer, RoleClient, RunningService, Servi
 use rmcp::transport::TokioChildProcess;
 use rmcp::ClientHandler;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
@@ -31,6 +31,7 @@ use crate::mcp::redact::SecretRedactor;
 
 const CATALOG_SUMMARY_MAX_CHARS: usize = 160;
 const STDERR_LOG_MAX_CHARS: usize = 512;
+const STDERR_LINE_MAX_BYTES: usize = 16 * 1024;
 const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -930,7 +931,8 @@ async fn connect_and_sync(
         }
         ResolvedServerTransport::StreamableHttp { url } => {
             return Err(format!(
-                "streamable-http MCP transport is not enabled yet for {url}"
+                "streamable-http MCP transport is not enabled yet for {}",
+                url.origin().ascii_serialization()
             ));
         }
     };
@@ -981,23 +983,71 @@ fn spawn_stderr_drain(
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                next = lines.next_line() => match next {
-                    Ok(Some(line)) => {
-                        let safe = redactor.redact_and_bound(&line, STDERR_LOG_MAX_CHARS);
-                        if !safe.is_empty() {
-                            debug!(server = %server_name, stderr = %safe, "MCP stdio stderr");
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
+        drain_stderr_bounded(&server_name, stderr, &redactor, &cancel).await;
+    })
+}
+
+async fn drain_stderr_bounded<R: AsyncRead + Unpin>(
+    server_name: &str,
+    reader: R,
+    redactor: &SecretRedactor,
+    cancel: &CancellationToken,
+) {
+    let mut reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    let mut discarding = false;
+
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = reader.fill_buf() => match res {
+                Ok([]) | Err(_) => {
+                    flush_stderr_line(server_name, &mut line_buf, redactor);
+                    break;
+                }
+                Ok(buf) => buf,
+            }
+        };
+
+        let consumed = if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            if !discarding {
+                let take = STDERR_LINE_MAX_BYTES
+                    .saturating_sub(line_buf.len())
+                    .min(nl_pos);
+                line_buf.extend_from_slice(&chunk[..take]);
+            }
+            flush_stderr_line(server_name, &mut line_buf, redactor);
+            discarding = false;
+            nl_pos + 1
+        } else {
+            if !discarding {
+                let remaining = STDERR_LINE_MAX_BYTES.saturating_sub(line_buf.len());
+                let take = remaining.min(chunk.len());
+                line_buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    discarding = true;
                 }
             }
-        }
-    })
+            chunk.len()
+        };
+        reader.consume(consumed);
+    }
+}
+
+fn flush_stderr_line(server_name: &str, line_buf: &mut Vec<u8>, redactor: &SecretRedactor) {
+    while line_buf.last() == Some(&b'\r') {
+        line_buf.pop();
+    }
+    if line_buf.is_empty() {
+        return;
+    }
+    let decoded = String::from_utf8_lossy(line_buf);
+    let safe = redactor.redact_and_bound(&decoded, STDERR_LOG_MAX_CHARS);
+    if !safe.is_empty() {
+        debug!(server = %server_name, stderr = %safe, "MCP stdio stderr");
+    }
+    line_buf.clear();
 }
 
 async fn fetch_and_normalize_tools(
@@ -1116,6 +1166,7 @@ fn normalize_input_schema(schema: Value) -> Value {
 }
 
 fn rebuild_tool_index(servers: &[Arc<ServerSlot>], index: &ToolIndex) {
+    let mut guard = index.write().unwrap_or_else(PoisonError::into_inner);
     let mut next = BTreeMap::new();
     for (server_idx, slot) in servers.iter().enumerate() {
         let tools = slot
@@ -1141,7 +1192,6 @@ fn rebuild_tool_index(servers: &[Arc<ServerSlot>], index: &ToolIndex) {
             }
         }
     }
-    let mut guard = index.write().unwrap_or_else(PoisonError::into_inner);
     *guard = next;
 }
 
@@ -1165,4 +1215,37 @@ fn truncate_summary(text: &str, max_chars: usize) -> String {
     let keep = max_chars.saturating_sub(1);
     let prefix: String = text.chars().take(keep).collect();
     format!("{prefix}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn drain_stderr_bounded_handles_oversized_and_non_utf8_lines_without_stalling() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let redactor = SecretRedactor::from_secrets(&["top-secret-val"], &BTreeMap::new());
+        let cancel = CancellationToken::new();
+
+        let drain = tokio::spawn({
+            let redactor = redactor.clone();
+            let cancel = cancel.clone();
+            async move {
+                drain_stderr_bounded("srv", reader, &redactor, &cancel).await;
+            }
+        });
+
+        let mut payload = vec![b'x'; STDERR_LINE_MAX_BYTES * 3];
+        payload.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        payload.extend_from_slice(b"after-giant-line top-secret-val\n");
+        payload.extend_from_slice(b"trailing-without-newline");
+        writer.write_all(&payload).await.unwrap();
+        drop(writer);
+
+        tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .expect("bounded stderr drain must finish promptly")
+            .unwrap();
+    }
 }

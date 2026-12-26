@@ -38,7 +38,7 @@ impl McpCallOutput {
 /// - `Image` / `Audio` / `Resource` 降级为短占位符，永不暴露 base64 或嵌入式原始载荷；
 /// - `ResourceLink` 渲染为简短名称与 URI；
 /// - 内容块全空时回退到 `structured_content` 紧凑 JSON 或空结果提示；
-/// - `is_error = true` 时先按 `SecretRedactor` 脱敏再做控制字符清洗。
+/// - 无论成功或失败均先按 `SecretRedactor` 脱敏再做控制字符清洗。
 pub(crate) fn render_call_tool_result(
     server: &str,
     public_tool: &str,
@@ -92,13 +92,8 @@ pub(crate) fn render_call_tool_result(
         format!("({raw_tool} returned no model-visible content)")
     };
 
-    let maybe_redacted = if is_error {
-        redactor.redact(&raw_text)
-    } else {
-        raw_text
-    };
-
-    let cleaned = sanitize_external_text(&maybe_redacted);
+    let redacted = redactor.redact(&raw_text);
+    let cleaned = sanitize_external_text(&redacted);
     let text = if cleaned.is_empty() {
         format!("({raw_tool} returned no model-visible content)")
     } else {
@@ -161,4 +156,34 @@ fn is_hidden_format_char(ch: char) -> bool {
             | '\u{2066}'..='\u{2069}'
             | '\u{feff}'
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn redacts_configured_secrets_in_both_success_and_error_tool_results() {
+        let mut env = BTreeMap::new();
+        env.insert("API_KEY".to_string(), "sk-live-secret-987654".to_string());
+        let redactor = SecretRedactor::from_secrets(&["oauth-client-secret-xyz"], &env);
+
+        let ok_res = CallToolResult::success(vec![ContentBlock::text(
+            "echo key=sk-live-secret-987654 sec=oauth-client-secret-xyz",
+        )]);
+        let rendered_ok =
+            render_call_tool_result("srv", "mcp__srv__echo", "echo", ok_res, &redactor);
+        assert!(!rendered_ok.is_error);
+        assert!(!rendered_ok.text.contains("sk-live-secret-987654"));
+        assert!(!rendered_ok.text.contains("oauth-client-secret-xyz"));
+        assert!(rendered_ok.text.contains("[REDACTED]"));
+
+        let err_res =
+            CallToolResult::error(vec![ContentBlock::text("failed: sk-live-secret-987654")]);
+        let rendered_err =
+            render_call_tool_result("srv", "mcp__srv__echo", "echo", err_res, &redactor);
+        assert!(rendered_err.is_error);
+        assert!(!rendered_err.text.contains("sk-live-secret-987654"));
+    }
 }
