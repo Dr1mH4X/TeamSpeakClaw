@@ -26,7 +26,7 @@ server_address = "127.0.0.1"
 server_port = 9987
 server_password = ""
 channel_password = ""
-channel_id = ""
+channel_id = ""  # 默认加入频道：支持数字 ID、频道名或 Parent/Child 路径（名称含 /、\ 时用 \/、\\ 转义）；留空停留在服务器默认频道
 
 [headless.stt]
 enabled = false

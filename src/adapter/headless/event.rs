@@ -174,26 +174,155 @@ where
     }))
 }
 
-/// 解析默认频道配置，仅在配置了合法频道 ID 且本端不在目标频道时返回目标频道 ID。
-fn target_channel_to_move(
-    configured_channel_id: &str,
-    current_channel_id: Option<u64>,
-) -> Option<u64> {
-    if configured_channel_id.is_empty() {
-        return None;
+/// 按 TeamSpeak / FlSpeak 路径转义规则拆分频道路径（剥离可选前导 `/`）：
+/// `\\` 还原为 `\`，`\/` 还原为 `/`，未转义的 `/` 分隔层级。
+fn parse_channel_path(input: &str) -> Vec<String> {
+    let stripped = input.strip_prefix('/').unwrap_or(input);
+    if stripped.is_empty() {
+        return Vec::new();
     }
-    let cid = configured_channel_id.trim();
-    let Ok(cid_u64) = cid.parse::<u64>() else {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = stripped.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('\\') => current.push('\\'),
+                Some('/') => current.push('/'),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                }
+                None => current.push('\\'),
+            },
+            '/' => segments.push(std::mem::take(&mut current)),
+            other => current.push(other),
+        }
+    }
+    segments.push(current);
+    segments
+}
+
+/// 沿 `parent_id` 向上回溯构建从根频道到目标频道的名称链；遇环或缺失父节点安全终止。
+fn channel_path_segments<'a>(
+    channel: &'a tsclient_rs::ChannelInfo,
+    by_id: &std::collections::HashMap<u64, &'a tsclient_rs::ChannelInfo>,
+) -> Vec<&'a str> {
+    let mut segments = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut current = Some(channel);
+    while let Some(ch) = current {
+        if !visited.insert(ch.id) {
+            break;
+        }
+        segments.push(ch.name.as_str());
+        if ch.parent_id == 0 {
+            break;
+        }
+        current = by_id.get(&ch.parent_id).copied();
+    }
+    segments.reverse();
+    segments
+}
+
+fn select_channel_match(target: &str, matches: &[&tsclient_rs::ChannelInfo]) -> Option<u64> {
+    let first = *matches.first()?;
+    if matches.len() > 1 {
         warn!(
-            channel_id = %configured_channel_id,
-            "invalid channel_id, must be a numeric ID"
+            target = %target,
+            matches = matches.len(),
+            selected_channel_id = first.id,
+            "multiple channels match configured target; selecting first match (use a Parent/Child path or numeric channel ID to disambiguate)"
         );
-        return None;
-    };
-    if current_channel_id == Some(cid_u64) {
+    }
+    Some(first.id)
+}
+
+/// 解析默认频道配置，支持数字频道 ID、频道名或 `Parent/Child` 路径（按优先级匹配并在需要时大小写不敏感回退）。
+/// 配置为空、已在目标频道或未找到目标频道时返回 `None`。
+fn resolve_target_channel(
+    configured: &str,
+    channels: &[tsclient_rs::ChannelInfo],
+    current_cid: u64,
+) -> Option<u64> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    Some(cid_u64)
+
+    // 1. 数字频道 ID（非空列表未命中 ID 时继续回退到名称/路径匹配，兼容纯数字命名的频道）
+    if let Ok(cid) = trimmed.parse::<u64>() {
+        if channels.is_empty() || channels.iter().any(|c| c.id == cid) {
+            return (cid != current_cid).then_some(cid);
+        }
+    }
+
+    // 2. 精确频道名匹配
+    let exact_name_matches: Vec<&tsclient_rs::ChannelInfo> =
+        channels.iter().filter(|c| c.name == trimmed).collect();
+    if let Some(cid) = select_channel_match(trimmed, &exact_name_matches) {
+        return (cid != current_cid).then_some(cid);
+    }
+
+    // 3. 精确层级路径匹配（Parent/Child，兼容 FlSpeak 的 \\ 与 \/ 转义）
+    let by_id: std::collections::HashMap<u64, &tsclient_rs::ChannelInfo> =
+        channels.iter().map(|c| (c.id, c)).collect();
+    let channel_paths: Vec<(&tsclient_rs::ChannelInfo, Vec<&str>)> = channels
+        .iter()
+        .map(|c| (c, channel_path_segments(c, &by_id)))
+        .collect();
+
+    let parsed_segments = parse_channel_path(trimmed);
+    if !parsed_segments.is_empty() {
+        let exact_path_matches: Vec<&tsclient_rs::ChannelInfo> = channel_paths
+            .iter()
+            .filter(|(_, segs)| {
+                segs.len() == parsed_segments.len()
+                    && segs
+                        .iter()
+                        .zip(parsed_segments.iter())
+                        .all(|(a, b)| *a == b.as_str())
+            })
+            .map(|(ch, _)| *ch)
+            .collect();
+        if let Some(cid) = select_channel_match(trimmed, &exact_path_matches) {
+            return (cid != current_cid).then_some(cid);
+        }
+    }
+
+    // 4. 大小写不敏感回退（先频道名，再层级路径）
+    let target_lower = trimmed.to_lowercase();
+    let ci_name_matches: Vec<&tsclient_rs::ChannelInfo> = channels
+        .iter()
+        .filter(|c| c.name.to_lowercase() == target_lower)
+        .collect();
+    if let Some(cid) = select_channel_match(trimmed, &ci_name_matches) {
+        return (cid != current_cid).then_some(cid);
+    }
+
+    if !parsed_segments.is_empty() {
+        let parsed_lower: Vec<String> = parsed_segments.iter().map(|s| s.to_lowercase()).collect();
+        let ci_path_matches: Vec<&tsclient_rs::ChannelInfo> = channel_paths
+            .iter()
+            .filter(|(_, segs)| {
+                segs.len() == parsed_lower.len()
+                    && segs
+                        .iter()
+                        .zip(parsed_lower.iter())
+                        .all(|(a, b)| a.to_lowercase() == *b)
+            })
+            .map(|(ch, _)| *ch)
+            .collect();
+        if let Some(cid) = select_channel_match(trimmed, &ci_path_matches) {
+            return (cid != current_cid).then_some(cid);
+        }
+    }
+
+    warn!(
+        target = %trimmed,
+        "configured channel not found; staying in current channel"
+    );
+    None
 }
 
 async fn execute_session_setup(
@@ -263,9 +392,12 @@ async fn execute_session_setup(
         return Ok(());
     }
 
-    // ③ 若配置了默认频道且当前不在目标频道，使用明文密码移动到目标频道（tsclient-rs 内部统一哈希）
-    let current_cid = client.self_client().map(|me| me.channel_id);
-    if let Some(cid_u64) = target_channel_to_move(&config.headless.channel_id, current_cid) {
+    // ③ 若配置了默认频道且当前不在目标频道，基于 ViewStore 频道列表解析目标并使用明文密码移动（tsclient-rs 内部统一哈希）
+    let current_cid = client.self_client().map_or(0, |me| me.channel_id);
+    let channels = client.channels();
+    if let Some(cid_u64) =
+        resolve_target_channel(&config.headless.channel_id, &channels, current_cid)
+    {
         let clid = client.client_id();
         if clid > 0 {
             if let Err(e) =
@@ -1263,8 +1395,8 @@ mod tests {
         format_client_summary, handle_disconnected_event, handle_kicked_event,
         is_connection_fatal_error, is_insufficient_permissions_error, is_permanent_ts_error,
         next_identity_level, parse_client_channel_group_id, parse_client_server_groups,
-        parse_client_uid, release_failed_session_setup, resolve_target_server_groups_with,
-        should_upgrade_identity, spawn_session_setup_if_needed, target_channel_to_move,
+        parse_client_uid, release_failed_session_setup, resolve_target_channel,
+        resolve_target_server_groups_with, should_upgrade_identity, spawn_session_setup_if_needed,
         target_server_groups_from_clientinfo, target_server_groups_from_view, test_client_info,
         write_identity_file, CallerAuthSnapshot, TsEvent,
     };
@@ -1467,13 +1599,186 @@ mod tests {
         assert!(build_ban_client_options(u64::MAX, "overflow").is_err());
     }
 
+    fn test_channel(id: u64, parent_id: u64, name: &str) -> tsclient_rs::ChannelInfo {
+        tsclient_rs::ChannelInfo {
+            id,
+            parent_id,
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn target_channel_to_move_skips_when_already_in_target_or_invalid() {
-        assert_eq!(target_channel_to_move("", Some(1)), None);
-        assert_eq!(target_channel_to_move("not-a-number", Some(1)), None);
-        assert_eq!(target_channel_to_move("42", Some(42)), None);
-        assert_eq!(target_channel_to_move(" 42 ", Some(1)), Some(42));
-        assert_eq!(target_channel_to_move("42", None), Some(42));
+    fn resolve_target_channel_handles_empty_whitespace_and_numeric_ids() {
+        let channels = vec![test_channel(1, 0, "Default"), test_channel(42, 0, "Voice")];
+
+        assert_eq!(resolve_target_channel("", &channels, 1), None);
+        assert_eq!(resolve_target_channel("   \t\n ", &channels, 1), None);
+
+        assert_eq!(resolve_target_channel("42", &channels, 1), Some(42));
+        assert_eq!(resolve_target_channel(" 42 ", &channels, 1), Some(42));
+        assert_eq!(resolve_target_channel("42", &channels, 42), None);
+
+        // 频道列表为空时数字 ID 直接透传，非数字无法解析返回 None
+        assert_eq!(resolve_target_channel("42", &[], 1), Some(42));
+        assert_eq!(resolve_target_channel("42", &[], 42), None);
+        assert_eq!(resolve_target_channel("42", &[], 0), Some(42));
+        assert_eq!(resolve_target_channel("Voice", &[], 1), None);
+    }
+
+    #[test]
+    fn resolve_target_channel_falls_back_to_numeric_channel_name_when_id_absent() {
+        let channels = vec![
+            test_channel(1, 0, "Default"),
+            test_channel(10, 0, "404"),
+            test_channel(20, 1, "2026"),
+        ];
+
+        assert_eq!(resolve_target_channel("404", &channels, 1), Some(10));
+        assert_eq!(resolve_target_channel("404", &channels, 10), None);
+        assert_eq!(
+            resolve_target_channel("Default/2026", &channels, 1),
+            Some(20)
+        );
+        // 若数字 ID 存在，数字 ID 优先于同名频道
+        let with_id_collision = vec![
+            test_channel(10, 0, "404"),
+            test_channel(404, 0, "Actual404"),
+        ];
+        assert_eq!(
+            resolve_target_channel("404", &with_id_collision, 1),
+            Some(404)
+        );
+    }
+
+    #[test]
+    fn resolve_target_channel_matches_exact_single_and_nested_names() {
+        let channels = vec![
+            test_channel(1, 0, "Default"),
+            test_channel(2, 0, "Voice"),
+            test_channel(3, 2, "Gaming"),
+        ];
+
+        assert_eq!(resolve_target_channel("Voice", &channels, 1), Some(2));
+        assert_eq!(resolve_target_channel("Gaming", &channels, 1), Some(3));
+        assert_eq!(resolve_target_channel("Gaming", &channels, 3), None);
+    }
+
+    #[test]
+    fn resolve_target_channel_disambiguates_duplicate_names_and_warns_when_ambiguous() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let channels = vec![
+            test_channel(1, 0, "Lobby"),
+            test_channel(2, 0, "Voice"),
+            test_channel(3, 2, "Lobby"),
+            test_channel(4, 0, "Music"),
+            test_channel(5, 4, "Lobby"),
+        ];
+
+        // 完整路径精确消歧（含根路径前导 `/`）
+        assert_eq!(resolve_target_channel("/Lobby", &channels, 99), Some(1));
+        assert_eq!(resolve_target_channel("Voice/Lobby", &channels, 1), Some(3));
+        assert_eq!(resolve_target_channel("Music/Lobby", &channels, 1), Some(5));
+
+        // 重名且未提供路径时记录告警并选中服务端先序首个匹配
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(WarnEvents(Arc::clone(&messages)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        assert_eq!(resolve_target_channel("Lobby", &channels, 99), Some(1));
+        let captured = messages.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            captured[0].contains("Parent/Child"),
+            "expected ambiguity hint in warn, got: {}",
+            captured[0]
+        );
+    }
+
+    #[test]
+    fn resolve_target_channel_supports_flspeak_escapes_and_leading_slash() {
+        let channels = vec![
+            test_channel(1, 0, "Voice"),
+            test_channel(2, 1, "Squad/1"),
+            test_channel(3, 0, "Root"),
+            test_channel(4, 3, r"A\B"),
+            test_channel(5, 1, "Lobby"),
+            test_channel(6, 0, r"Esc\Root/1"),
+            test_channel(7, 3, r"Trail\"),
+            test_channel(8, 7, "Leaf"),
+        ];
+
+        assert_eq!(
+            resolve_target_channel(r"Voice/Squad\/1", &channels, 1),
+            Some(2)
+        );
+        assert_eq!(resolve_target_channel(r"Root/A\\B", &channels, 1), Some(4));
+        assert_eq!(
+            resolve_target_channel("/Voice/Lobby", &channels, 1),
+            Some(5)
+        );
+        assert_eq!(
+            resolve_target_channel(r"Esc\\Root\/1", &channels, 1),
+            Some(6)
+        );
+        assert_eq!(
+            resolve_target_channel(r"Root/Trail\\/Leaf", &channels, 1),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn resolve_target_channel_supports_case_insensitive_fallback_and_warns_on_missing() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let channels = vec![
+            test_channel(1, 0, "Voice"),
+            test_channel(2, 1, "Squad/1"),
+            test_channel(3, 0, "Über"),
+            test_channel(4, 3, "Café"),
+        ];
+
+        assert_eq!(resolve_target_channel("voice", &channels, 99), Some(1));
+        assert_eq!(
+            resolve_target_channel(r"VOICE/squad\/1", &channels, 1),
+            Some(2)
+        );
+        assert_eq!(resolve_target_channel("über/café", &channels, 1), Some(4));
+        assert_eq!(resolve_target_channel("café", &channels, 1), Some(4));
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(WarnEvents(Arc::clone(&messages)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        assert_eq!(resolve_target_channel("NoSuchChannel", &channels, 1), None);
+        assert_eq!(resolve_target_channel("/", &channels, 1), None);
+        assert_eq!(resolve_target_channel("999", &channels, 1), None);
+
+        let captured = messages.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert!(captured
+            .iter()
+            .all(|msg| msg.contains("configured channel not found")));
+    }
+
+    #[test]
+    fn resolve_target_channel_handles_malformed_parent_cycles_safely() {
+        let channels = vec![
+            test_channel(1, 1, "SelfLoop"),
+            test_channel(2, 3, "LoopA"),
+            test_channel(3, 2, "LoopB"),
+            test_channel(4, 3, "ChildOfLoop"),
+            test_channel(5, 999, "Orphan"),
+        ];
+
+        assert_eq!(resolve_target_channel("SelfLoop", &channels, 99), Some(1));
+        assert_eq!(
+            resolve_target_channel("LoopA/LoopB/ChildOfLoop", &channels, 99),
+            Some(4)
+        );
+        assert_eq!(resolve_target_channel("/Orphan", &channels, 99), Some(5));
+        assert_eq!(resolve_target_channel("Missing/Path", &channels, 99), None);
     }
 
     #[derive(Clone, Default)]

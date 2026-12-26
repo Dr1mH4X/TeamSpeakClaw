@@ -7,6 +7,8 @@ pub struct HeadlessConfig {
     pub server_port: u16,
     pub server_password: String,
     pub channel_password: String,
+    /// 启动或重连后自动加入的默认频道：支持数字频道 ID、频道名或 `Parent/Child` 路径
+    ///（路径中名称含 `/` 或 `\` 时按 `\/`、`\\` 转义；留空停留在服务器默认频道）。
     pub channel_id: String,
     pub stt: HeadlessSttConfig,
     pub tts: HeadlessTtsConfig,
