@@ -180,4 +180,104 @@ mod tests {
         assert!(gate.can_target(&[], 42, &[6]));
         assert!(!gate.can_target(&[], 0, &[6]));
     }
+
+    fn tools(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn mcp_acl_helpers_enforce_wildcard_server_and_tool_patterns() {
+        let wildcard = tools(&["*"]);
+        assert!(has_any_mcp_permission(&wildcard));
+        assert!(is_mcp_server_visible("docs", &wildcard));
+        assert!(is_mcp_tool_allowed("docs", "search", &wildcard));
+        assert!(!is_mcp_server_visible("", &wildcard));
+        assert!(!is_mcp_tool_allowed("", "search", &wildcard));
+        assert!(!is_mcp_tool_allowed("docs", "", &wildcard));
+
+        let server_wild = tools(&["mcp:docs:*"]);
+        assert!(has_any_mcp_permission(&server_wild));
+        assert!(is_mcp_server_visible("docs", &server_wild));
+        assert!(!is_mcp_server_visible("ops", &server_wild));
+        assert!(is_mcp_tool_allowed("docs", "search", &server_wild));
+        assert!(is_mcp_tool_allowed("docs", "ns:read", &server_wild));
+        assert!(!is_mcp_tool_allowed("ops", "search", &server_wild));
+
+        let exact = tools(&["mcp:docs:search", "mcp:docs:ns:read"]);
+        assert!(has_any_mcp_permission(&exact));
+        assert!(is_mcp_server_visible("docs", &exact));
+        assert!(!is_mcp_server_visible("ops", &exact));
+        assert!(is_mcp_tool_allowed("docs", "search", &exact));
+        assert!(is_mcp_tool_allowed("docs", "ns:read", &exact));
+        assert!(!is_mcp_tool_allowed("docs", "write", &exact));
+        assert!(!is_mcp_tool_allowed("ops", "search", &exact));
+
+        // 合法 32 字符边界（含字母、数字、'-'、'_'）
+        let max_len_server = format!("{}-_0", "a".repeat(29));
+        assert_eq!(max_len_server.len(), 32);
+        let max_len_rules = vec![format!("mcp:{max_len_server}:v1.search")];
+        assert!(has_any_mcp_permission(&max_len_rules));
+        assert!(is_mcp_server_visible(&max_len_server, &max_len_rules));
+        assert!(is_mcp_tool_allowed(
+            &max_len_server,
+            "v1.search",
+            &max_len_rules
+        ));
+    }
+
+    #[test]
+    fn mcp_acl_helpers_reject_bare_mcp_tools_and_malformed_patterns() {
+        let too_long_server = "a".repeat(33);
+        let too_long_rule = format!("mcp:{too_long_server}:*");
+        for invalid in [
+            tools(&[]),
+            tools(&["web_search", "music_control"]),
+            tools(&["mcp_tools"]),
+            tools(&["mcp:"]),
+            tools(&["mcp:docs"]),
+            tools(&["mcp:docs:"]),
+            tools(&["mcp::*"]),
+            tools(&["mcp::search"]),
+            tools(&["mcp:*"]),
+            tools(&["mcp:*:*"]),
+            tools(&["mcp:bad name:tool"]),
+            tools(&["mcp:docs.v1:tool"]),
+            tools(&["mcp::"]),
+            vec![too_long_rule],
+        ] {
+            assert!(
+                !has_any_mcp_permission(&invalid),
+                "unexpected MCP permission for {invalid:?}"
+            );
+            assert!(
+                !is_mcp_server_visible("docs", &invalid),
+                "unexpected server visibility for {invalid:?}"
+            );
+            assert!(
+                !is_mcp_server_visible(&too_long_server, &invalid),
+                "unexpected oversized server visibility for {invalid:?}"
+            );
+            assert!(
+                !is_mcp_tool_allowed("docs", "search", &invalid),
+                "unexpected tool allow for {invalid:?}"
+            );
+            assert!(
+                !is_mcp_tool_allowed("bad name", "tool", &invalid),
+                "unexpected malformed server allow for {invalid:?}"
+            );
+        }
+
+        let mixed = tools(&[
+            "mcp_tools",
+            "mcp:docs:",
+            "mcp:*:*",
+            "mcp:bad name:tool",
+            "mcp:ops:status",
+        ]);
+        assert!(has_any_mcp_permission(&mixed));
+        assert!(!is_mcp_server_visible("docs", &mixed));
+        assert!(is_mcp_server_visible("ops", &mixed));
+        assert!(is_mcp_tool_allowed("ops", "status", &mixed));
+        assert!(!is_mcp_tool_allowed("ops", "restart", &mixed));
+    }
 }
