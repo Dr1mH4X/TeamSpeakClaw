@@ -99,6 +99,19 @@ token = ""                               # Satori 访问令牌（启用时必填
 satori_platform = ""                     # 可选：限定 Satori 上游平台（如 "qq"）；留空取 READY 首个登录态
 satori_self_id = ""                      # 可选：限定 Satori 机器人账号 ID；留空取 READY 首个登录态
 
+# 外部 MCP 服务器（可选，支持配置多个 [[mcp_servers]] 实例；取消注释即启用）
+# 本地 MCP 仅需 name、description、command（command 按 shell 规则拆分，支持开头 KEY=VAL 环境变量）
+# [[mcp_servers]]
+# name = "filesystem"
+# description = "读取指定目录下的本地文件"
+# command = "npx -y @modelcontextprotocol/server-filesystem /tmp"
+#
+# 云端 MCP 仅需 url 及可选 OAuth 2.0 client_id / client_secret
+# [[mcp_servers]]
+# url = "https://mcp.example.com/mcp"
+# client_id = ""
+# client_secret = ""
+
 # 日志配置
 [logging]
 file_level = "debug"

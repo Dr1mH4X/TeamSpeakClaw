@@ -90,6 +90,45 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 - 主动跨平台发送默认关闭（`writable = false`），开启后仅允许向 `allowed_chats` 白名单中的会话发送，防止提示词注入向未授权群外发消息
 - 单个或全部 IM 连接器断连重连仅体现在终端状态栏（`IM 2/2` / `IM degraded` / `IM off`），不会中断或重启 TeamSpeak 主会话
 
+### 外部 MCP 服务器配置
+
+`[[mcp_servers]]` 数组用于配置外部 MCP（Model Context Protocol）服务器，支持同时配置多个实例。在配置文件中写出条目即自动启用，程序按 `command` 与 `url` 自动区分本地（`stdio`）与云端（`streamable-http`）传输。
+
+**本地 MCP（`stdio`）字段**：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `name` | string | 必填，全局唯一服务器名称（1–32 位 ASCII 字母、数字、`-`、`_`） |
+| `description` | string | 可选，服务简介 |
+| `command` | string | 必填，单行启动命令，按 POSIX shell 规则拆分，支持开头 `KEY=VAL` 环境变量前缀与单/双引号转义 |
+
+**云端 MCP（`streamable-http`）字段**：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `url` | string | 必填，HTTP(S) 端点地址（省略协议时自动补全 `https://`；按域名自动推导服务名，如 `mcp.example.com` -> `mcp_example_com`） |
+| `client_id` | string | 可选，OAuth 2.0 `client_credentials` 客户端 ID（须与 `client_secret` 成对填写；均留空表示免鉴权） |
+| `client_secret` | string | 可选，OAuth 2.0 `client_credentials` 客户端密钥（须与 `client_id` 成对填写） |
+
+示例配置（同时展示本地与云端 MCP）：
+
+```toml
+[[mcp_servers]]
+name = "filesystem"
+description = "读取指定目录下的本地文件"
+command = "npx -y @modelcontextprotocol/server-filesystem /tmp"
+
+[[mcp_servers]]
+url = "https://mcp.example.com/mcp"
+client_id = ""
+client_secret = ""
+```
+
+**校验与网络策略说明**：
+
+- 每个条目必须且只能配置 `command`（本地）或 `url`（云端），且所有解析后的服务器名称全局唯一
+- 云端 `url` 支持公网、本机回环（`127.0.0.0/8`、`::1`）与内网私网地址（RFC1918、IPv6 ULA），禁止内嵌 URL 凭据，并始终拒绝未指定地址（`0.0.0.0`、`::`）、组播、广播以及链路本地地址（含云元数据 `169.254.169.254` 与 `fe80::/10`）
+
 ### 音乐后端配置
 
 `[music_backend]` 区段控制音乐功能使用哪个后端：

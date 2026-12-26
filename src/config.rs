@@ -4,6 +4,7 @@ pub mod headless;
 pub mod im;
 pub mod llm;
 pub mod logging;
+pub mod mcp;
 pub mod music_backend;
 pub mod voice_replay;
 pub mod web_search;
@@ -13,6 +14,7 @@ pub use headless::HeadlessConfig;
 pub use im::{ChatKind, ConnectorPlatform, ImConnectorConfig};
 pub use llm::LlmConfig;
 pub use logging::LogConfig;
+pub use mcp::McpServerConfig;
 pub use music_backend::MusicBackendConfig;
 pub use voice_replay::VoiceReplayConfig;
 pub use web_search::WebSearchConfig;
@@ -65,6 +67,7 @@ pub struct AppConfig {
     pub bot: BotConfig,
     pub music_backend: Option<MusicBackendConfig>,
     pub im_connectors: Vec<ImConnectorConfig>,
+    pub mcp_servers: Vec<McpServerConfig>,
     pub headless: HeadlessConfig,
     pub logging: LogConfig,
     pub voice_replay: VoiceReplayConfig,
@@ -131,6 +134,7 @@ impl AppConfig {
         }
 
         im::validate_connectors(&self.im_connectors)?;
+        mcp::validate_mcp_servers(&self.mcp_servers)?;
         Ok(())
     }
 
@@ -361,8 +365,46 @@ window_secs = 15
         parsed_settings
             .validate()
             .expect("examples/config/settings.toml must pass AppConfig::validate");
+        assert!(
+            parsed_settings.mcp_servers.is_empty(),
+            "shipped examples/config/settings.toml must keep [[mcp_servers]] examples commented out"
+        );
 
-        let uncommented_settings = raw_settings.replace("# base_url =", "base_url =");
+        const UNCOMMENT_PREFIXES: &[&str] = &[
+            "# base_url =",
+            "# [[mcp_servers]]",
+            "# name =",
+            "# description =",
+            "# command =",
+            "# url =",
+            "# client_id =",
+            "# client_secret =",
+        ];
+        let uncommented_settings: String = raw_settings
+            .lines()
+            .map(|line| {
+                if UNCOMMENT_PREFIXES
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+                {
+                    line.strip_prefix("# ").unwrap_or(line)
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let uncommented_config: AppConfig = toml::from_str(&uncommented_settings)
+            .expect("uncommented settings.toml must parse into AppConfig");
+        uncommented_config
+            .validate()
+            .expect("uncommented settings.toml must pass AppConfig::validate");
+        assert_eq!(
+            uncommented_config.mcp_servers.len(),
+            2,
+            "uncommented settings.toml should contain local + cloud MCP examples"
+        );
+
         let example_value: toml::Value =
             toml::from_str(&uncommented_settings).expect("uncommented settings.toml must parse");
         let full_schema = AppConfig {
@@ -374,6 +416,10 @@ window_secs = 15
             im_connectors: vec![
                 ImConnectorConfig::test_telegram("tg-main"),
                 ImConnectorConfig::test_satori("satori-qq"),
+            ],
+            mcp_servers: vec![
+                McpServerConfig::test_local("filesystem"),
+                McpServerConfig::test_cloud("https://mcp.example.com/mcp"),
             ],
             ..AppConfig::default()
         };
