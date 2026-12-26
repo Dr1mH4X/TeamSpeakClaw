@@ -1,6 +1,6 @@
 use crate::config::mcp::parse_stdio_command;
 use crate::config::McpServerConfig;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock};
 
 const SENSITIVE_ENV_KEY_FRAGMENTS: &[&str] = &[
@@ -18,16 +18,24 @@ const SENSITIVE_ENV_KEY_FRAGMENTS: &[&str] = &[
 ];
 
 const MIN_UNMARKED_ENV_VALUE_CHARS: usize = 6;
+const MAX_RUNTIME_SECRETS: usize = 64;
 
 #[derive(Debug, Default)]
 struct RedactorState {
     static_needles: BTreeSet<String>,
+    runtime_fifo: VecDeque<BTreeSet<String>>,
     sorted_needles: Vec<String>,
 }
 
 impl RedactorState {
     fn rebuild_sorted(&mut self) {
-        let mut needles: Vec<String> = self.static_needles.iter().cloned().collect();
+        let mut unique = self.static_needles.clone();
+        for group in &self.runtime_fifo {
+            for item in group {
+                unique.insert(item.clone());
+            }
+        }
+        let mut needles: Vec<String> = unique.into_iter().collect();
         needles.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         self.sorted_needles = needles;
     }
@@ -78,12 +86,70 @@ impl SecretRedactor {
 
         let mut state = RedactorState {
             static_needles,
+            runtime_fifo: VecDeque::new(),
             sorted_needles: Vec::new(),
         };
         state.rebuild_sorted();
         Self {
             state: Arc::new(RwLock::new(state)),
         }
+    }
+
+    /// 永久注册静态凭据（如 OAuth `client_secret`、URL 编码密文、Basic 凭据串），永不被动态令牌轮转淘汰。
+    pub(crate) fn add_static_secret(&self, secret: &str) {
+        let mut variants = BTreeSet::new();
+        collect_secret_variants(&mut variants, secret);
+        if variants.is_empty() {
+            return;
+        }
+
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut changed = false;
+        for variant in variants {
+            for group in &mut guard.runtime_fifo {
+                if group.remove(&variant) {
+                    changed = true;
+                }
+            }
+            if guard.static_needles.insert(variant) {
+                changed = true;
+            }
+        }
+        guard.runtime_fifo.retain(|group| !group.is_empty());
+        if changed {
+            guard.rebuild_sorted();
+        }
+    }
+
+    /// 动态注册运行期凭据（如 OAuth `access_token`），所有共享克隆即时生效；按完整令牌原子入队与 FIFO 淘汰。
+    pub(crate) fn add_runtime_secret(&self, secret: &str) {
+        let mut variants = BTreeSet::new();
+        collect_secret_variants(&mut variants, secret);
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() && strip_auth_scheme_prefix(trimmed).is_none() {
+            variants.insert(format!("Bearer {trimmed}"));
+        }
+        if variants.is_empty() {
+            return;
+        }
+
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        variants.retain(|variant| !guard.static_needles.contains(variant));
+        if variants.is_empty() {
+            return;
+        }
+        if let Some(pos) = guard
+            .runtime_fifo
+            .iter()
+            .position(|group| group == &variants)
+        {
+            guard.runtime_fifo.remove(pos);
+        }
+        guard.runtime_fifo.push_back(variants);
+        while guard.runtime_fifo.len() > MAX_RUNTIME_SECRETS {
+            guard.runtime_fifo.pop_front();
+        }
+        guard.rebuild_sorted();
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {

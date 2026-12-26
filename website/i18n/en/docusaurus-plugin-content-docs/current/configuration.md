@@ -92,14 +92,14 @@ The `[[im_connectors]]` array connects external chat platforms and supports mult
 
 ### External MCP Server Configuration
 
-The `[[mcp_servers]]` array configures external MCP (Model Context Protocol) servers and supports multiple instances. Presence in the config enables an entry automatically; transport is inferred from `command` (local `stdio`) vs `url` (cloud `streamable-http`).
+The `[[mcp_servers]]` array connects external MCP (Model Context Protocol) servers and supports multiple instances, discovering and loading external tools on demand within each conversation turn. Presence in the config enables an entry automatically; transport is inferred from `command` (local `stdio`) vs `url` (cloud `streamable-http`), with built-in 15s startup handshake timeout, 30s per-call timeout, and fault-isolated background reconnection.
 
 **Local MCP (`stdio`) Fields**:
 
 | Field | Type | Description |
 |---|---|---|
 | `name` | string | Required; globally unique server name (1–32 ASCII letters, digits, `-`, `_`) |
-| `description` | string | Optional; concise server summary |
+| `description` | string | Optional; concise server summary surfaced in `mcp_tools` `list` output |
 | `command` | string | Required; single launch command parsed with POSIX shell rules, supporting leading `KEY=VAL` environment variable prefixes and quotes/escapes |
 
 **Cloud MCP (`streamable-http`) Fields**:
@@ -124,10 +124,13 @@ client_id = ""
 client_secret = ""
 ```
 
-**Validation and Network Policy Notes**:
+**Security and Authentication Notes**:
 
 - Each entry must specify either `command` (local) or `url` (cloud), never both, and all resolved server names must be globally unique
-- Cloud `url` entries allow public, loopback (`127.0.0.0/8`, `::1`), and private network addresses (RFC1918, IPv6 ULA), reject embedded URL credentials, and always block unspecified (`0.0.0.0`, `::`), multicast, broadcast, and link-local addresses (including cloud metadata `169.254.169.254` and `fe80::/10`)
+- When `client_id` and `client_secret` are set on a cloud MCP entry, headless OAuth 2.0 `client_credentials` runs automatically (RFC 9728 Protected Resource Metadata -> RFC 8414 / OIDC Authorization Server discovery), caching Bearer tokens and refreshing automatically on expiry or HTTP 401; `client_secret`, dynamic `access_token`, and sensitive local command environment variables are redacted from logs and errors
+- Cloud MCP allows public, loopback (`127.0.0.0/8`, `::1`), and private network addresses (RFC1918, IPv6 ULA) with fail-closed per-request DNS pinning and disabled redirects, while blocking unspecified (`0.0.0.0`, `::`), multicast, broadcast, and link-local addresses (including cloud metadata `169.254.169.254` and `fe80::/10`)
+- External MCP tool outputs are wrapped as untrusted external data within the unified character cap, with image, audio, and embedded resource blocks replaced by short placeholders instead of base64 payloads
+- Startup failure, disconnection, or call timeout on one MCP server triggers background exponential-backoff reconnection for that server only and never disrupts the TeamSpeak session, IM connectors, or other MCP servers
 
 ### Music Backend Configuration
 
