@@ -381,7 +381,7 @@ async fn sync_ts_group_catalog(
         }
     }
 
-    if client.session() != session {
+    if client.session() != session || client.status() != tsclient_rs::ClientStatus::Connected {
         return Ok(());
     }
 
@@ -397,7 +397,7 @@ async fn sync_ts_group_catalog(
         &channel_groups,
         default_channel_admin_group_id,
     );
-    gate.sync_ts_groups(catalog);
+    gate.sync_ts_groups_for_session(session, catalog);
     Ok(())
 }
 
@@ -593,20 +593,28 @@ fn handle_kicked_event(ev: &tsclient_rs::KickedEvent) {
     }
 }
 
+struct EventHandlerHandles {
+    tx: broadcast::Sender<TsEvent>,
+    disconnect_tx: watch::Sender<bool>,
+    closing: Arc<AtomicBool>,
+    all_channels_subscribed: Arc<AtomicBool>,
+    last_setup_session: Arc<AtomicU64>,
+    gate: Arc<PermissionGate>,
+    terminal_disconnect_error: Arc<Mutex<Option<tsclient_rs::Error>>>,
+}
+
 fn handle_disconnected_event(
     ev: &tsclient_rs::DisconnectedEvent,
-    closing: &AtomicBool,
-    all_channels_subscribed: &AtomicBool,
-    gate: &PermissionGate,
-    terminal_error: &Mutex<Option<tsclient_rs::Error>>,
-    tx: &broadcast::Sender<TsEvent>,
-    disconnect_tx: &watch::Sender<bool>,
+    session: u64,
+    handles: &EventHandlerHandles,
 ) {
-    all_channels_subscribed.store(false, Ordering::Release);
-    gate.clear_ts_groups();
+    handles
+        .all_channels_subscribed
+        .store(false, Ordering::Release);
+    handles.gate.clear_ts_groups_for_session(session);
 
     if ev.will_reconnect {
-        if !closing.load(Ordering::Acquire) {
+        if !handles.closing.load(Ordering::Acquire) {
             match ev.error.as_ref() {
                 Some(reason) => {
                     warn!(
@@ -627,8 +635,8 @@ fn handle_disconnected_event(
     }
 
     // 本进程主动关闭（正常退出或握手失败后的清理）不算掉线，不报警。
-    if !closing.load(Ordering::Acquire) {
-        if let Ok(mut guard) = terminal_error.lock() {
+    if !handles.closing.load(Ordering::Acquire) {
+        if let Ok(mut guard) = handles.terminal_disconnect_error.lock() {
             *guard = ev.error.clone();
         }
         match ev.error.as_ref() {
@@ -658,8 +666,8 @@ fn handle_disconnected_event(
             }
         }
     }
-    let _ = tx.send(TsEvent::Disconnected);
-    disconnect_tx.send_replace(true);
+    let _ = handles.tx.send(TsEvent::Disconnected);
+    handles.disconnect_tx.send_replace(true);
 }
 
 fn checked_client_id(clid: u32) -> Result<i32> {
@@ -914,12 +922,15 @@ impl TsAdapter {
             super::open_protocol::attach_open_protocol(&client, &config);
             Self::register_event_handlers(
                 &client,
-                event_tx.clone(),
-                disconnect_tx,
-                Arc::clone(&closing),
-                Arc::clone(&all_channels_subscribed),
-                Arc::clone(&gate),
-                Arc::clone(&terminal_disconnect_error),
+                EventHandlerHandles {
+                    tx: event_tx.clone(),
+                    disconnect_tx,
+                    closing: Arc::clone(&closing),
+                    all_channels_subscribed: Arc::clone(&all_channels_subscribed),
+                    last_setup_session: Arc::clone(&last_setup_session),
+                    gate: Arc::clone(&gate),
+                    terminal_disconnect_error: Arc::clone(&terminal_disconnect_error),
+                },
             );
 
             let connect_attempt = tokio::select! {
@@ -1121,17 +1132,9 @@ impl TsAdapter {
         }));
     }
 
-    fn register_event_handlers(
-        client: &tsclient_rs::Client,
-        tx: broadcast::Sender<TsEvent>,
-        disconnect_tx: watch::Sender<bool>,
-        closing: Arc<AtomicBool>,
-        all_channels_subscribed: Arc<AtomicBool>,
-        gate: Arc<PermissionGate>,
-        terminal_disconnect_error: Arc<Mutex<Option<tsclient_rs::Error>>>,
-    ) {
+    fn register_event_handlers(client: &tsclient_rs::Client, handles: EventHandlerHandles) {
         {
-            let tx = tx.clone();
+            let tx = handles.tx.clone();
             client.on_text_message(Arc::new(move |event: tsclient_rs::Event| {
                 if let tsclient_rs::Event::TextMessage(ref msg) = event {
                     let target_mode = match msg.target_mode {
@@ -1166,7 +1169,6 @@ impl TsAdapter {
         }
 
         {
-            let tx_dc = tx.clone();
             client.on_kicked(Arc::new(move |event: tsclient_rs::Event| {
                 if let tsclient_rs::Event::Kicked(ref ev) = event {
                     handle_kicked_event(ev);
@@ -1176,12 +1178,8 @@ impl TsAdapter {
                 if let tsclient_rs::Event::Disconnected(ref ev) = event {
                     handle_disconnected_event(
                         ev,
-                        &closing,
-                        &all_channels_subscribed,
-                        &gate,
-                        &terminal_disconnect_error,
-                        &tx_dc,
-                        &disconnect_tx,
+                        handles.last_setup_session.load(Ordering::Acquire),
+                        &handles,
                     );
                 }
             }));
@@ -1430,7 +1428,7 @@ impl TsAdapter {
 
     pub async fn quit(&self) -> Result<()> {
         self.closing.store(true, Ordering::Release);
-        self.gate.clear_ts_groups();
+        self.gate.clear_ts_groups_for_session(self.client.session());
         self.client
             .disconnect()
             .await
@@ -1506,7 +1504,7 @@ mod tests {
         parse_client_uid, release_failed_session_setup, resolve_target_auth_with,
         resolve_target_channel, should_upgrade_identity, spawn_session_setup_if_needed,
         target_auth_from_clientinfo, target_auth_from_view, test_client_info, write_identity_file,
-        CallerAuthSnapshot, TsEvent,
+        CallerAuthSnapshot, EventHandlerHandles, TsEvent,
     };
     use crate::config::AclConfig;
     use crate::permission::{CallerIdentity, PermissionGate, TsGroupCatalog, TsGroupEntry};
@@ -2011,33 +2009,39 @@ mod tests {
             server_groups: &[6],
             channel_group_id: 0,
         };
-        gate.sync_ts_groups(catalog.clone());
-        assert!(gate.has_admin_override(admin_caller));
+        let handles = EventHandlerHandles {
+            tx,
+            disconnect_tx,
+            closing: Arc::new(closing),
+            all_channels_subscribed: Arc::new(all_channels_subscribed),
+            last_setup_session: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new(gate),
+            terminal_disconnect_error: Arc::new(terminal_error),
+        };
+        handles.gate.sync_ts_groups_for_session(1, catalog.clone());
+        assert!(handles.gate.has_admin_override(admin_caller));
 
         // will_reconnect == true：重置 all_channels_subscribed 并清空组目录，但不广播断线也不置位 disconnect_tx
         let transient = tsclient_rs::DisconnectedEvent {
             error: Some(tsclient_rs::Error::ConnectionTimeout),
             will_reconnect: true,
         };
-        handle_disconnected_event(
-            &transient,
-            &closing,
-            &all_channels_subscribed,
-            &gate,
-            &terminal_error,
-            &tx,
-            &disconnect_tx,
-        );
-        assert!(!all_channels_subscribed.load(Ordering::Acquire));
-        assert!(!gate.has_admin_override(admin_caller));
+        handle_disconnected_event(&transient, 1, &handles);
+        assert!(!handles.all_channels_subscribed.load(Ordering::Acquire));
+        assert!(!handles.gate.has_admin_override(admin_caller));
+        // 竞态迟到的 session 1 同步必须被丢弃
+        assert!(!handles.gate.sync_ts_groups_for_session(1, catalog.clone()));
+        assert!(!handles.gate.has_admin_override(admin_caller));
         assert!(!*disconnect_rx.borrow());
         assert!(rx.try_recv().is_err());
-        assert!(terminal_error.lock().unwrap().is_none());
+        assert!(handles.terminal_disconnect_error.lock().unwrap().is_none());
 
         // will_reconnect == false：重置 all_channels_subscribed、清空组目录、记录终端错误并触发断线信号
-        all_channels_subscribed.store(true, Ordering::Release);
-        gate.sync_ts_groups(catalog);
-        assert!(gate.has_admin_override(admin_caller));
+        handles
+            .all_channels_subscribed
+            .store(true, Ordering::Release);
+        assert!(handles.gate.sync_ts_groups_for_session(2, catalog));
+        assert!(handles.gate.has_admin_override(admin_caller));
         let terminal = tsclient_rs::DisconnectedEvent {
             error: Some(tsclient_rs::Error::Removed(tsclient_rs::RemovedError::new(
                 6,
@@ -2047,21 +2051,13 @@ mod tests {
             ))),
             will_reconnect: false,
         };
-        handle_disconnected_event(
-            &terminal,
-            &closing,
-            &all_channels_subscribed,
-            &gate,
-            &terminal_error,
-            &tx,
-            &disconnect_tx,
-        );
-        assert!(!all_channels_subscribed.load(Ordering::Acquire));
-        assert!(!gate.has_admin_override(admin_caller));
+        handle_disconnected_event(&terminal, 2, &handles);
+        assert!(!handles.all_channels_subscribed.load(Ordering::Acquire));
+        assert!(!handles.gate.has_admin_override(admin_caller));
         assert!(*disconnect_rx.borrow());
         assert!(matches!(rx.try_recv(), Ok(TsEvent::Disconnected)));
         assert!(matches!(
-            *terminal_error.lock().unwrap(),
+            *handles.terminal_disconnect_error.lock().unwrap(),
             Some(tsclient_rs::Error::Removed(_))
         ));
     }

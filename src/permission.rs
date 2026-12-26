@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::{PoisonError, RwLock};
 
 use anyhow::{bail, Result};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::acl::{GroupMatcher, DEFAULT_CHANNEL_ADMIN_ALIAS};
 use crate::config::AclConfig;
@@ -243,6 +243,7 @@ struct ResolvedGroupRule {
     server_group_ids: Vec<u32>,
     has_channel_groups: bool,
     channel_group_ids: Vec<u32>,
+    resolution_incomplete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -251,22 +252,31 @@ struct ResolvedTsCatalog {
     roles: Vec<ResolvedGroupRule>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct TsCatalogState {
+    active_session: Option<u64>,
+    cleared_through_session: u64,
+    catalog: Option<ResolvedTsCatalog>,
+}
+
 pub struct PermissionGate {
     config: AclConfig,
-    resolved: RwLock<Option<ResolvedTsCatalog>>,
+    resolved: RwLock<TsCatalogState>,
 }
 
 impl PermissionGate {
     pub fn new(config: AclConfig) -> Self {
         Self {
             config,
-            resolved: RwLock::new(None),
+            resolved: RwLock::new(TsCatalogState::default()),
         }
     }
 
-    /// Sync the live TeamSpeak group catalog for the current session and pre-resolve
-    /// all configured group matchers (Regular groups only, duplicate names fail-closed).
-    pub fn sync_ts_groups(&self, catalog: TsGroupCatalog) {
+    /// Sync the live TeamSpeak group catalog for the given `session` (`0` in unsessioned tests)
+    /// and pre-resolve all configured group matchers (Regular groups only, duplicate names fail-closed).
+    /// Returns `false` and ignores the update if `session` was already cleared by a racing disconnect
+    /// or superseded by a newer session.
+    pub fn sync_ts_groups_for_session(&self, session: u64, catalog: TsGroupCatalog) -> bool {
         let regular_type = tsclient_rs::GroupType::Regular as i32;
         let regular_sgs: Vec<&TsGroupEntry> = catalog
             .server_groups
@@ -310,35 +320,67 @@ impl PermissionGate {
             roles_resolved.push(resolved_rule);
         }
 
+        let mut guard = self
+            .resolved
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if session > 0
+            && (session <= guard.cleared_through_session
+                || guard.active_session.is_some_and(|active| session < active))
+        {
+            debug!(
+                session,
+                active_session = ?guard.active_session,
+                cleared_through_session = guard.cleared_through_session,
+                "Ignoring stale TeamSpeak group catalog sync for disconnected or superseded session"
+            );
+            return false;
+        }
+
         info!(
+            session,
             regular_server_groups = %format_regular_groups(&regular_sgs),
             regular_channel_groups = %format_regular_groups(&regular_cgs),
             default_channel_admin_group_id = ?catalog.default_channel_admin_group_id,
             admin_server_group_ids = ?admin_resolved.server_group_ids,
             admin_channel_group_ids = ?admin_resolved.channel_group_ids,
+            admin_resolution_incomplete = admin_resolved.resolution_incomplete,
             admin_uids = self.config.admin.uids.len(),
             roles = ?role_summary,
             "Synced TeamSpeak group catalog into ACL PermissionGate"
         );
 
-        let mut guard = self
-            .resolved
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(ResolvedTsCatalog {
+        guard.active_session = Some(session);
+        guard.catalog = Some(ResolvedTsCatalog {
             admin: admin_resolved,
             roles: roles_resolved,
         });
+        true
     }
 
-    /// Clear the live TeamSpeak group catalog on disconnect / reconnect drop so stale
-    /// group mappings are never reused across sessions.
-    pub fn clear_ts_groups(&self) {
+    #[cfg(test)]
+    pub fn sync_ts_groups(&self, catalog: TsGroupCatalog) {
+        self.sync_ts_groups_for_session(0, catalog);
+    }
+
+    /// Clear the live TeamSpeak group catalog for `session` on disconnect / shutdown so stale
+    /// group mappings are never reused or re-installed by a racing in-flight sync.
+    pub fn clear_ts_groups_for_session(&self, session: u64) {
         let mut guard = self
             .resolved
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        *guard = None;
+        guard.cleared_through_session = guard
+            .cleared_through_session
+            .max(session)
+            .max(guard.active_session.unwrap_or(0));
+        guard.active_session = None;
+        guard.catalog = None;
+    }
+
+    #[cfg(test)]
+    pub fn clear_ts_groups(&self) {
+        self.clear_ts_groups_for_session(0);
     }
 
     /// Compute effective allowed tools for `caller`:
@@ -358,7 +400,7 @@ impl PermissionGate {
         }
 
         let resolved_guard = self.resolved.read().unwrap_or_else(PoisonError::into_inner);
-        let resolved = resolved_guard.as_ref();
+        let resolved = resolved_guard.catalog.as_ref();
 
         if self.matches_admin(caller, resolved) {
             for &tool in DEFAULT_REGULAR_TOOLS {
@@ -386,7 +428,7 @@ impl PermissionGate {
     /// Returns true when `caller` matches `[admin]`.
     pub fn has_admin_override(&self, caller: CallerIdentity<'_>) -> bool {
         let resolved_guard = self.resolved.read().unwrap_or_else(PoisonError::into_inner);
-        self.matches_admin(caller, resolved_guard.as_ref())
+        self.matches_admin(caller, resolved_guard.catalog.as_ref())
     }
 
     /// Returns true if `caller` is allowed to perform moderation actions on `target`.
@@ -394,7 +436,7 @@ impl PermissionGate {
     /// or a `[[roles]]` entry with `can_target_admins = true`.
     pub fn can_target(&self, caller: CallerIdentity<'_>, target: TsTargetIdentity<'_>) -> bool {
         let resolved_guard = self.resolved.read().unwrap_or_else(PoisonError::into_inner);
-        let resolved = resolved_guard.as_ref();
+        let resolved = resolved_guard.catalog.as_ref();
 
         let is_protected = self.is_target_protected(target, resolved);
         if !is_protected {
@@ -426,11 +468,16 @@ impl PermissionGate {
         if !has_group_rules {
             return false;
         }
-        // Fail-closed: if [admin] relies on TS groups and catalog is not ready yet,
-        // treat targets as protected rather than allowing unverified moderation.
+        // Fail-closed: if [admin] relies on TS groups and catalog is not ready or any
+        // [admin] group matcher failed to resolve (missing list, unmatched name, duplicate
+        // collision, or missing @default_channel_admin), treat targets as protected rather
+        // than failing open.
         let Some(resolved_catalog) = resolved else {
             return true;
         };
+        if resolved_catalog.admin.resolution_incomplete {
+            return true;
+        }
         matches_resolved_groups(
             &resolved_catalog.admin,
             target.server_groups,
@@ -534,9 +581,9 @@ fn resolve_group_rule(
     regular_cgs: &[&TsGroupEntry],
     default_channel_admin_group_id: Option<u32>,
 ) -> ResolvedGroupRule {
-    let server_group_ids =
+    let (server_group_ids, sg_complete) =
         resolve_matcher_list(owner, "server", server_matchers, regular_sgs, None);
-    let channel_group_ids = resolve_matcher_list(
+    let (channel_group_ids, cg_complete) = resolve_matcher_list(
         owner,
         "channel",
         channel_matchers,
@@ -548,6 +595,7 @@ fn resolve_group_rule(
         server_group_ids,
         has_channel_groups: !channel_matchers.is_empty(),
         channel_group_ids,
+        resolution_incomplete: !sg_complete || !cg_complete,
     }
 }
 
@@ -557,8 +605,9 @@ fn resolve_matcher_list(
     matchers: &[GroupMatcher],
     regular_groups: &[&TsGroupEntry],
     default_channel_admin_group_id: Option<u32>,
-) -> Vec<u32> {
+) -> (Vec<u32>, bool) {
     let mut ids = Vec::new();
+    let mut complete = true;
     for matcher in matchers {
         match matcher {
             GroupMatcher::Id(id) => {
@@ -580,6 +629,7 @@ fn resolve_matcher_list(
                         }
                     }
                     [] => {
+                        complete = false;
                         warn!(
                             section = owner,
                             group_kind = kind,
@@ -589,6 +639,7 @@ fn resolve_matcher_list(
                         );
                     }
                     colliding => {
+                        complete = false;
                         error!(
                             section = owner,
                             group_kind = kind,
@@ -606,6 +657,7 @@ fn resolve_matcher_list(
                     }
                 }
                 None => {
+                    complete = false;
                     warn!(
                         section = owner,
                         alias = DEFAULT_CHANNEL_ADMIN_ALIAS,
@@ -616,7 +668,7 @@ fn resolve_matcher_list(
             },
         }
     }
-    ids
+    (ids, complete)
 }
 
 fn format_regular_groups(groups: &[&TsGroupEntry]) -> String {
@@ -1295,5 +1347,113 @@ allow_tools = ["web_fetch", "schedule:tts", "mcp:docs:search"]
         assert!(!can_schedule_tts(&tools(&["schedule"])));
         assert!(is_schedule_allowed(&tools(&["schedule:tts"])));
         assert!(can_schedule_tts(&tools(&["schedule:tts"])));
+    }
+
+    #[test]
+    fn incomplete_admin_group_resolution_fails_closed_for_target_protection() {
+        let cfg = AclConfig::parse_str(
+            r#"
+[admin]
+server_groups = ["Server Admin"]
+uids = ["uid-admin"]
+
+[[roles]]
+name = "mod"
+server_groups = [7]
+allow_tools = ["kick_client"]
+can_target_admins = false
+
+[[roles]]
+name = "super_mod"
+uids = ["super-mod"]
+allow_tools = ["kick_client"]
+can_target_admins = true
+"#,
+        )
+        .unwrap();
+
+        let target = TsTargetIdentity {
+            uid: "maybe-admin",
+            server_groups: &[6],
+            channel_group_id: 8,
+        };
+        let regular_mod = ts_caller("mod-1", &[7], 8);
+        let super_mod = ts_caller("super-mod", &[], 8);
+        let uid_admin = ts_caller("uid-admin", &[], 8);
+
+        // 1. Empty server_groups (e.g. non-fatal list_server_groups 2568 error): fail closed!
+        let gate_empty = PermissionGate::new(cfg.clone());
+        gate_empty.sync_ts_groups(TsGroupCatalog::default());
+        assert!(!gate_empty.has_admin_override(ts_caller("other", &[6], 8)));
+        assert!(!gate_empty.can_target(regular_mod, target));
+        assert!(gate_empty.can_target(super_mod, target));
+        assert!(gate_empty.can_target(uid_admin, target));
+
+        // 2. Colliding duplicate Regular "Server Admin" group names: fail closed!
+        let gate_dup = PermissionGate::new(cfg);
+        gate_dup.sync_ts_groups(TsGroupCatalog {
+            server_groups: vec![
+                TsGroupEntry {
+                    id: 6,
+                    name: "Server Admin".to_string(),
+                    group_type: tsclient_rs::GroupType::Regular as i32,
+                },
+                TsGroupEntry {
+                    id: 12,
+                    name: "server admin".to_string(),
+                    group_type: tsclient_rs::GroupType::Regular as i32,
+                },
+            ],
+            channel_groups: Vec::new(),
+            default_channel_admin_group_id: None,
+        });
+        assert!(!gate_dup.has_admin_override(ts_caller("other", &[6], 8)));
+        assert!(!gate_dup.can_target(regular_mod, target));
+
+        // 3. Unresolved @default_channel_admin on [admin]: fail closed!
+        let cg_cfg = AclConfig::parse_str(
+            r#"
+[admin]
+server_groups = []
+channel_groups = ["@default_channel_admin"]
+
+[[roles]]
+name = "mod"
+server_groups = [7]
+allow_tools = ["kick_client"]
+can_target_admins = false
+"#,
+        )
+        .unwrap();
+        let gate_cg = PermissionGate::new(cg_cfg);
+        gate_cg.sync_ts_groups(TsGroupCatalog {
+            server_groups: Vec::new(),
+            channel_groups: Vec::new(),
+            default_channel_admin_group_id: None,
+        });
+        assert!(!gate_cg.can_target(regular_mod, target));
+    }
+
+    #[test]
+    fn session_gated_sync_drops_stale_catalog_after_disconnect_clear() {
+        let gate = PermissionGate::new(AclConfig::default());
+        let admin_caller = ts_caller("u1", &[6], 0);
+
+        // Session 3 syncs normally
+        assert!(gate.sync_ts_groups_for_session(3, standard_catalog()));
+        assert!(gate.has_admin_override(admin_caller));
+
+        // Disconnect clears session 3
+        gate.clear_ts_groups_for_session(3);
+        assert!(!gate.has_admin_override(admin_caller));
+
+        // Racing late sync for session 3 (or older session 2) is dropped under lock
+        assert!(!gate.sync_ts_groups_for_session(3, standard_catalog()));
+        assert!(!gate.sync_ts_groups_for_session(2, standard_catalog()));
+        assert!(!gate.has_admin_override(admin_caller));
+
+        // New reconnected session 4 installs cleanly
+        assert!(gate.sync_ts_groups_for_session(4, standard_catalog()));
+        assert!(gate.has_admin_override(admin_caller));
     }
 }
