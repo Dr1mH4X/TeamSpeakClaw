@@ -717,6 +717,19 @@ async fn acquire_voice_turn_session(
     permit.acquire_session(llm, source, ticket).await
 }
 
+fn checked_reply_target_mode(raw: i32) -> u8 {
+    match u8::try_from(raw) {
+        Ok(mode @ 1..=3) => mode,
+        _ => {
+            warn!(
+                raw_reply_target_mode = raw,
+                "invalid reply_target_mode from voice bridge; failing safe to private (1)"
+            );
+            1
+        }
+    }
+}
+
 fn is_audio_session_valid_for(session: u64, last_session: u64, live_session: u64) -> bool {
     if session == 0 {
         return last_session == 0 && live_session == 0;
@@ -1708,7 +1721,7 @@ impl VoiceRouter {
                             caller_name: ctx.caller_name.clone(),
                             caller_groups: ctx.groups.clone(),
                             caller_channel_group_id: ctx.channel_group_id,
-                            reply_target_mode: u8::try_from(ctx.reply_target_mode).unwrap_or(2),
+                            reply_target_mode: checked_reply_target_mode(ctx.reply_target_mode),
                             connectors: self.connectors.clone(),
                         },
                         self.gate.clone(),
@@ -1803,7 +1816,7 @@ impl VoiceRouter {
                             caller_name: ctx.caller_name.clone(),
                             caller_groups: ctx.groups.clone(),
                             caller_channel_group_id: ctx.channel_group_id,
-                            reply_target_mode: u8::try_from(ctx.reply_target_mode).unwrap_or(2),
+                            reply_target_mode: checked_reply_target_mode(ctx.reply_target_mode),
                             connectors: self.connectors.clone(),
                         },
                         self.gate.clone(),

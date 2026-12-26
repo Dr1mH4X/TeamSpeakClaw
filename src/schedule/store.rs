@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,16 +11,24 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify};
 
+use crate::memory::store::{
+    read_regular_file_capped, sanitize_single_line, truncate_chars_ellipsis,
+};
+
 pub const MAX_ACTIVE_SCHEDULES: usize = 64;
 pub const MIN_DELAY_SECONDS: u64 = 10;
+/// 单次延迟上限（10 年），防止极端时间输入导致日期算术溢出。
+pub const MAX_DELAY_SECONDS: u64 = 10 * 366 * 86_400;
 pub const SCHEDULE_TEXT_MAX_CHARS: usize = 200;
 pub const MISSED_GRACE_SECS: u64 = 600;
 pub const RETRY_INTERVAL_SECS: u64 = 30;
 pub const MAX_IDLE_SLEEP_SECS: u64 = 30;
 pub const COMPLETED_RETENTION_SECS: u64 = 86_400;
 
+const MAX_TOTAL_SCHEDULES: usize = 256;
+const SCHEDULE_FILE_MAX_BYTES: u64 = 1024 * 1024;
+const CREATOR_NAME_MAX_CHARS: usize = 64;
 const SCHEDULE_FILE_NAME: &str = "schedules.json";
-const SCHEDULE_TMP_FILE_NAME: &str = "schedules.json.tmp";
 const SCHEDULE_STORE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +105,8 @@ pub struct ScheduleTask {
     pub created_at_utc: DateTime<Utc>,
     pub last_fired_at_utc: Option<DateTime<Utc>>,
     pub last_attempt_at_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub cancelled_at_utc: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,9 +167,9 @@ pub struct ScheduleStore {
 impl ScheduleStore {
     pub async fn open(root_dir: PathBuf) -> Result<Self> {
         let file_path = root_dir.join(SCHEDULE_FILE_NAME);
-        let tasks = match tokio::fs::read(&file_path).await {
-            Ok(bytes) => {
-                let persisted: PersistedSchedules = serde_json::from_slice(&bytes)
+        let tasks = match read_regular_file_capped(&file_path, SCHEDULE_FILE_MAX_BYTES).await? {
+            Some(raw) => {
+                let mut persisted: PersistedSchedules = serde_json::from_str(&raw)
                     .with_context(|| format!("failed to parse {}", file_path.display()))?;
                 if persisted.version != SCHEDULE_STORE_VERSION {
                     bail!(
@@ -167,12 +178,10 @@ impl ScheduleStore {
                         file_path.display()
                     );
                 }
+                validate_tasks(&mut persisted.tasks)?;
                 persisted.tasks
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to read {}", file_path.display()));
-            }
+            None => Vec::new(),
         };
 
         Ok(Self {
@@ -196,13 +205,7 @@ impl ScheduleStore {
             )
         })?;
 
-        if due_utc <= now_utc {
-            bail!(
-                "due_at must be in the future (got local {}, current local time: {now_local})",
-                format_local_time(due_utc)
-            );
-        }
-
+        validate_due_delay(due_utc, now_utc)?;
         Ok(due_utc)
     }
 
@@ -223,16 +226,11 @@ impl ScheduleStore {
         let creator_name = sanitize_label(&req.creator_name, &creator_key);
         let target = normalize_target(req.target)?;
 
-        if req.speak_tts && matches!(target, ScheduleTarget::ImChat { .. }) {
-            bail!("speak_tts is only supported for TeamSpeak targets");
+        if req.speak_tts && !matches!(target, ScheduleTarget::TsChannel) {
+            bail!("speak_tts is only supported for TeamSpeak channel reminders (TTS plays aloud in the voice channel)");
         }
 
-        if req.due_at_utc <= now_utc {
-            bail!(
-                "due_at must be in the future (current local time: {})",
-                format_local_time(now_utc)
-            );
-        }
+        validate_due_delay(req.due_at_utc, now_utc)?;
 
         let due_local = req.due_at_utc.with_timezone(&Local);
         let local_weekday = (req.repeat == ScheduleRepeat::Weekly).then(|| due_local.weekday());
@@ -264,11 +262,13 @@ impl ScheduleStore {
             created_at_utc: now_utc,
             last_fired_at_utc: None,
             last_attempt_at_utc: None,
+            cancelled_at_utc: None,
         };
         let view = ScheduleView::from_task(&task);
 
         let mut next_tasks = guard.clone();
         next_tasks.push(task);
+        cap_inactive_history(&mut next_tasks);
         self.persist_tasks(&next_tasks).await?;
         *guard = next_tasks;
         drop(guard);
@@ -277,11 +277,24 @@ impl ScheduleStore {
         Ok(view)
     }
 
+    #[cfg(test)]
     pub async fn list_tasks(&self, include_inactive: bool) -> Vec<ScheduleView> {
+        self.list_tasks_for(None, true, include_inactive).await
+    }
+
+    pub async fn list_tasks_for(
+        &self,
+        caller_key: Option<&str>,
+        is_admin: bool,
+        include_inactive: bool,
+    ) -> Vec<ScheduleView> {
         let guard = self.tasks.lock().await;
         let mut selected: Vec<&ScheduleTask> = guard
             .iter()
             .filter(|task| include_inactive || task.status == ScheduleStatus::Active)
+            .filter(|task| {
+                is_admin || caller_key.is_some_and(|key| !key.is_empty() && task.creator_key == key)
+            })
             .collect();
 
         selected.sort_by(|a, b| {
@@ -301,6 +314,17 @@ impl ScheduleStore {
         id: &str,
         caller_key: &str,
         is_admin: bool,
+    ) -> Result<ScheduleView> {
+        self.cancel_task_at(id, caller_key, is_admin, Utc::now())
+            .await
+    }
+
+    async fn cancel_task_at(
+        &self,
+        id: &str,
+        caller_key: &str,
+        is_admin: bool,
+        now_utc: DateTime<Utc>,
     ) -> Result<ScheduleView> {
         let id = id.trim();
         if id.is_empty() {
@@ -323,7 +347,9 @@ impl ScheduleStore {
         let mut next_tasks = guard.clone();
         next_tasks[pos].status = ScheduleStatus::Cancelled;
         next_tasks[pos].last_attempt_at_utc = None;
+        next_tasks[pos].cancelled_at_utc = Some(now_utc);
         let view = ScheduleView::from_task(&next_tasks[pos]);
+        cap_inactive_history(&mut next_tasks);
 
         self.persist_tasks(&next_tasks).await?;
         *guard = next_tasks;
@@ -400,12 +426,9 @@ impl ScheduleStore {
             if task.status == ScheduleStatus::Active {
                 return true;
             }
-            let ref_time = task
-                .last_fired_at_utc
-                .map_or(task.due_at_utc, |fired| fired.max(task.due_at_utc))
-                .max(task.created_at_utc);
-            now_utc.signed_duration_since(ref_time) <= retention
+            now_utc.signed_duration_since(inactive_retention_anchor(task)) <= retention
         });
+        cap_inactive_history(&mut next_tasks);
         if next_tasks.len() != before_prune {
             dirty = true;
         }
@@ -520,40 +543,178 @@ impl ScheduleStore {
         let bytes =
             serde_json::to_vec_pretty(&payload).context("failed to serialize schedule store")?;
 
-        let tmp_path = self.root_dir.join(SCHEDULE_TMP_FILE_NAME);
-        write_atomic_file(&tmp_path, &self.file_path, &bytes).await
+        write_atomic_file(&self.file_path, &bytes).await
     }
 }
 
-async fn write_atomic_file(tmp_path: &Path, target_path: &Path, bytes: &[u8]) -> Result<()> {
+fn validate_due_delay(due_at_utc: DateTime<Utc>, now_utc: DateTime<Utc>) -> Result<()> {
+    let now_local = format_local_time(now_utc);
+    if due_at_utc <= now_utc {
+        bail!(
+            "due_at must be in the future (got local {}, current local time: {now_local})",
+            format_local_time(due_at_utc)
+        );
+    }
+    let delta = due_at_utc.signed_duration_since(now_utc);
+    if delta < TimeDelta::seconds(MIN_DELAY_SECONDS as i64) {
+        bail!(
+            "due_at must be at least {MIN_DELAY_SECONDS} seconds in the future (current local time: {now_local})"
+        );
+    }
+    if delta > TimeDelta::seconds(MAX_DELAY_SECONDS as i64) {
+        bail!("due_at exceeds maximum supported delay ({MAX_DELAY_SECONDS}s)");
+    }
+    Ok(())
+}
+
+fn inactive_retention_anchor(task: &ScheduleTask) -> DateTime<Utc> {
+    if task.status == ScheduleStatus::Cancelled {
+        if let Some(cancelled_at) = task.cancelled_at_utc {
+            return cancelled_at;
+        }
+    }
+    task.last_fired_at_utc
+        .map_or(task.due_at_utc, |fired| fired.max(task.due_at_utc))
+        .max(task.created_at_utc)
+}
+
+fn cap_inactive_history(tasks: &mut Vec<ScheduleTask>) {
+    if tasks.len() <= MAX_TOTAL_SCHEDULES {
+        return;
+    }
+    let excess = tasks.len() - MAX_TOTAL_SCHEDULES;
+    let mut inactive: Vec<(usize, DateTime<Utc>)> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| task.status != ScheduleStatus::Active)
+        .map(|(idx, task)| (idx, inactive_retention_anchor(task)))
+        .collect();
+    inactive.sort_by_key(|(_, anchor)| *anchor);
+    let to_drop: HashSet<usize> = inactive
+        .into_iter()
+        .take(excess)
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut idx = 0usize;
+    tasks.retain(|_| {
+        let keep = !to_drop.contains(&idx);
+        idx += 1;
+        keep
+    });
+}
+
+fn validate_tasks(tasks: &mut [ScheduleTask]) -> Result<()> {
+    let mut seen_ids = HashSet::with_capacity(tasks.len());
+    for task in tasks.iter_mut() {
+        let id = task.id.trim().to_string();
+        if id.is_empty() {
+            bail!("schedule task has empty id");
+        }
+        if !seen_ids.insert(id.clone()) {
+            bail!("duplicate schedule id '{id}' in schedules.json");
+        }
+        task.id = id;
+        task.text = sanitize_schedule_text(&task.text)
+            .with_context(|| format!("invalid text on schedule '{}'", task.id))?;
+        let creator_key = task.creator_key.trim().to_string();
+        if creator_key.is_empty() {
+            bail!("schedule '{}' has empty creator_key", task.id);
+        }
+        task.creator_key = creator_key;
+        task.creator_name = sanitize_label(&task.creator_name, &task.creator_key);
+        if NaiveTime::from_hms_opt(task.local_hour, task.local_minute, task.local_second).is_none()
+        {
+            bail!(
+                "invalid local wall-clock time {:02}:{:02}:{:02} on schedule '{}'",
+                task.local_hour,
+                task.local_minute,
+                task.local_second,
+                task.id
+            );
+        }
+        if task.repeat == ScheduleRepeat::Weekly && task.local_weekday.is_none() {
+            bail!("weekly schedule '{}' is missing local_weekday", task.id);
+        }
+        task.target = normalize_target(task.target.clone())
+            .with_context(|| format!("invalid target on schedule '{}'", task.id))?;
+        if task.speak_tts && !matches!(task.target, ScheduleTarget::TsChannel) {
+            bail!(
+                "schedule '{}' enables speak_tts on non-channel target",
+                task.id
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn write_atomic_file(target_path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target_path.parent().ok_or_else(|| {
+        anyhow!(
+            "target path '{}' has no parent directory",
+            target_path.display()
+        )
+    })?;
+    match tokio::fs::symlink_metadata(target_path).await {
+        Ok(meta) if !meta.file_type().is_file() => {
+            bail!(
+                "refusing to overwrite non-regular file {}",
+                target_path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to stat {}", target_path.display()));
+        }
+    }
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(SCHEDULE_FILE_NAME);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+
     let write_res = async {
-        let mut file = tokio::fs::File::create(tmp_path)
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
             .await
             .with_context(|| format!("failed to create {}", tmp_path.display()))?;
         file.write_all(bytes)
             .await
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        file.flush()
+            .await
+            .with_context(|| format!("failed to flush {}", tmp_path.display()))?;
         file.sync_all()
             .await
             .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
+        drop(file);
+        tokio::fs::rename(&tmp_path, target_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to replace {} with {}",
+                    target_path.display(),
+                    tmp_path.display()
+                )
+            })?;
+        #[cfg(unix)]
+        if let Ok(dir) = tokio::fs::File::open(parent).await {
+            let _ = dir.sync_all().await;
+        }
         Ok::<(), anyhow::Error>(())
     }
     .await;
 
-    if let Err(err) = write_res {
-        let _ = tokio::fs::remove_file(tmp_path).await;
-        return Err(err);
+    if write_res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
     }
-
-    tokio::fs::rename(tmp_path, target_path)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to replace {} with {}",
-                target_path.display(),
-                tmp_path.display()
-            )
-        })
+    write_res
 }
 
 fn format_utc_rfc3339(dt: DateTime<Utc>) -> String {
@@ -616,36 +777,23 @@ fn resolve_local_naive_strict(naive: NaiveDateTime) -> Result<DateTime<Utc>> {
 }
 
 fn sanitize_schedule_text(raw: &str) -> Result<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter_map(|ch| {
-            if matches!(ch, '\r' | '\n' | '\t') {
-                Some(' ')
-            } else if ch.is_control() {
-                None
-            } else {
-                Some(ch)
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim();
-    let len = trimmed.chars().count();
+    let cleaned = sanitize_single_line(raw);
+    let len = cleaned.chars().count();
     if len == 0 {
         bail!("schedule text must not be empty");
     }
     if len > SCHEDULE_TEXT_MAX_CHARS {
         bail!("schedule text exceeds {SCHEDULE_TEXT_MAX_CHARS} characters (got {len})");
     }
-    Ok(trimmed.to_string())
+    Ok(cleaned)
 }
 
 fn sanitize_label(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        fallback.to_string()
+    let cleaned = sanitize_single_line(raw);
+    if cleaned.is_empty() {
+        truncate_chars_ellipsis(fallback, CREATOR_NAME_MAX_CHARS)
     } else {
-        trimmed.to_string()
+        truncate_chars_ellipsis(&cleaned, CREATOR_NAME_MAX_CHARS)
     }
 }
 
@@ -738,7 +886,7 @@ fn next_recurring_due_at_in_tz<Tz: TimeZone>(
         ScheduleRepeat::Weekly => {
             let weekday = task
                 .local_weekday
-                .unwrap_or_else(|| task.due_at_utc.with_timezone(tz).weekday());
+                .ok_or_else(|| anyhow!("weekly schedule '{}' is missing local_weekday", task.id))?;
             let days_ahead = (weekday.num_days_from_monday() + 7
                 - start_date.weekday().num_days_from_monday())
                 % 7;
@@ -773,7 +921,7 @@ fn resolve_occurrence_in_tz<Tz: TimeZone>(
         LocalResult::Ambiguous(earliest, _) => Some(earliest.with_timezone(&Utc)),
         LocalResult::None => {
             for mins in 1..=180i64 {
-                let shifted = naive + TimeDelta::minutes(mins);
+                let shifted = naive.checked_add_signed(TimeDelta::minutes(mins))?;
                 match tz.from_local_datetime(&shifted) {
                     LocalResult::Single(dt) => return Some(dt.with_timezone(&Utc)),
                     LocalResult::Ambiguous(earliest, _) => {
@@ -929,19 +1077,19 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
 
-        // Text sanitization: control chars stripped, newlines -> space, trimmed
+        // Text sanitization: control/ANSI/hidden chars stripped, newlines -> space, trimmed
         let later = now + TimeDelta::minutes(20);
         let earlier = now + TimeDelta::minutes(5);
         let view1 = store
             .add_task_at(
                 AddScheduleRequest {
-                    text: "  喝水\n\x07休息\t一下  ".to_string(),
+                    text: "  喝水\n\x1b[31m\x07休息\u{200b}\t一下  ".to_string(),
                     due_at_utc: later,
                     repeat: ScheduleRepeat::Once,
                     target: ScheduleTarget::TsPrivate {
                         uid: "uid-1".to_string(),
                     },
-                    speak_tts: true,
+                    speak_tts: false,
                     creator_key: "ts:alice".to_string(),
                     creator_name: "Alice".to_string(),
                 },
@@ -956,7 +1104,38 @@ mod tests {
         assert_eq!(view1.target_summary, "ts_private:uid-1");
         assert_eq!(view1.due_at_utc, "2026-12-26T08:20:00Z");
         assert_eq!(view1.due_at_local, format_local_time(later));
-        assert!(view1.speak_tts);
+        assert!(!view1.speak_tts);
+
+        // TsPrivate + speak_tts = true must be rejected (TTS plays aloud to the channel)
+        assert!(store
+            .add_task_at(
+                AddScheduleRequest {
+                    target: ScheduleTarget::TsPrivate {
+                        uid: "uid-1".to_string(),
+                    },
+                    speak_tts: true,
+                    ..base_req("private tts leak", later)
+                },
+                now,
+            )
+            .await
+            .is_err());
+
+        // Delay bounds enforced on add_task_at (< MIN_DELAY_SECONDS and > MAX_DELAY_SECONDS)
+        assert!(store
+            .add_task_at(base_req("too soon", now + TimeDelta::seconds(5)), now)
+            .await
+            .is_err());
+        assert!(store
+            .add_task_at(
+                base_req(
+                    "too far",
+                    now + TimeDelta::seconds(MAX_DELAY_SECONDS as i64 + 60)
+                ),
+                now
+            )
+            .await
+            .is_err());
 
         // Reject empty / control-only / >200 chars / past due_at / IM TTS / invalid ts_private uid
         for invalid_uid in [
@@ -1053,9 +1232,14 @@ mod tests {
         assert_eq!(all[0].status, ScheduleStatus::Active);
         assert_eq!(all[1].status, ScheduleStatus::Cancelled);
 
-        // Atomic persistence: file exists, no leftover .tmp, reloads cleanly
+        // Atomic persistence: file exists, no leftover .tmp files, reloads cleanly
         assert!(dir.path.join(SCHEDULE_FILE_NAME).exists());
-        assert!(!dir.path.join(SCHEDULE_TMP_FILE_NAME).exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
 
         let reopened = ScheduleStore::open(dir.path.clone()).await.unwrap();
         assert_eq!(reopened.list_tasks(true).await, all);
@@ -1289,6 +1473,7 @@ mod tests {
             created_at_utc: due - TimeDelta::hours(1),
             last_fired_at_utc: None,
             last_attempt_at_utc: None,
+            cancelled_at_utc: None,
         };
 
         // Fired on exact due instant -> next Monday 09:30 +08:00
@@ -1313,5 +1498,115 @@ mod tests {
                 .to_string(),
             "2027-01-11 09:30:00"
         );
+    }
+
+    #[tokio::test]
+    async fn open_validates_invariants_rejects_symlinks_and_caps_history_and_cancel_retention() {
+        let dir = TempDir::new("validate-cap");
+        let store = ScheduleStore::open(dir.path.clone()).await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-26T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Cancelled task with due_at 30 days away prunes 24h after cancelled_at_utc, not 31 days later
+        let far_due = now + TimeDelta::days(30);
+        let cancelled_view = store
+            .add_task_at(base_req("far away", far_due), now)
+            .await
+            .unwrap();
+        store
+            .cancel_task_at(&cancelled_view.id, "ts:alice", false, now)
+            .await
+            .unwrap();
+        store
+            .collect_due_tasks(now + TimeDelta::seconds(COMPLETED_RETENTION_SECS as i64 + 1))
+            .await
+            .unwrap();
+        assert!(
+            store.list_tasks(true).await.is_empty(),
+            "cancelled task must prune 24h after cancellation"
+        );
+
+        // Repeated add+cancel loop must cap stored history at MAX_TOTAL_SCHEDULES
+        for idx in 0..(MAX_TOTAL_SCHEDULES + 20) {
+            let due = now + TimeDelta::minutes(10 + idx as i64);
+            let added = store
+                .add_task_at(base_req(&format!("churn {idx}"), due), now)
+                .await
+                .unwrap();
+            store
+                .cancel_task_at(
+                    &added.id,
+                    "ts:alice",
+                    false,
+                    now + TimeDelta::seconds(idx as i64),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            store.list_tasks(true).await.len() <= MAX_TOTAL_SCHEDULES,
+            "stored inactive history exceeded cap {}",
+            MAX_TOTAL_SCHEDULES
+        );
+
+        // open() rejects invalid persisted invariants (bad hour, missing weekly weekday, duplicate IDs)
+        let bad_dir = TempDir::new("bad-json");
+        std::fs::create_dir_all(&bad_dir.path).unwrap();
+        let bad_cases = [
+            serde_json::json!({
+                "version": 1,
+                "tasks": [{
+                    "id": "sch_1", "text": "ok", "due_at_utc": "2026-12-27T08:00:00Z",
+                    "repeat": "daily", "local_hour": 25, "local_minute": 0, "local_second": 0,
+                    "local_weekday": null, "target": {"kind": "ts_channel"}, "speak_tts": false,
+                    "status": "active", "creator_key": "ts:a", "creator_name": "A",
+                    "created_at_utc": "2026-12-26T08:00:00Z", "last_fired_at_utc": null, "last_attempt_at_utc": null
+                }]
+            }),
+            serde_json::json!({
+                "version": 1,
+                "tasks": [{
+                    "id": "sch_2", "text": "ok", "due_at_utc": "2026-12-27T08:00:00Z",
+                    "repeat": "weekly", "local_hour": 8, "local_minute": 0, "local_second": 0,
+                    "local_weekday": null, "target": {"kind": "ts_channel"}, "speak_tts": false,
+                    "status": "active", "creator_key": "ts:a", "creator_name": "A",
+                    "created_at_utc": "2026-12-26T08:00:00Z", "last_fired_at_utc": null, "last_attempt_at_utc": null
+                }]
+            }),
+            serde_json::json!({
+                "version": 1,
+                "tasks": [
+                    {
+                        "id": "sch_dup", "text": "one", "due_at_utc": "2026-12-27T08:00:00Z",
+                        "repeat": "once", "local_hour": 8, "local_minute": 0, "local_second": 0,
+                        "local_weekday": null, "target": {"kind": "ts_channel"}, "speak_tts": false,
+                        "status": "active", "creator_key": "ts:a", "creator_name": "A",
+                        "created_at_utc": "2026-12-26T08:00:00Z", "last_fired_at_utc": null, "last_attempt_at_utc": null
+                    },
+                    {
+                        "id": "sch_dup", "text": "two", "due_at_utc": "2026-12-28T08:00:00Z",
+                        "repeat": "once", "local_hour": 8, "local_minute": 0, "local_second": 0,
+                        "local_weekday": null, "target": {"kind": "ts_channel"}, "speak_tts": false,
+                        "status": "active", "creator_key": "ts:a", "creator_name": "A",
+                        "created_at_utc": "2026-12-26T08:00:00Z", "last_fired_at_utc": null, "last_attempt_at_utc": null
+                    }
+                ]
+            }),
+        ];
+        for case in bad_cases {
+            std::fs::write(bad_dir.path.join(SCHEDULE_FILE_NAME), case.to_string()).unwrap();
+            assert!(ScheduleStore::open(bad_dir.path.clone()).await.is_err());
+        }
+
+        #[cfg(unix)]
+        {
+            let link_dir = TempDir::new("symlink");
+            std::fs::create_dir_all(&link_dir.path).unwrap();
+            let secret = link_dir.path.join("secret.json");
+            std::fs::write(&secret, r#"{"version":1,"tasks":[]}"#).unwrap();
+            std::os::unix::fs::symlink(&secret, link_dir.path.join(SCHEDULE_FILE_NAME)).unwrap();
+            assert!(ScheduleStore::open(link_dir.path.clone()).await.is_err());
+        }
     }
 }

@@ -70,7 +70,7 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 | `id` | string | 必填 | 全局唯一连接器 ID（仅限 ASCII 字母、数字、`-`、`_`） |
 | `platform` | string | 必填 | 平台类型：`telegram` 或 `satori` |
 | `enabled` | bool | `false` | 是否启用该连接器实例 |
-| `writable` | bool | `false` | 是否允许 `send_message` 工具主动向 `allowed_chats` 发消息（开启时必须配置非空 `allowed_chats`） |
+| `writable` | bool | `false` | 是否允许 `send_message` 或显式跨会话 `schedule` 主动向 `allowed_chats` 发消息（开启时必须配置非空 `allowed_chats`） |
 | `allowed_chats` | 数组 | `[]` | 允许的会话 ID 白名单（字符串） |
 | `allowed_users` | 数组 | `[]` | 允许的发送者 ID 白名单（字符串） |
 | `trigger_prefixes` | 数组 | `["!claw", "!bot"]` | 群聊触发前缀（私聊、@机器人或回复机器人无需前缀） |
@@ -212,7 +212,7 @@ enabled = true
 enabled = true
 ```
 
-启用后，任务保存在可执行文件同级 `data/schedules.json`（最多 64 条活跃任务，支持 `once`、`daily`、`weekly`）。提醒到点由后台调度器直接发送文本，不触发 LLM 回合。默认投递至创建来源（TeamSpeak 频道/私聊或原 IM 会话），跨会话显式投递至 IM 需连接器开启 `writable = true` 且目标位于 `allowed_chats`；TeamSpeak 提醒可选开启语音 TTS 播报（需开启 `[headless.tts]` 并授予 `schedule:tts` 权限）。停机或离线超过 10 分钟宽限窗口的一次性任务自动过期，周期任务直接顺延至下一次未来触发时刻，不补发堆积提醒。
+启用后，任务保存在可执行文件同级 `data/schedules.json`（最多 64 条活跃任务，支持 `once`、`daily`、`weekly`）。提醒到点由后台调度器直接发送文本，不触发 LLM 回合。默认投递至创建来源（TeamSpeak 频道/私聊或原 IM 会话），跨会话显式投递至 IM 需连接器开启 `writable = true` 且目标位于 `allowed_chats`；TeamSpeak 频道提醒可选开启语音 TTS 播报（需开启 `[headless.tts]` 并授予 `schedule:tts` 权限；私聊提醒不支持 TTS 以避免频道公放）。停机或离线超过 10 分钟宽限窗口的一次性任务自动过期，周期任务直接顺延至下一次未来触发时刻，不补发堆积提醒。
 
 ### 系统提示词
 
@@ -278,7 +278,7 @@ enabled = true
 
 - `memory`：允许检索与查看记忆、更新频道记忆、追加日志笔记以及维护调用者本人的个人档案
 - `memory:bind`：包含 `memory` 全部基础权限，并额外允许跨平台绑定身份（`bind_identity`）及修改他人档案（`*` 自动包含此权限）
-- `schedule`：允许创建、查看与取消定时提醒（普通用户只能取消本人创建的提醒；命中 `can_target_admins = true` 或 `*` 的管理员可取消任意提醒）
-- `schedule:tts`：包含 `schedule` 全部基础权限，并额外允许在开启 `[headless.tts]` 时为 TeamSpeak 提醒启用语音播报（`*` 自动包含此权限）
+- `schedule`：允许创建、查看与取消定时提醒（普通用户只能查看和取消本人创建的提醒；命中 `can_target_admins = true` 或 `*` 的管理员可查看和取消任意提醒）
+- `schedule:tts`：包含 `schedule` 全部基础权限，并额外允许在开启 `[headless.tts]` 时为 TeamSpeak 频道提醒启用语音播报（`*` 自动包含此权限）
 
 授予 `memory:bind` 或 `schedule:tts` 时，对应的 `memory` 或 `schedule` 工具会自动暴露，无需重复填写基础权限名。

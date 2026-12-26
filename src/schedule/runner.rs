@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,9 @@ use crate::adapter::headless::speech::{
 use crate::adapter::headless::TsAdapter;
 use crate::adapter::im::{ConnectorRegistry, ConnectorState};
 use crate::config::{AppConfig, ImConnectorConfig};
-use crate::schedule::store::{ScheduleStore, ScheduleTarget, ScheduleTask, MAX_IDLE_SLEEP_SECS};
+use crate::schedule::store::{
+    ScheduleStore, ScheduleTarget, ScheduleTask, MAX_IDLE_SLEEP_SECS, MISSED_GRACE_SECS,
+};
 use crate::tools::VoiceAudioHandles;
 
 const STORE_ERROR_BACKOFF_SECS: u64 = 5;
@@ -60,8 +63,6 @@ impl ReminderDeliverer for LiveReminderDeliverer {
                 self.ts_adapter
                     .send_text_message(1, target_clid, &msg)
                     .await?;
-                maybe_speak_ts_reminder(&self.config, &self.voice_audio, task, &self.shutdown)
-                    .await;
                 Ok(())
             }
             ScheduleTarget::ImChat {
@@ -106,6 +107,12 @@ async fn run_with_deliverer<D, F, P>(
     P: FnMut(Duration),
 {
     let notify = store.notify_handle();
+    // 记录「已投递但落盘 mark_delivered 失败」的 (task_id, due_at_utc) -> fired_at_utc，
+    // 防止磁盘短暂不可写时在 10 分钟宽限窗口内重复发送提醒风暴。
+    let mut unpersisted_deliveries: HashMap<(String, DateTime<Utc>), DateTime<Utc>> =
+        HashMap::new();
+    let grace = TimeDelta::seconds(MISSED_GRACE_SECS as i64);
+
     loop {
         if shutdown.is_cancelled() {
             break;
@@ -121,11 +128,35 @@ async fn run_with_deliverer<D, F, P>(
 
         let mut had_store_error = false;
         let now = now_fn();
+        unpersisted_deliveries.retain(|(_, due_at), _| now.signed_duration_since(*due_at) <= grace);
+
         match store.collect_due_tasks(now).await {
             Ok(due_tasks) => {
                 for task in due_tasks {
                     if shutdown.is_cancelled() {
                         return;
+                    }
+                    let delivery_key = (task.id.clone(), task.due_at_utc);
+                    if let Some(&fired_at) = unpersisted_deliveries.get(&delivery_key) {
+                        if let Err(error) = store
+                            .mark_delivered(&task.id, task.due_at_utc, fired_at)
+                            .await
+                        {
+                            had_store_error = true;
+                            error!(
+                                schedule_id = %task.id,
+                                error = %error,
+                                "failed to retry persisting delivered schedule"
+                            );
+                        } else {
+                            unpersisted_deliveries.remove(&delivery_key);
+                            info!(
+                                schedule_id = %task.id,
+                                target = %task.target.summary(),
+                                "persisted previously delivered schedule"
+                            );
+                        }
+                        continue;
                     }
                     match deliverer.deliver(&task).await {
                         Ok(()) => {
@@ -134,6 +165,7 @@ async fn run_with_deliverer<D, F, P>(
                                 .mark_delivered(&task.id, task.due_at_utc, fired_at)
                                 .await
                             {
+                                unpersisted_deliveries.insert(delivery_key, fired_at);
                                 had_store_error = true;
                                 error!(
                                     schedule_id = %task.id,
@@ -314,10 +346,7 @@ async fn maybe_speak_ts_reminder(
     if !task.speak_tts || !config.headless.tts.enabled {
         return;
     }
-    if !matches!(
-        task.target,
-        ScheduleTarget::TsChannel | ScheduleTarget::TsPrivate { .. }
-    ) {
+    if !matches!(task.target, ScheduleTarget::TsChannel) {
         return;
     }
     if !is_speakable(&task.text) {
@@ -778,9 +807,9 @@ mod tests {
             Duration::from_secs(MAX_IDLE_SLEEP_SECS)
         );
 
-        // Add a task due in 5s (much sooner than MAX_IDLE_SLEEP_SECS = 30s);
-        // Notify wakes runner immediately and re-parks with 5s sleep
-        let due_at = clock.now() + TimeDelta::seconds(5);
+        // Add a task due in 10s (MIN_DELAY_SECONDS, much sooner than MAX_IDLE_SLEEP_SECS = 30s);
+        // Notify wakes runner immediately and re-parks with 10s sleep
+        let due_at = clock.now() + TimeDelta::seconds(10);
         let view = store
             .add_task_at(
                 sample_req("wake up fast", due_at, ScheduleRepeat::Once),
@@ -788,9 +817,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(parked_rx.recv().await.unwrap(), Duration::from_secs(5));
+        assert_eq!(parked_rx.recv().await.unwrap(), Duration::from_secs(10));
 
-        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
         assert_eq!(
             parked_rx.recv().await.unwrap(),
             Duration::from_secs(MAX_IDLE_SLEEP_SECS)
@@ -1122,6 +1151,7 @@ mod tests {
             created_at_utc: now - TimeDelta::minutes(1),
             last_fired_at_utc: None,
             last_attempt_at_utc: None,
+            cancelled_at_utc: None,
         }
     }
 
@@ -1145,7 +1175,7 @@ mod tests {
 
         let shutdown = CancellationToken::new();
 
-        // IM target with speak_tts=true must NOT synthesize TTS
+        // IM and TsPrivate targets with speak_tts=true must NOT synthesize TTS
         let im_task = sample_tts_task(
             "hello",
             ScheduleTarget::ImChat {
@@ -1156,6 +1186,14 @@ mod tests {
             true,
         );
         maybe_speak_ts_reminder(&config, &voice_audio, &im_task, &shutdown).await;
+        let private_task = sample_tts_task(
+            "private reminder",
+            ScheduleTarget::TsPrivate {
+                uid: "alice-uid".to_string(),
+            },
+            true,
+        );
+        maybe_speak_ts_reminder(&config, &voice_audio, &private_task, &shutdown).await;
         assert_eq!(bus.output.status().queued_jobs, 0);
 
         // Non-speakable TS text must skip TTS
@@ -1176,5 +1214,86 @@ mod tests {
         maybe_speak_ts_reminder(&Arc::new(err_cfg), &voice_audio, &ts_task, &shutdown).await;
         err_server.await.unwrap();
         assert_eq!(bus.output.status().queued_jobs, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mark_delivered_persistence_failure_does_not_cause_duplicate_delivery_storm() {
+        let dir = TempDir::new("dedup-persist-err");
+        let store = Arc::new(ScheduleStore::open(dir.path.clone()).await.unwrap());
+        let clock = Arc::new(VirtualClock::new(base_time()));
+        let due_at = clock.now() + TimeDelta::seconds(15);
+
+        let view = store
+            .add_task_at(
+                sample_req("dedup check", due_at, ScheduleRepeat::Once),
+                clock.now(),
+            )
+            .await
+            .unwrap();
+
+        // Replace schedules.json with a directory so mark_delivered() fails after deliver() succeeds
+        let file_path = dir.path.join("schedules.json");
+        std::fs::remove_file(&file_path).unwrap();
+        std::fs::create_dir(&file_path).unwrap();
+
+        let deliverer = MockDeliverer::new(false);
+        let delivered = Arc::clone(&deliverer.delivered);
+        let attempts = Arc::clone(&deliverer.attempts);
+        let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+
+        let runner = tokio::spawn(run_with_deliverer(
+            Arc::clone(&store),
+            deliverer,
+            {
+                let clock = Arc::clone(&clock);
+                move || clock.now()
+            },
+            move |dur| {
+                let _ = parked_tx.send(dur);
+            },
+            shutdown.clone(),
+        ));
+
+        assert_eq!(parked_rx.recv().await.unwrap(), Duration::from_secs(15));
+
+        // First fire delivers once, fails mark_delivered, backs off 5s
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(
+            parked_rx.recv().await.unwrap(),
+            Duration::from_secs(STORE_ERROR_BACKOFF_SECS)
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+
+        // Two more backoff retries while disk is still broken: MUST NOT re-deliver!
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(STORE_ERROR_BACKOFF_SECS)).await;
+            assert_eq!(
+                parked_rx.recv().await.unwrap(),
+                Duration::from_secs(STORE_ERROR_BACKOFF_SECS)
+            );
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                1,
+                "unpersisted delivered reminder must not be re-sent"
+            );
+        }
+
+        // Disk recovers: next tick persists Completed without re-delivering
+        std::fs::remove_dir(&file_path).unwrap();
+        tokio::time::advance(Duration::from_secs(STORE_ERROR_BACKOFF_SECS)).await;
+        assert_eq!(
+            parked_rx.recv().await.unwrap(),
+            Duration::from_secs(MAX_IDLE_SLEEP_SECS)
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let all = store.list_tasks(true).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, view.id);
+        assert_eq!(all[0].status, ScheduleStatus::Completed);
+
+        shutdown.cancel();
+        runner.await.unwrap();
     }
 }

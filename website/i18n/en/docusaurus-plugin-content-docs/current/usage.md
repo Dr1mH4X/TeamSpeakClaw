@@ -184,7 +184,7 @@ Available after enabling `[schedule]` in `settings.toml` and granting `schedule`
 
 - **One-shot or recurring reminders**: "Remind everyone about the meeting in 10 minutes", "Remind the channel about the raid every day at 9 PM"
 - **List and cancel**: "List active reminders", "Cancel that reminder"
-- **Voice TTS reminders** (TeamSpeak only; requires `[headless.tts]` enabled and `schedule:tts` or `*`): "Announce by voice to drink water in 30 minutes"
+- **Voice TTS reminders** (TeamSpeak channel reminders only; requires `[headless.tts]` enabled and `schedule:tts` or `*`): "Announce by voice to drink water in 30 minutes"
 
 ## FAQ
 

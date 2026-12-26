@@ -70,7 +70,7 @@ The `[[im_connectors]]` array connects external chat platforms and supports mult
 | `id` | string | required | Globally unique connector ID (ASCII letters, digits, `-`, `_` only) |
 | `platform` | string | required | Platform type: `telegram` or `satori` |
 | `enabled` | bool | `false` | Whether to enable this connector instance |
-| `writable` | bool | `false` | Allow `send_message` tool outbound delivery to `allowed_chats` (requires non-empty `allowed_chats` when enabled) |
+| `writable` | bool | `false` | Allow `send_message` or explicit cross-chat `schedule` outbound delivery to `allowed_chats` (requires non-empty `allowed_chats` when enabled) |
 | `allowed_chats` | array | `[]` | Allowed chat ID allowlist (strings) |
 | `allowed_users` | array | `[]` | Allowed sender ID allowlist (strings) |
 | `trigger_prefixes` | array | `["!claw", "!bot"]` | Group chat trigger prefixes (DM, @bot mentions, and direct replies require no prefix) |
@@ -212,7 +212,7 @@ The `[schedule]` section controls deterministic timed reminders; disabled by def
 enabled = true
 ```
 
-When enabled, tasks are stored in `data/schedules.json` next to the executable (up to 64 active tasks, supporting `once`, `daily`, and `weekly`). Due reminders are delivered directly as text by the background runner without triggering an LLM turn. Delivery defaults to the origin chat (TeamSpeak channel/private message or the originating IM chat), while explicit cross-chat IM delivery requires `writable = true` and a chat ID in `allowed_chats`; TeamSpeak reminders may optionally speak via TTS (requires `[headless.tts]` enabled and `schedule:tts` permission). One-shot tasks overdue past the 10-minute grace window expire without sending, and recurring tasks advance to the next future occurrence without replaying missed bursts.
+When enabled, tasks are stored in `data/schedules.json` next to the executable (up to 64 active tasks, supporting `once`, `daily`, and `weekly`). Due reminders are delivered directly as text by the background runner without triggering an LLM turn. Delivery defaults to the origin chat (TeamSpeak channel/private message or the originating IM chat), while explicit cross-chat IM delivery requires `writable = true` and a chat ID in `allowed_chats`; TeamSpeak channel reminders may optionally speak via TTS (requires `[headless.tts]` enabled and `schedule:tts` permission; private reminders disallow TTS to avoid broadcasting aloud in the voice channel). One-shot tasks overdue past the 10-minute grace window expire without sending, and recurring tasks advance to the next future occurrence without replaying missed bursts.
 
 ### System Prompt
 
@@ -278,7 +278,7 @@ Persistent memory and scheduled reminder tools are denied by default; grant acce
 
 - `memory`: allow searching and reading memory, updating channel memory, appending notes, and editing the caller's own profile
 - `memory:bind`: includes base `memory` access plus cross-platform identity binding (`bind_identity`) and editing another person's profile (`*` includes this automatically)
-- `schedule`: allow adding, listing, and canceling reminders (non-admins can cancel only their own reminders; admins matching `can_target_admins = true` or `*` can cancel any reminder)
-- `schedule:tts`: includes base `schedule` access plus TeamSpeak TTS playback on reminders when `[headless.tts]` is enabled (`*` includes this automatically)
+- `schedule`: allow adding, listing, and canceling reminders (non-admins can list and cancel only their own reminders; admins matching `can_target_admins = true` or `*` can list and cancel any reminder)
+- `schedule:tts`: includes base `schedule` access plus TeamSpeak TTS playback on channel reminders when `[headless.tts]` is enabled (`*` includes this automatically)
 
 Granting `memory:bind` or `schedule:tts` automatically exposes the corresponding `memory` or `schedule` tool without duplicating the base permission name.
