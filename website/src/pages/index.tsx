@@ -28,6 +28,12 @@ function HomepageHeader() {
           >
             <Translate id="homepage.getStarted">快速开始</Translate>
           </Link>
+          <Link
+            className={clsx("button button--lg", styles.secondaryButton)}
+            to="/config"
+          >
+            <Translate id="homepage.configBuilder">配置生成器</Translate>
+          </Link>
         </div>
       </div>
     </header>
@@ -91,7 +97,7 @@ export default function Home(): React.JSX.Element {
               }
               description={
                 <Translate id="homepage.features.lightweight.description">
-                  Docker 运行内存占用低至 6MB，同类项目通常占用 100MB+
+                  Docker 运行内存占用低至 6&nbsp;MB，同类项目通常占用 100&nbsp;MB+。
                 </Translate>
               }
             />

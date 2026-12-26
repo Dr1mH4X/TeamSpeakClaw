@@ -77,11 +77,11 @@ curl -o docker-compose.yml https://raw.githubusercontent.com/Dr1mH4X/TeamSpeakCl
 
 - Download a model from [SenseVoiceSmall-GGUF](https://huggingface.co/FunAudioLLM/SenseVoiceSmall-GGUF) into the `models/` directory
 - Set `base_url = "http://funasr-server:8000/v1"` under `[headless.stt]` in `config/settings.toml`; leave `api_key` empty and `model` can be any value
-- In practice, a 2 vCPU / 4 GB ECS can run the Q8-quantized FunASR model, for reference
+- In practice, a 2&nbsp;vCPU / 4&nbsp;GB ECS can run the Q8-quantized FunASR model, for reference
 
 **Option 3: Local STT (whisper.cpp)**
 
-based on your GPU:
+Choose based on your GPU:
 
 | Variant | Hardware | File |
 |---|---|---|

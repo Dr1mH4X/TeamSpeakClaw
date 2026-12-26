@@ -80,6 +80,11 @@ const config: Config = {
           label: "文档",
         },
         {
+          to: "/config",
+          label: "配置生成",
+          position: "left",
+        },
+        {
           type: "localeDropdown",
           position: "right",
         },
@@ -103,6 +108,10 @@ const config: Config = {
             {
               label: "快速开始",
               to: "/docs/setup",
+            },
+            {
+              label: "配置生成",
+              to: "/config",
             },
           ],
         },

@@ -7,6 +7,10 @@
     "message": "Docs",
     "description": "Navbar item with label 文档"
   },
+  "item.label.配置生成": {
+    "message": "Config Builder",
+    "description": "Navbar item with label 配置生成"
+  },
   "logo.alt": {
     "message": "TeamSpeakClaw Logo",
     "description": "The alt text of navbar logo"

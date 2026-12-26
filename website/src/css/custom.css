@@ -13,7 +13,15 @@
   --ifm-color-primary-light: #33925d;
   --ifm-color-primary-lighter: #359962;
   --ifm-color-primary-lightest: #3cad6e;
-  --ifm-code-font-size: 95%;
+  --ifm-font-family-base: -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui,
+    sans-serif;
+  --ifm-font-family-monospace: ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, 'Liberation Mono', 'Courier New', monospace;
+  --ifm-code-font-size: 87.5%;
+  --ifm-code-padding-vertical: 0.12em;
+  --ifm-code-padding-horizontal: 0.35em;
+  --ifm-pre-line-height: 1.58;
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
 }
 
@@ -27,4 +35,116 @@
   --ifm-color-primary-lighter: #32d8b4;
   --ifm-color-primary-lightest: #4fddbf;
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
+}
+
+/* Locale-aware font stacks, reading rhythm, and CJK-Latin autospace */
+:root:lang(zh-Hans) {
+  --ifm-font-family-base: -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui,
+    sans-serif;
+  --ifm-line-height-base: 1.72;
+}
+
+:root:lang(en) {
+  --ifm-font-family-base: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    system-ui, sans-serif;
+  --ifm-line-height-base: 1.6;
+}
+
+:root:lang(zh-Hans) body {
+  text-autospace: normal;
+}
+
+/* Keep literal code spans and blocks unaffected by CJK-Latin autospace */
+code,
+pre,
+kbd,
+samp {
+  text-autospace: no-autospace;
+}
+
+/* Keep system fonts on locale dropdown items so mixed-script labels stay isolated */
+.navbar__item.dropdown,
+.dropdown__link {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC',
+    sans-serif;
+}
+
+/* Block code keeps readable 0.875rem / 1.58 independent of inline code scaling */
+pre code,
+.theme-code-block pre code {
+  font-size: 0.875rem;
+  line-height: 1.58;
+}
+
+/* Asymmetric heading rhythm & scale-tuned leading / tracking */
+.markdown {
+  --ifm-h2-vertical-rhythm-top: 2.25;
+  --ifm-h3-vertical-rhythm-top: 1.75;
+  --ifm-heading-vertical-rhythm-top: 1.5;
+  --ifm-heading-vertical-rhythm-bottom: 0.55;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
+}
+
+h1 {
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+
+h2 {
+  line-height: 1.28;
+  letter-spacing: -0.015em;
+}
+
+h3 {
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+h4 {
+  line-height: 1.4;
+}
+
+/* Prose measure cap (tables, code blocks, and admonitions remain full width) */
+:root:lang(zh-Hans) .theme-doc-markdown.markdown > p,
+:root:lang(zh-Hans) .theme-doc-markdown.markdown > ul,
+:root:lang(zh-Hans) .theme-doc-markdown.markdown > ol,
+:root:lang(zh-Hans) .theme-doc-markdown.markdown > blockquote,
+:root:lang(zh-Hans) :where(.markdown) > p,
+:root:lang(zh-Hans) :where(.markdown) > ul,
+:root:lang(zh-Hans) :where(.markdown) > ol,
+:root:lang(zh-Hans) :where(.markdown) > blockquote {
+  max-width: 640px;
+  max-width: 40ic;
+}
+
+:root:lang(en) .theme-doc-markdown.markdown > p,
+:root:lang(en) .theme-doc-markdown.markdown > ul,
+:root:lang(en) .theme-doc-markdown.markdown > ol,
+:root:lang(en) .theme-doc-markdown.markdown > blockquote,
+:root:lang(en) :where(.markdown) > p,
+:root:lang(en) :where(.markdown) > ul,
+:root:lang(en) :where(.markdown) > ol,
+:root:lang(en) :where(.markdown) > blockquote {
+  max-width: 65ch;
+}
+
+/* Paragraph wrapping and tabular numerals */
+.markdown p,
+.markdown li,
+.markdown blockquote {
+  text-wrap: pretty;
+}
+
+table td,
+table th,
+.theme-code-block {
+  font-variant-numeric: tabular-nums;
 }

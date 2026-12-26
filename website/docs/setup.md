@@ -8,7 +8,7 @@ sidebar_position: 1
 
 请前往 [GitHub Releases](https://github.com/Dr1mH4X/TeamSpeakClaw/releases/latest) 页面下载最新版本的 TeamSpeakClaw：
 
-根据您的操作系统选择合适的文件（Windows, Linux, macOS）。
+根据您的操作系统选择合适的文件（Windows、Linux、macOS）。
 
 ## 2. 安装
 
@@ -39,8 +39,8 @@ TeamSpeakClaw 是一个独立的二进制应用程序，无需复杂的安装过
 
 需要放入三个 ONNX 文件：
 
-1. 前端模型 `melspectrogram.onnx` 与 `embedding_model.onnx`：按[模型目录说明](https://github.com/Dr1mH4X/TeamSpeakClaw/blob/main/models/README.md)下载。
-2. 唤醒词分类器：从 [openWakeWord 社区模型库](https://openwakeword.com/library)下载一个模型（选 ONNX 导出），并把 `[headless.wakeword]` 的 `model` 设为该文件名（包含后缀名）。
+1. 前端模型 `melspectrogram.onnx` 与 `embedding_model.onnx`：按 [模型目录说明](https://github.com/Dr1mH4X/TeamSpeakClaw/blob/main/models/README.md) 下载。
+2. 唤醒词分类器：从 [openWakeWord 社区模型库](https://openwakeword.com/library) 下载一个模型（选 ONNX 导出），并把 `[headless.wakeword]` 的 `model` 设为该文件名（包含后缀名）。
 
 语音唤醒需要语音输入：启用 `[headless.stt]` 或将 `[llm]` 的 `omni_model` 设为 `true`。STT 与多模态方案的选择见下一节。启用后模型文件缺失或非法时，程序会在启动时直接退出。
 
@@ -94,7 +94,7 @@ curl -o docker-compose.yml https://raw.githubusercontent.com/Dr1mH4X/TeamSpeakCl
 curl -o docker-compose.yml https://raw.githubusercontent.com/Dr1mH4X/TeamSpeakClaw/main/examples/whisper/docker-compose-cuda.yml
 ```
 
-- 下载 [whisper.cpp GGML 模型](https://huggingface.co/ggerganov/whisper.cpp/tree/main)到 `models/` 目录
+- 下载 [whisper.cpp GGML 模型](https://huggingface.co/ggerganov/whisper.cpp/tree/main) 到 `models/` 目录
 - NVIDIA（CUDA）需在宿主机安装 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
 
 4. 启动服务：
