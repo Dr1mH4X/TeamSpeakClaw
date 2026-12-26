@@ -53,11 +53,11 @@ provider = "parallel"
 
 Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工具只接受 `query`；`numResults` 与 `type` 仅适用于 Exa。免费服务有用量限制，达到限额或网络请求失败时会向模型返回工具错误，不自动切换服务。
 
-在 `config/acl.toml` 中为需要联网查询的用户组授予 `web_search`，然后向机器人发送您的问题。示例 ACL 中管理员的 `*` 已包含此权限，普通用户与访客需显式添加。查询会发送至所选外部搜索服务。
+`web_search` 默认对所有用户开放，无需额外配置 `config/acl.toml` 即可向机器人提问；如需关闭或仅对特定角色开放，可在 `[default].deny_tools` 中加入 `"web_search"` 并在 `[[roles]]` 中按需放行。查询会发送至所选外部搜索服务。
 
 ### 网页抓取
 
-`web_fetch` 抓取指定 HTTP(S) URL 的正文，并把 HTML 转成 Markdown。在 `config/acl.toml` 中为需要该能力的用户组授予 `web_fetch`；示例 ACL 中管理员的 `*` 已包含此权限。抓取只接受公网地址：DNS 答案包含回环、私网、链路本地、保留或转换地址时整次抓取失败；只自动跟随同源重定向，最多 5 跳。
+`web_fetch` 抓取指定 HTTP(S) URL 的正文，并把 HTML 转成 Markdown，默认对所有用户开放（可通过 `[default].deny_tools` 禁用）。抓取只接受公网地址：DNS 答案包含回环、私网、链路本地、保留或转换地址时整次抓取失败；只自动跟随同源重定向，最多 5 跳。
 
 单次抓取最多读取 5 MiB 响应体、解码 100000 字符，模型可见输出最多 20000 字符，超限会追加截断提示。脚本、样式、隐藏节点和嵌入对象在转 Markdown 前移除，无法安全转换的 HTML 会以固定省略标记代替。抓取结果以固定提示开头，标明页面内容是外部不可信数据。
 
@@ -74,9 +74,8 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 | `allowed_chats` | 数组 | `[]` | 允许的会话 ID 白名单（字符串） |
 | `allowed_users` | 数组 | `[]` | 允许的发送者 ID 白名单（字符串） |
 | `trigger_prefixes` | 数组 | `["!claw", "!bot"]` | 群聊触发前缀（私聊、@机器人或回复机器人无需前缀） |
-| `acl_groups` | 数组 | `[]` | 映射到 `acl.toml` 的基础 `server_group_ids` |
-| `trusted_users` | 数组 | `[]` | 受信任发送者 ID 列表 |
-| `trusted_acl_groups` | 数组 | `[]` | `trusted_users` 额外叠加的 `server_group_ids` |
+| `trusted_users` | 数组 | `[]` | 受信任发送者 ID 列表（未命中者自动使用 `[default]` 权限） |
+| `trusted_role` | string | `"admin"` | `trusted_users` 继承的权限角色：`"admin"` 或 `acl.toml` 中已定义的 `[[roles]].name` |
 | `bot_token` | string | `""` | Telegram Bot Token（`telegram` 启用时必填） |
 | `api_base_url` | string | `https://api.telegram.org` | Telegram Bot API 基地址（仅支持 HTTP/HTTPS） |
 | `endpoint` | string | `""` | Satori v1 HTTP 基地址，如 `http://127.0.0.1:5500/v1`（`satori` 启用时必填，自动派生 `ws(s)://.../events`） |
@@ -88,6 +87,7 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 
 - 入站默认 fail-closed：`allowed_chats` 与 `allowed_users` 均为空时拒绝所有外部入站消息；两者均非空时取交集
 - 主动跨平台发送默认关闭（`writable = false`），开启后仅允许向 `allowed_chats` 白名单中的会话发送，防止提示词注入向未授权群外发消息
+- 权限角色解耦：准入用户默认应用 `acl.toml` 的 `[default]` 策略，`trusted_users` 继承 `trusted_role`（默认 `"admin"`，启动期校验角色存在性并拒绝旧版权限字段）
 - 单个或全部 IM 连接器断连重连仅体现在终端状态栏（`IM 2/2` / `IM degraded` / `IM off`），不会中断或重启 TeamSpeak 主会话
 
 ### 外部 MCP 服务器配置
@@ -168,7 +168,7 @@ musicbot_name = "TSBot"
 
 ### 语音回放
 
-配置区段 `[voice_replay]` 控制 TeamSpeak 录音窗回放。默认开启，访问受 `acl.toml` 的 `voice_replay` 权限控制；**修改配置后需重启进程**生效（无热重载）。
+配置区段 `[voice_replay]` 控制 TeamSpeak 录音窗回放。功能开关默认开启，权限默认拒绝（`[admin]` 管理员自动拥有，其他用户须在 `acl.toml` 显式授予 `voice_replay`）；**修改配置后需重启进程**生效（无热重载）。
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -180,7 +180,7 @@ musicbot_name = "TSBot"
 - **缺省** `!replay`：按 `window_secs`（默认 30s）混音回放窗内**已录制到的**说话人（不含机器人自己；音乐机器人见上方 `musicbot_name` 说明）。
 - **空窗**：窗内没有可回放的说话人时提示 empty，不会播放空白音频。
 - 昵称支持 `<@clid|Name>` / `@clid|Name` / `@Name` / 裸昵称。
-- 单人回放比频道混音更敏感，请按组在 `acl.toml` 授予 `voice_replay`。
+- 单人回放比频道混音更敏感，默认仅 `[admin]` 可用；如需向普通成员开放，请按组或角色在 `acl.toml` 授予 `voice_replay`。
 - 无 STT/TTS 仅开本开关时也可录制与回放（只听不说）；语音自然语言触发仍需 STT。
 - 语法与用法见 [usage.md](usage.md)。
 
@@ -212,7 +212,7 @@ enabled = true
 enabled = true
 ```
 
-启用后，任务保存在可执行文件同级 `data/schedules.json`（最多 64 条活跃任务，支持 `once`、`daily`、`weekly`）。提醒到点由后台调度器直接发送文本，不触发 LLM 回合。默认投递至创建来源（TeamSpeak 频道/私聊或原 IM 会话），跨会话显式投递至 IM 需连接器开启 `writable = true` 且目标位于 `allowed_chats`；TeamSpeak 频道提醒可选开启语音 TTS 播报（需开启 `[headless.tts]` 并授予 `schedule:tts` 权限；私聊提醒不支持 TTS 以避免频道公放）。停机或离线超过 10 分钟宽限窗口的一次性任务自动过期，周期任务直接顺延至下一次未来触发时刻，不补发堆积提醒。
+启用后，任务保存在可执行文件同级 `data/schedules.json`（最多 64 条活跃任务，支持 `once`、`daily`、`weekly`）。提醒到点由后台调度器直接发送文本，不触发 LLM 回合。默认投递至创建来源（TeamSpeak 频道/私聊或原 IM 会话），跨会话显式投递至 IM 需连接器开启 `writable = true` 且目标位于 `allowed_chats`；TeamSpeak 频道提醒可选开启语音 TTS 播报（需开启 `[headless.tts]` 并具备 `schedule:tts` 或 `[admin]` 权限；私聊提醒不支持 TTS 以避免频道公放）。停机或离线超过 10 分钟宽限窗口的一次性任务自动过期，周期任务直接顺延至下一次未来触发时刻，不补发堆积提醒。
 
 ### 系统提示词
 
@@ -220,65 +220,80 @@ enabled = true
 
 ## 2. 权限配置 (acl.toml)
 
-文件路径: `config/acl.toml`
+文件路径：`config/acl.toml`（**可选**）
 
-控制哪些用户组可以使用哪些功能。**所有匹配规则的允许技能会合并收集**（非首个匹配），取并集。
+省略该文件时，程序自动启用内置安全默认策略：常规工具默认对所有人开放，`[admin]` 默认匹配 TeamSpeak 服务器组 `"Server Admin"`，且默认不授予任何外部 MCP 权限。若文件存在但包含语法错误、未知字段、旧版配置格式、未知工具名或非法模式，程序在启动期直接报错并输出迁移提示，不静默回退。
 
 **查看完整配置示例**：[acl.toml](https://github.com/Dr1mH4X/TeamSpeakClaw/blob/main/examples/config/acl.toml)
 
-### 服务器组 ID
+### 三段结构与优先级
 
-`server_group_ids` 填 TeamSpeak 服务器组 ID：默认布局是 `6` Server Admin、`7` Normal、`8` Guest，示例即按这三个组划分权限。频道组是另一套编号（「频道管理员」是 `5`），不要和服务器组混用；`protected_group_ids`（默认 `[6, 7, 8]`）列出不允许被未授权用户踢出或封禁的组。
+```toml
+[default]
+deny_tools = []
+extra_tools = []
+
+[admin]
+server_groups = ["Server Admin"]
+channel_groups = []
+uids = []
+extra_tools = []
+
+[[roles]]
+name = "channel_mod"
+server_groups = []
+channel_groups = ["@default_channel_admin"]
+uids = []
+allow_tools = ["poke_client", "kick_client", "move_client", "voice_replay"]
+can_target_admins = false
+```
+
+- `[default]`：`deny_tools` 仅从内置常规工具集合中扣减，**不会**屏蔽 `[admin]` 或 `[[roles]]` 授予的权限；`extra_tools` 用于向所有人额外开放受限工具或 MCP 模式。
+- `[admin]`：命中后自动获得全部内置工具、全部内置子权限（`memory:bind`、`schedule:tts`）、管理员覆盖权限（取消他人定时提醒、跨会话/跨平台 `send_message`）以及管理员目标保护（非管理员无法踢出、封禁或移动 `[admin]` 成员）；**默认不包含 `mcp:*`**，外部 MCP 必须显式授权。
+- `[[roles]]`：自定义角色，通过唯一 ASCII `name`（允许字母、数字、`-`、`_`，不可为 `admin` 或 `default`）标识，可组合 `server_groups`、`channel_groups`、`uids` 授予 `allow_tools`；`can_target_admins` 默认为 `false`，设为 `true` 后才允许对 `[admin]` 成员执行管理操作。
+- 权限合并公式：`(默认常规工具 - [default].deny_tools) ∪ [default].extra_tools ∪ 已匹配的 [admin] / [[roles]]`。
+- 规则匹配语义：单个 `[admin]` 或 `[[roles]]` 中，`uids`、`server_groups`、`channel_groups` 全空时不匹配任何人；命中 `uids` 即直接匹配（独立于组规则）；否则所有非空组条件须同时匹配（留空一侧不限制）。
+
+### 组名解析与自动识别
+
+- `server_groups` 与 `channel_groups` 支持 TeamSpeak **Regular 组名**（忽略大小写，如 `"Server Admin"`）或**正整数 ID**（如 `12` 或 `"12"`），自动忽略 Template 与 Query 组。
+- `channel_groups` 支持内置别名 `@default_channel_admin`，建连后自动解析为服务器默认频道管理员组（不可用于 `server_groups`；未知 `@...` 别名在启动期直接报错）。
+- 同名 Regular 组冲突时按 fail-closed 拒绝匹配，并输出 `error` 日志列出冲突 ID 建议改用数字 ID；组名未匹配任何 Regular 组时输出 `warn` 日志列出服务器可用 Regular 组及 ID。
+- 与 TeamSpeak 完成建连并同步组目录前，所有基于组的规则均为 fail-closed，仅 `uids` 规则可匹配。
 
 ### 可用技能名称
 
-| 技能名 | 说明 |
-|---|---|
-| `poke_client` | 戳一戳用户 |
-| `send_message` | 发送消息（支持 TeamSpeak 与开启 `writable` 的 IM 连接器） |
-| `kick_client` | 踢出用户 |
-| `ban_client` | 封禁用户 |
-| `move_client` | 移动用户到指定频道 |
-| `get_client_info` | 获取用户详细信息 |
-| `music_control` | 音乐控制 |
-| `web_search` | 搜索最新网络信息 |
-| `web_fetch` | 抓取指定公网 HTTP(S) URL 的正文并转为 Markdown |
-| `voice_replay` | 语音窗口回放：可对窗内说话人执行 `!replay [N] [@Name]`；单人回放更敏感 |
-| `mcp_tools` | 外部 MCP 工具目录与按需加载入口（拥有 `*` 或任一 `mcp:<server>:*` / `mcp:<server>:<raw_tool>` 权限时自动暴露） |
-| `memory` | 读写持久化记忆（跨平台身份绑定与修改他人档案需 `memory:bind` 或 `*`） |
-| `schedule` | 创建、查看与取消确定性定时提醒（开启 TeamSpeak 语音 TTS 播报需 `schedule:tts` 或 `*`） |
+常规工具默认对所有人开放（仍受 `settings.toml` 对应功能开关控制），高危管理、高影响子权限与外部 MCP 默认拒绝；启动期静态校验会验证全部配置项，拒绝拼写错误、未知工具名、裸 `*`、裸 `mcp_tools` 与非法 `mcp:` 模式。
 
-### IM 连接器与跨平台行为说明
+| 技能/权限名 | 默认策略 | 说明 |
+|---|---|---|
+| `get_client_info` | 默认开放 | 获取在线用户信息与列表 |
+| `music_control` | 默认开放 | 音乐控制（需配置 `[music_backend]`） |
+| `web_search` | 默认开放 | 搜索最新网络信息 |
+| `web_fetch` | 默认开放 | 抓取指定公网 HTTP(S) URL 正文并转为 Markdown |
+| `send_message` | 默认开放（受限范围） | 非管理员仅限回复当前会话；`[admin]` 可跨会话及向开启 `writable` 的 IM 连接器发送 |
+| `memory` | 默认开放（个人范围） | 读写持久化记忆（需开启 `[memory]`；跨平台绑定与修改他人档案需 `memory:bind`） |
+| `schedule` | 默认开放（文本/本人） | 创建、查看与取消本人文本定时提醒（需开启 `[schedule]`；TTS 需 `schedule:tts`，查看或取消他人提醒需 `[admin]`） |
+| `poke_client` | 默认拒绝 | 戳一戳用户 |
+| `kick_client` | 默认拒绝 | 踢出用户（受 `[admin]` 目标保护约束） |
+| `ban_client` | 默认拒绝 | 封禁用户（受 `[admin]` 目标保护约束） |
+| `move_client` | 默认拒绝 | 移动用户到指定频道（受 `[admin]` 目标保护约束） |
+| `voice_replay` | 默认拒绝 | 语音窗口回放（`!replay [N] [@Name]` 与语音回放工具共用）；单人回放较敏感 |
+| `memory:bind` | 默认拒绝 | 包含 `memory` 基础权限，并允许跨平台绑定身份（`bind_identity`）及修改他人档案（`[admin]` 自动包含） |
+| `schedule:tts` | 默认拒绝 | 包含 `schedule` 基础权限，并允许在开启 `[headless.tts]` 时为 TeamSpeak 频道提醒启用语音播报（`[admin]` 自动包含） |
+| `mcp_tools` | 默认拒绝（仅经 `mcp:` 授权） | 外部 MCP 目录与按需加载入口（不可裸写于 ACL；显式授予 `mcp:*`、`mcp:<server>:*` 或 `mcp:<server>:<raw_tool>` 时自动暴露，`[admin]` **不自动包含**） |
 
-- 未启用任何 `[[im_connectors]]` 实例时，程序仅运行 TeamSpeak 路由，状态栏显示 `IM off`。
-- TeamSpeak 专属工具（`kick_client`、`ban_client`、`move_client`、`voice_replay`）在外部 IM 上下文中显式拒绝执行。
+### IM 连接器权限与跨平台行为
 
-### IM 连接器权限映射（ACL）
+- 未启用任何 `[[im_connectors]]` 实例时，程序仅运行 TeamSpeak 路由，状态栏显示 `IM off`；TeamSpeak 专属工具（`kick_client`、`ban_client`、`move_client`、`voice_replay`）在外部 IM 上下文中显式拒绝执行。
+- 外部 IM 准入用户自动按 `[default]` 规则评估，无需配置 TeamSpeak 组映射；命中 `trusted_users` 的发送者继承 `trusted_role`（默认 `"admin"`，也可填 `acl.toml` 中已定义的 `[[roles]].name`，并在启动期校验其存在性）。
 
-外部 IM 平台不存在 TeamSpeak 的服务器组概念，请在 `settings.toml` 的每个 `[[im_connectors]]` 实例中显式配置组 ID 映射：
+### 外部 MCP 权限隔离
 
-- `acl_groups`：该连接器全部准入用户的基础 `server_group_ids`（例如设 `[8]` 复用 Guest 规则，或自定专用组 ID）
-- `trusted_users` + `trusted_acl_groups`：当发送者 ID 命中 `trusted_users` 时额外叠加的 `server_group_ids`
+外部 MCP 工具默认拒绝所有人（含 `[admin]`），须在 `[admin].extra_tools`、`[[roles]].allow_tools` 或 `[default].extra_tools` 中按以下三种模式显式授予：
 
-所有映射组 ID 与 `acl.toml` 的 `server_group_ids` 规则共用同一并集鉴权逻辑。
-
-### MCP 工具权限粒度（ACL）
-
-外部 MCP 工具默认拒绝，可在 `acl.toml` 的 `allowed_tools` 中按以下三种模式授权：
-
-- `*`：允许全部内置技能与全部已配置 MCP 服务器的工具
+- `mcp:*`：允许全部已配置 MCP 服务器的全部工具
 - `mcp:<server>:*`：允许指定 MCP 服务器的全部工具（本地 MCP 的 `<server>` 为 `settings.toml` 中的 `name`，如 `mcp:filesystem:*`；云端 MCP 由 `url` 域名自动推导，如 `mcp.example.com` 对应 `mcp:mcp_example_com:*`）
 - `mcp:<server>:<raw_tool>`：仅允许指定 MCP 服务器的单个原始工具（`<raw_tool>` 为服务器声明的原始工具名）
 
-只要调用者命中上述任一模式，常驻入口 `mcp_tools` 即自动可见；模型在回合内先列出并按需加载已授权工具，再执行调用，每个阶段均独立复核 ACL。
-
-### 记忆与定时提醒权限粒度（ACL）
-
-持久化记忆与定时提醒工具均默认拒绝，可在 `acl.toml` 的 `allowed_tools` 中按以下粒度授权：
-
-- `memory`：允许检索与查看记忆、更新频道记忆、追加日志笔记以及维护调用者本人的个人档案
-- `memory:bind`：包含 `memory` 全部基础权限，并额外允许跨平台绑定身份（`bind_identity`）及修改他人档案（`*` 自动包含此权限）
-- `schedule`：允许创建、查看与取消定时提醒（普通用户只能查看和取消本人创建的提醒；命中 `can_target_admins = true` 或 `*` 的管理员可查看和取消任意提醒）
-- `schedule:tts`：包含 `schedule` 全部基础权限，并额外允许在开启 `[headless.tts]` 时为 TeamSpeak 频道提醒启用语音播报（`*` 自动包含此权限）
-
-授予 `memory:bind` 或 `schedule:tts` 时，对应的 `memory` 或 `schedule` 工具会自动暴露，无需重复填写基础权限名。
+建议将高权限 MCP 服务器绑定到独立 `[[roles]]` 并使用 `uids` 精确授权，避免仅凭服务器组名扩大暴露面。只要调用者命中上述任一模式，常驻入口 `mcp_tools` 即自动可见；模型在回合内先列出并按需加载已授权工具，再执行调用，每个阶段均独立复核 ACL。

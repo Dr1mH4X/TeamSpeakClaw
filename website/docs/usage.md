@@ -6,7 +6,7 @@ sidebar_position: 4
 
 ## 启动机器人
 
-在配置好 `settings.toml` 和 `acl.toml` 后，直接运行程序：
+在配置好 `settings.toml`（以及可选的 `acl.toml`）后，直接运行程序：
 
 ```bash
 ./teamspeakclaw
@@ -47,7 +47,7 @@ INFO Bot ready. Listening for TeamSpeak + 1 IM connector(s) events.
 4.  **语音回放**（默认开启；如需关闭，在配置里设 `enabled = false`，改配置后**重启**生效）：
 
     **前置**
-    - 在 `acl.toml` 为需要的组授予语音回放权限。
+    - 在 `acl.toml` 为需要的组或角色授予 `voice_replay` 权限（`[admin]` 管理员自动拥有，其他用户默认拒绝）。
     - **有人类在频道说话**之后再回放；窗内无人类语音时不会回放出有效内容。
 
     | 直呼 | 含义 |
@@ -162,8 +162,8 @@ TeamSpeakClaw 支持三种音乐后端：
 
 ### 通讯功能
 
-- **戳一戳**: "戳一下 UserA"
-- **发送消息**: "给 UserA 发私信说你好"
+- **戳一戳**：「戳一下 UserA」
+- **发送消息**：「给 UserA 发私信说你好」（普通用户仅限在当前会话回复，跨会话或跨平台主动发送需 `[admin]` 管理员权限）
 
 ### 信息查询
 
@@ -172,19 +172,19 @@ TeamSpeakClaw 支持三种音乐后端：
 
 ### 持久化记忆
 
-在 `settings.toml` 开启 `[memory]` 并在 `acl.toml` 授予 `memory` 后可用：
+在 `settings.toml` 开启 `[memory]` 后默认对所有人可用（受 `[default].deny_tools` 约束）：
 
 - **记住偏好或事实**：「记住我周五晚上 9 点打团」「记住频道规则：开黑前先检查麦克风」
 - **检索历史记录**：「查一下上次关于服务器迁移的笔记」
-- **跨平台绑定身份**（需 `memory:bind` 或 `*`）：「把我的 TS 账号和 Telegram 账号绑定为同一人」
+- **跨平台绑定身份**（需 `memory:bind` 或 `[admin]` 管理员）：「把我的 TS 账号和 Telegram 账号绑定为同一人」
 
 ### 定时提醒
 
-在 `settings.toml` 开启 `[schedule]` 并在 `acl.toml` 授予 `schedule` 后可用：
+在 `settings.toml` 开启 `[schedule]` 后默认对所有人可用（受 `[default].deny_tools` 约束）：
 
 - **一次性或周期提醒**：「10 分钟后提醒大家开会」「每天晚上 9 点在频道提醒打团」
 - **查看与取消**：「看看现在有哪些定时提醒」「取消刚才那个提醒」
-- **语音播报提醒**（仅 TeamSpeak 频道提醒，需开启 `[headless.tts]` 并授予 `schedule:tts` 或 `*`）：「半小时后语音播报提醒喝水」
+- **语音播报提醒**（仅 TeamSpeak 频道提醒，需开启 `[headless.tts]` 并授予 `schedule:tts` 或 `[admin]` 管理员）：「半小时后语音播报提醒喝水」
 
 ## 常见问题
 
@@ -193,8 +193,8 @@ TeamSpeakClaw 支持三种音乐后端：
     -   检查后台日志是否有报错。
     -   确认 LLM API Key 是否正确且有余额。
 
-- **提示"没有权限"？**
-    -   检查 `acl.toml` 中的配置，确认您的用户组 ID 是否在允许的规则中。
+- **提示「没有权限」？**
+    -   检查 `config/acl.toml`（或内置默认权限），确认所需功能未被 `[default].deny_tools` 禁用，且您的 TeamSpeak 组名/ID 或 UID 已匹配 `[admin]` 或对应 `[[roles]]`（外部 IM 用户请检查 `trusted_users` 与 `trusted_role`）；若日志提示同名组冲突或未匹配，请按日志给出的可用列表改用数字组 ID。
 
 - **音乐功能不工作？**
 -   ts3audiobot 模式：确认 TS3AudioBot 是否在线，且昵称包含 `settings.toml` 中 `musicbot_name` 配置的值（默认 `TS3AudioBot`）。

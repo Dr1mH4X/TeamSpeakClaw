@@ -61,12 +61,13 @@ enum ConnectOutcome {
 /// 一次连接尝试：建立 TeamSpeak 连接并取出主订阅。失败只上报事件，不做重试决策。
 async fn connect_ts(
     config: Arc<AppConfig>,
+    gate: Arc<PermissionGate>,
     shutdown: &CancellationToken,
     ui: &Ui,
 ) -> ConnectOutcome {
     ui.ts_connecting();
     let phase = ui.phase("Server", "connecting");
-    let adapter = match TsAdapter::connect(config, shutdown).await {
+    let adapter = match TsAdapter::connect(config, gate, shutdown).await {
         Ok(Some(adapter)) => adapter,
         Ok(None) => return ConnectOutcome::Shutdown,
         Err(error) => {
@@ -226,7 +227,14 @@ pub async fn run(handles: AdapterHandles) -> Result<()> {
     loop {
         // 连接阶段的失败与运行阶段的结果都汇成 (类别, 失败原因)，
         // 由唯一的决策点完成记账、日志与等待。
-        let (kind, failure) = match connect_ts(context.config.clone(), &shutdown, &ui).await {
+        let (kind, failure) = match connect_ts(
+            context.config.clone(),
+            context.gate.clone(),
+            &shutdown,
+            &ui,
+        )
+        .await
+        {
             ConnectOutcome::Shutdown => return Ok(()),
             ConnectOutcome::Failed { kind, failure } => {
                 if headless::is_permanent_ts_error(&failure) {

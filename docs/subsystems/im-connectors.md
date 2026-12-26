@@ -7,7 +7,7 @@
 - `adapter/im.rs` 定义最小收发契约 `ImConnector`、强类型入站事件 `ImInboundEvent`（所有平台 ID 统一字符串）与 `ConnectorRegistry`，按 `[[im_connectors]]` 配置非阻塞启动全部已启用连接器并汇总实时状态到 `Ui`。
 - `adapter/im/telegram.rs` 通过 `reqwest` 实现 Telegram `getMe` / `getUpdates` Long Polling 与 `sendMessage` UTF-16 分片出站，错误与日志均剥离 `bot_token`。
 - `adapter/im/satori.rs` 实现 Satori v1 WebSocket（`IDENTIFY`/`READY`/心跳/`EVENT`）事件接收与 HTTP `message.create` 出站（兼容 `Satori-Platform`/`Satori-User-ID` 与 `X-Platform`/`X-Self-ID` 头），将 Satori 元素解析为纯文本与自提及标记并在出站时转义 XML 特殊字符。
-- `router/im_router.rs` 为每个连接器运行独立监听任务，执行同步白名单准入、群聊触发判定与前缀剥离，按连接器配置的 `acl_groups` 与 `trusted_users`/`trusted_acl_groups` 映射至 `PermissionGate`。
+- `router/im_router.rs` 为每个连接器运行独立监听任务，执行同步白名单准入、群聊触发判定与前缀剥离，按发送者是否命中 `trusted_users` 构造 `CallerIdentity::Im` 并交由 `PermissionGate` 评估（普通准入用户使用 `[default]`，受信任用户继承 `trusted_role` 指向的 `"admin"` 或 `[[roles]]` 角色）。
 
 ## 关键路径与序列
 
@@ -21,6 +21,7 @@
 - 入站准入与工具出站均遵循 fail-closed：`allowed_chats` 与 `allowed_users` 均为空时拒绝所有入站消息；`ConnectorRegistry::send_outbound` 要求 `writable == true` 且 `chat_id` 显式列在非空 `allowed_chats` 中。
 - 连接器 ID 仅允许 ASCII 字母、数字、`-` 与 `_` 且全表唯一，防止 `im:<connector_id>:<private|group>:<chat_id>` 会话键命名空间碰撞。
 - 凭据字段（Telegram `bot_token`、Satori `token`）在网络错误、HTTP 状态错误与重连告警中一律脱敏替换，不进入日志或返回给模型。
+- 每个连接器的 `trusted_role`（默认 `"admin"`）在启动期经 `AppConfig::validate_with_acl` 校验为 `"admin"` 或已定义的 `[[roles]].name`；`ImConnectorConfig` 启用 `deny_unknown_fields`，遇未知或历史权限字段在启动期立即失败退出。
 - 平台枚举 `ConnectorPlatform` 为闭集（`Telegram | Satori | Feishu`），未实现平台（`Feishu`）在启用时于配置校验期立即失败退出。
 
 ## 相关决策

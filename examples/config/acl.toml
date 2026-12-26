@@ -1,103 +1,71 @@
-# TeamSpeakClaw ACL（访问控制列表）配置
-# 复制此文件到 config/acl.toml 并根据需要修改规则
+# TeamSpeakClaw ACL（访问控制列表）配置（可选文件）
+# 不放置 config/acl.toml 时自动启用内置安全默认策略：
+#   - 常规工具默认对所有人开放（仍受 settings.toml 各功能开关约束）
+#   - 管理/高干扰工具与外部 MCP 默认拒绝
+#   - TeamSpeak 常规服务器组 "Server Admin" 自动获得全部内置工具、管理员覆盖与目标保护（不含 MCP）
+# 需要自定义策略时，复制此文件到 config/acl.toml 并按需修改。
 #
-# 规则匹配逻辑：
-#   1. server_group_ids 和 channel_group_ids 需要「同时匹配」才算匹配
-#   2. 若某一侧数组为空（[]），表示对该侧不做限制，等价于"匹配所有该侧的用户"
-#   3. 当用户同时命中多条规则时，allowed_tools 会从所有匹配规则中合并（取并集）
-#   4. 如果任一匹配规则包含 "*"，则允许所有技能
+# 权限求值公式：
+#   有效权限 = (默认常规工具 - [default].deny_tools)
+#            ∪ [default].extra_tools
+#            ∪ (命中 [admin] 的全部内置工具 + [admin].extra_tools)
+#            ∪ (命中 [[roles]].allow_tools)
+# 说明：[default].deny_tools 仅从默认层扣减，不会覆盖 [admin] 或 [[roles]] 的显式授权。
 #
-# 服务器组 ID（TS3 默认布局，可在客户端右键查看服务器组，或按 sgid 核对）：
-#   - 6: Server Admin  服务器管理员
-#   - 7: Normal        普通用户
-#   - 8: Guest         访客
-# 频道组是另一套编号（「频道管理员」是 5），不要和服务器组混用。
+# 组匹配规则（适用于 [admin] 与 [[roles]]）：
+#   - server_groups / channel_groups 支持正整数 ID（如 6）、数字字符串（"6"）或常规组名（忽略大小写）
+#   - 仅匹配 TeamSpeak Regular（常规）组，自动忽略 Template 与 Query 组；若同名 Regular 组存在多个则 fail-closed
+#   - channel_groups 额外支持内置别名 "@default_channel_admin"（自动解析服务器默认频道管理员组）
+#   - uids 命中即直接匹配（个人覆盖）；否则所有非空组侧均需匹配；三者全空时不匹配任何人
+#   - 建连完成前（组目录未同步）仅 uids 生效，基于组的规则默认 fail-closed
 #
-# 外部 IM 连接器（[[im_connectors]]）权限映射：
-#   - 在 settings.toml 中为每个连接器显式配置 acl_groups（基础组）与 trusted_users / trusted_acl_groups（受信任用户附加组）
-#   - 这些组 ID 直接匹配本文件的 server_group_ids 规则（例如设 acl_groups = [8] 复用 Guest 规则，或自定专用组 ID 如 100）
+# 外部 IM 连接器（settings.toml 中 [[im_connectors]]）：
+#   - 普通准入用户继承 [default] 权限
+#   - 命中 trusted_users 的用户按 trusted_role（默认 "admin"，或下方 [[roles]].name）求值
 #
-# 外部 MCP 工具（[[mcp_servers]]）授权模式：
-#   - 默认拒绝，可在 allowed_tools 中按以下粒度授权：
-#     - "*": 允许全部内置技能与全部已配置 MCP 服务器的工具
-#     - "mcp:<server>:*": 允许指定 MCP 服务器的全部工具（本地 MCP 为 name，如 "mcp:filesystem:*"；云端 MCP 为域名推导名，如 "mcp:mcp_example_com:*"）
-#     - "mcp:<server>:<raw_tool>": 仅允许指定 MCP 服务器的单个原始工具（<raw_tool> 为服务器声明的原始工具名）
-#   - 只要调用者拥有 "*" 或任一 "mcp:<server>:*" / "mcp:<server>:<raw_tool>" 权限，入口技能 mcp_tools 即自动暴露
+# 默认常规工具（对所有人开放）：
+#   - get_client_info: 查询在线用户详细信息
+#   - music_control: 音乐控制
+#   - web_search: 搜索最新网络信息
+#   - web_fetch: 抓取指定公网 HTTP(S) URL 正文
+#   - send_message: 发送消息（非管理员仅限回复当前会话；管理员可跨会话/广播/跨平台外发）
+#   - memory: 读写持久化记忆（仅限本人档案、频道记忆与检索）
+#   - schedule: 创建、查看与取消本人定时提醒（纯文本）
 #
-# 可用技能名称：
-#   - poke_client: 戳一戳用户
-#   - send_message: 发送消息（支持 TeamSpeak 与已开启 writable 的 IM 连接器）
+# 默认受限内置能力（默认拒绝，需由 [admin]、[default].extra_tools 或 [[roles]].allow_tools 授予）：
 #   - kick_client: 踢出用户
 #   - ban_client: 封禁用户
 #   - move_client: 移动用户到指定频道
-#   - get_client_info: 获取用户详细信息
-#   - music_control: 音乐控制
-#   - web_search: 搜索最新网络信息
-#   - web_fetch: 抓取指定公网 HTTP(S) URL 的正文
-#   - voice_replay: 回放最近语音窗口
-#   - mcp_tools: 外部 MCP 工具目录与按需加载入口（拥有 "*" 或任一 mcp:<server>:* / mcp:<server>:<raw_tool> 权限时自动暴露）
-#   - memory: 读写持久化记忆（跨平台身份绑定与修改他人档案需另授 memory:bind 或 "*"）
-#   - memory:bind: 在 memory 基础上允许跨平台身份绑定与修改他人档案
-#   - schedule: 创建、查看与取消确定性定时提醒（到点直接发送，不触发 LLM 回合）
-#   - schedule:tts: 在 schedule 基础上允许创建带 TeamSpeak 语音 TTS 播报的定时提醒
+#   - poke_client: 戳一戳用户
+#   - voice_replay: 回放最近语音窗口（含 !replay 直呼）
+#   - memory:bind: 跨平台身份绑定与修改他人档案
+#   - schedule:tts: 创建带 TeamSpeak 语音 TTS 播报的定时提醒
+#
+# 外部 MCP 工具（严格隔离，[admin] 默认不包含 MCP，必须显式授权；禁止裸写 "*" 或 "mcp_tools"）：
+#   - "mcp:*": 允许全部已启用 MCP 服务器的工具
+#   - "mcp:<server>:*": 允许指定 MCP 服务器的全部工具（如 "mcp:filesystem:*"）
+#   - "mcp:<server>:<raw_tool>": 仅允许指定 MCP 服务器的单个原始工具
+#   - 拥有任意有效 MCP 授权时，入口工具 mcp_tools 自动向模型暴露
 
-# 6 Server Admin：全部技能，并可对受保护组的成员执行踢出/封禁
-[[rules]]
-server_group_ids = [6]
-channel_group_ids = []
-allowed_tools = ["*"]
-can_target_admins = true
+[default]
+deny_tools = []
+extra_tools = []
 
-# 7 Normal：常用技能；不能对受保护组的成员执行踢出/封禁
-[[rules]]
-server_group_ids = [7]
-channel_group_ids = []
-allowed_tools = [
-  "poke_client",
-  "send_message",
-  "get_client_info",
-  "music_control",
-  "voice_replay",
-  "memory",
-  "schedule"
-]
-can_target_admins = false
+[admin]
+server_groups = ["Server Admin"]
+channel_groups = []
+uids = []
+extra_tools = []
 
-# 8 Guest：只保留聊天、查询与点歌
-[[rules]]
-server_group_ids = [8]
-channel_group_ids = []
-allowed_tools = [
-  "send_message",
-  "get_client_info",
-  "music_control"
-]
-can_target_admins = false
-
-# 频道管理员：只看频道组（服务器组留空表示不限制）
-[[rules]]
-server_group_ids = []
-channel_group_ids = [5]
-allowed_tools = [
-  "poke_client",
-  "send_message",
-  "get_client_info",
-  "music_control",
+# 示例角色：频道管理员（自动匹配服务器默认频道管理员组）
+[[roles]]
+name = "channel_admin"
+server_groups = []
+channel_groups = ["@default_channel_admin"]
+uids = []
+allow_tools = [
   "kick_client",
-  "voice_replay",
-  "memory",
-  "schedule",
-  "schedule:tts"
+  "move_client",
+  "schedule:tts",
 ]
 can_target_admins = false
-
-# 默认规则（匹配所有人）：以上规则都没命中时的兜底
-[[rules]]
-server_group_ids = []
-channel_group_ids = []
-allowed_tools = ["music_control"]
-can_target_admins = false
-
-# 受保护的组 ID：can_target_admins = false 的用户不能对这些组的成员执行踢出/封禁等操作
-[acl]
-protected_group_ids = [6, 7, 8]

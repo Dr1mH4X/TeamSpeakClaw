@@ -9,7 +9,7 @@ use crate::config::AppConfig;
 use crate::llm::context::SessionSource;
 use crate::llm::LlmEngine;
 use crate::memory::{MemoryStore, PlatformKey};
-use crate::permission::PermissionGate;
+use crate::permission::{CallerIdentity, PermissionGate};
 use crate::router::{
     ts_caller_admission_uid, ts_caller_session_uid, ReplyPolicy, RouterContext, TurnError,
     TurnInput, TurnPermit, TurnRequest, TurnSession, TurnSink, UnifiedInboundEvent,
@@ -132,11 +132,9 @@ impl EventRouter {
     fn run_voice_replay_direct(
         &self,
         command: crate::tools::voice_replay::DirectReplayCommand,
-        groups: &[u32],
-        channel_group_id: u32,
+        caller: CallerIdentity<'_>,
     ) -> String {
-        if !crate::tools::voice_replay::direct_command_allowed(&self.gate, groups, channel_group_id)
-        {
+        if !crate::tools::voice_replay::direct_command_allowed(&self.gate, caller) {
             return "voice_replay denied by ACL".to_string();
         }
         let Some(runtime) = self.voice_audio.get() else {
@@ -231,7 +229,12 @@ impl EventRouter {
             hot_memory.as_deref(),
         );
 
-        let allowed_tools = self.gate.get_allowed_tools(&groups, channel_group_id);
+        let caller_identity = CallerIdentity::TeamSpeak {
+            uid: &session_uid,
+            server_groups: &groups,
+            channel_group_id,
+        };
+        let allowed_tools = self.gate.get_allowed_tools(caller_identity);
 
         // 直呼与工具同一 ACL；bridge 未就绪时由 EventRouter 处理
         if self.config.voice_replay.enabled {
@@ -239,7 +242,7 @@ impl EventRouter {
                 msg_content,
                 &self.config.voice_replay.direct_commands,
             ) {
-                let ack = self.run_voice_replay_direct(command, &groups, channel_group_id);
+                let ack = self.run_voice_replay_direct(command, caller_identity);
                 if let Err(error) = self
                     .adapter
                     .send_text_message(reply_mode, reply_target, &ack)

@@ -38,14 +38,14 @@ TeamSpeakClaw 是一个基于 LLM (大语言模型) 的 TeamSpeak 智能助手�
 ## 功能特性
 
 - **🧠 自然语言交互**：告别繁琐的指令手册。直接说"播放周杰伦的歌"或"把那个刚进频道的人踢出去"。
-- **🛡️ 细粒度权限控制**：内置强大的权限系统。您可以为不同的 TeamSpeak 服务器组/用户组配置特定的技能权限。
+- **🛡️ 分层权限控制**：常用安全功能开箱即用，管理操作与外部 MCP 默认受限；同样支持按精细授权，无需手动编写 `acl.toml` 即可安全运行。
 - **🔌 灵活的技能系统**：
     - **音乐控制**：支持三种外部音乐机器人后端：[TS3AudioBot](https://github.com/ZHANGTIANYAO1/TS3AudioBot-NetEaseCloudmusic-plugin)、[TSMusicBot](https://github.com/ZHANGTIANYAO1/teamspeak-music-bot)、[NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot)。
     - **服务器管理**：支持踢出 (Kick)、戳一戳 (Poke)、移动用户等操作。
     - **信息查询**：获取在线用户列表/信息、服务器状态等。
     - **语音回放**：回放120秒内指定说话人/所有频道内成员的语音。
     - **etc.**
-- **📱 多平台 IM 连接器**：内置 Telegram Long Polling 与 Satori v1 协议桥（兼容 QQ/微信/Discord 等），支持故障隔离、显式 ACL 映射与 fail-closed 出站门控
+- **📱 多平台 IM 连接器**：内置 Telegram Long Polling 与 Satori v1 协议桥（兼容 QQ/微信/Discord 等）。
 - **🤖 广泛的模型支持**：兼容 OpenAI 接口格式，轻松接入 DeepSeek、Xiaomi Mimo 等多种大模型。
 
 ## 文档

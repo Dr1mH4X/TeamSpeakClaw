@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{config_dir, AppConfig};
+use crate::permission::{PermissionGate, TsGroupCatalog};
 
 /// 身份升级最大安全等级
 const IDENTITY_MAX_LEVEL: i32 = 29;
@@ -325,10 +326,86 @@ fn resolve_target_channel(
     None
 }
 
+async fn sync_ts_group_catalog(
+    client: &tsclient_rs::Client,
+    session: u64,
+    gate: &PermissionGate,
+) -> Result<()> {
+    if client.session() != session {
+        return Ok(());
+    }
+
+    let mut server_groups = client.server_groups();
+    if server_groups.is_empty() {
+        match tsclient_rs::list_server_groups(client).await {
+            Ok(listed) => server_groups = listed,
+            Err(e) => {
+                if client.session() != session {
+                    return Ok(());
+                }
+                if is_connection_fatal_error(&e) {
+                    return Err(check_ts_error(e, "list_server_groups"));
+                }
+                warn!(
+                    session,
+                    code = ?e.server_error_code(),
+                    error = %e,
+                    "list_server_groups failed; server group name resolution unavailable for this session"
+                );
+            }
+        }
+    }
+
+    if client.session() != session {
+        return Ok(());
+    }
+
+    let mut channel_groups = client.channel_groups();
+    if channel_groups.is_empty() {
+        match tsclient_rs::list_channel_groups(client).await {
+            Ok(listed) => channel_groups = listed,
+            Err(e) => {
+                if client.session() != session {
+                    return Ok(());
+                }
+                if is_connection_fatal_error(&e) {
+                    return Err(check_ts_error(e, "list_channel_groups"));
+                }
+                warn!(
+                    session,
+                    code = ?e.server_error_code(),
+                    error = %e,
+                    "list_channel_groups failed; channel group name resolution unavailable for this session"
+                );
+            }
+        }
+    }
+
+    if client.session() != session || client.status() != tsclient_rs::ClientStatus::Connected {
+        return Ok(());
+    }
+
+    let default_channel_admin_group_id = client
+        .server_info()
+        .as_ref()
+        .and_then(|info| info.get_raw("virtualserver_default_channel_admin_group"))
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|&id| id > 0);
+
+    let catalog = TsGroupCatalog::from_ts_groups(
+        &server_groups,
+        &channel_groups,
+        default_channel_admin_group_id,
+    );
+    gate.sync_ts_groups_for_session(session, catalog);
+    Ok(())
+}
+
 async fn execute_session_setup(
     client: &tsclient_rs::Client,
     session: u64,
     config: &AppConfig,
+    gate: &PermissionGate,
     all_channels_subscribed: &AtomicBool,
 ) -> Result<()> {
     if client.session() != session {
@@ -367,7 +444,14 @@ async fn execute_session_setup(
         return Ok(());
     }
 
-    // ② 按语音功能配置（STT/TTS/omni/回放）强类型同步静音与硬件状态
+    // ② 同步当前会话的服务器组、频道组与默认频道管理员组至 PermissionGate
+    sync_ts_group_catalog(client, session, gate).await?;
+
+    if client.session() != session {
+        return Ok(());
+    }
+
+    // ③ 按语音功能配置（STT/TTS/omni/回放）强类型同步静音与硬件状态
     {
         let flags = super::voice_mute_flags(config);
         let props = tsclient_rs::ClientUpdateProperties {
@@ -392,7 +476,7 @@ async fn execute_session_setup(
         return Ok(());
     }
 
-    // ③ 若配置了默认频道且当前不在目标频道，基于 ViewStore 频道列表解析目标并使用明文密码移动（tsclient-rs 内部统一哈希）
+    // ④ 若配置了默认频道且当前不在目标频道，基于 ViewStore 频道列表解析目标并使用明文密码移动（tsclient-rs 内部统一哈希）
     let current_cid = client.self_client().map_or(0, |me| me.channel_id);
     let channels = client.channels();
     if let Some(cid_u64) =
@@ -414,10 +498,11 @@ async fn execute_session_setup(
     Ok(())
 }
 
-/// 幂等恢复指定会话的订阅、静音/硬件状态与默认频道（供首次建连与 SDK 原地重连共用）。
+/// 幂等恢复指定会话的订阅、ACL 组目录、静音/硬件状态与默认频道（供首次建连与 SDK 原地重连共用）。
 async fn apply_session_setup(
     client: &tsclient_rs::Client,
     config: &AppConfig,
+    gate: &PermissionGate,
     all_channels_subscribed: &AtomicBool,
     last_setup_session: &AtomicU64,
 ) -> Result<()> {
@@ -425,7 +510,8 @@ async fn apply_session_setup(
     if !claim_session_setup(last_setup_session, session) {
         return Ok(());
     }
-    let result = execute_session_setup(client, session, config, all_channels_subscribed).await;
+    let result =
+        execute_session_setup(client, session, config, gate, all_channels_subscribed).await;
     if result.is_err() {
         release_failed_session_setup(last_setup_session, session);
     }
@@ -435,6 +521,7 @@ async fn apply_session_setup(
 fn maybe_spawn_session_setup(
     client: Arc<tsclient_rs::Client>,
     config: Arc<AppConfig>,
+    gate: Arc<PermissionGate>,
     all_channels_subscribed: Arc<AtomicBool>,
     last_setup_session: Arc<AtomicU64>,
 ) {
@@ -451,7 +538,8 @@ fn maybe_spawn_session_setup(
                 "TeamSpeak reconnected; restoring session state"
             );
             if let Err(error) =
-                execute_session_setup(&client, session, &config, &all_channels_subscribed).await
+                execute_session_setup(&client, session, &config, &gate, &all_channels_subscribed)
+                    .await
             {
                 release_failed_session_setup(&setup_session, session);
                 warn!(
@@ -505,18 +593,28 @@ fn handle_kicked_event(ev: &tsclient_rs::KickedEvent) {
     }
 }
 
+struct EventHandlerHandles {
+    tx: broadcast::Sender<TsEvent>,
+    disconnect_tx: watch::Sender<bool>,
+    closing: Arc<AtomicBool>,
+    all_channels_subscribed: Arc<AtomicBool>,
+    last_setup_session: Arc<AtomicU64>,
+    gate: Arc<PermissionGate>,
+    terminal_disconnect_error: Arc<Mutex<Option<tsclient_rs::Error>>>,
+}
+
 fn handle_disconnected_event(
     ev: &tsclient_rs::DisconnectedEvent,
-    closing: &AtomicBool,
-    all_channels_subscribed: &AtomicBool,
-    terminal_error: &Mutex<Option<tsclient_rs::Error>>,
-    tx: &broadcast::Sender<TsEvent>,
-    disconnect_tx: &watch::Sender<bool>,
+    session: u64,
+    handles: &EventHandlerHandles,
 ) {
-    all_channels_subscribed.store(false, Ordering::Release);
+    handles
+        .all_channels_subscribed
+        .store(false, Ordering::Release);
+    handles.gate.clear_ts_groups_for_session(session);
 
     if ev.will_reconnect {
-        if !closing.load(Ordering::Acquire) {
+        if !handles.closing.load(Ordering::Acquire) {
             match ev.error.as_ref() {
                 Some(reason) => {
                     warn!(
@@ -537,8 +635,8 @@ fn handle_disconnected_event(
     }
 
     // 本进程主动关闭（正常退出或握手失败后的清理）不算掉线，不报警。
-    if !closing.load(Ordering::Acquire) {
-        if let Ok(mut guard) = terminal_error.lock() {
+    if !handles.closing.load(Ordering::Acquire) {
+        if let Ok(mut guard) = handles.terminal_disconnect_error.lock() {
             *guard = ev.error.clone();
         }
         match ev.error.as_ref() {
@@ -568,8 +666,8 @@ fn handle_disconnected_event(
             }
         }
     }
-    let _ = tx.send(TsEvent::Disconnected);
-    disconnect_tx.send_replace(true);
+    let _ = handles.tx.send(TsEvent::Disconnected);
+    handles.disconnect_tx.send_replace(true);
 }
 
 fn checked_client_id(clid: u32) -> Result<i32> {
@@ -661,33 +759,37 @@ fn parse_client_server_groups(
         .map(Some)
 }
 
-fn target_server_groups_from_view(client: &tsclient_rs::ClientInfo) -> Option<Vec<u32>> {
-    client
-        .server_groups
-        .as_deref()
-        .map(|groups| convert_server_groups(Some(groups)))
+fn target_auth_from_view(client: &tsclient_rs::ClientInfo) -> Option<Result<CallerAuthSnapshot>> {
+    caller_auth_from_view(client, "")
 }
 
-fn target_server_groups_from_clientinfo(
+fn target_auth_from_clientinfo(
     info: &std::collections::HashMap<String, String>,
-) -> Result<Vec<u32>> {
-    parse_client_server_groups(info)?
-        .ok_or_else(|| anyhow!("clientinfo missing client_servergroups"))
+) -> Result<CallerAuthSnapshot> {
+    let uid = parse_client_uid(info)?;
+    let server_groups = parse_client_server_groups(info)?
+        .ok_or_else(|| anyhow!("clientinfo missing client_servergroups"))?;
+    let channel_group_id = parse_client_channel_group_id(info)?;
+    Ok(CallerAuthSnapshot {
+        uid,
+        server_groups,
+        channel_group_id,
+    })
 }
 
-async fn resolve_target_server_groups_with<F, Fut>(
+async fn resolve_target_auth_with<F, Fut>(
     cached: Option<&tsclient_rs::ClientInfo>,
     fetch_client_info: F,
-) -> Result<Vec<u32>>
+) -> Result<CallerAuthSnapshot>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<std::collections::HashMap<String, String>>>,
 {
-    if let Some(groups) = cached.and_then(target_server_groups_from_view) {
-        return Ok(groups);
+    if let Some(result) = cached.and_then(target_auth_from_view) {
+        return result;
     }
     let info = fetch_client_info().await?;
-    target_server_groups_from_clientinfo(&info)
+    target_auth_from_clientinfo(&info)
 }
 
 fn caller_auth_from_clientinfo(
@@ -714,6 +816,7 @@ fn caller_auth_from_clientinfo(
 /// 共享的 `Arc<Client>` 可通过 `get_client()` 给 voice 模块使用。
 pub struct TsAdapter {
     client: Arc<tsclient_rs::Client>,
+    gate: Arc<PermissionGate>,
     event_tx: broadcast::Sender<TsEvent>,
     /// 全服频道订阅是否处于有效状态（跨原地重连共享）；为真且 ViewStore 处于 Live 时走零 IO 快照，否则回退 clientlist RPC。
     all_channels_subscribed: Arc<AtomicBool>,
@@ -757,14 +860,16 @@ async fn shutdown_connecting_client(client: &tsclient_rs::Client, closing: &Atom
 impl TsAdapter {
     pub async fn connect(
         config: Arc<AppConfig>,
+        gate: Arc<PermissionGate>,
         shutdown: &CancellationToken,
     ) -> Result<Option<Arc<Self>>> {
         let identity_file = config_dir().join("identity.json");
-        Self::connect_with_identity_path(config, &identity_file, shutdown).await
+        Self::connect_with_identity_path(config, gate, &identity_file, shutdown).await
     }
 
     async fn connect_with_identity_path(
         config: Arc<AppConfig>,
+        gate: Arc<PermissionGate>,
         identity_file: &std::path::Path,
         shutdown: &CancellationToken,
     ) -> Result<Option<Arc<Self>>> {
@@ -817,11 +922,15 @@ impl TsAdapter {
             super::open_protocol::attach_open_protocol(&client, &config);
             Self::register_event_handlers(
                 &client,
-                event_tx.clone(),
-                disconnect_tx,
-                Arc::clone(&closing),
-                Arc::clone(&all_channels_subscribed),
-                Arc::clone(&terminal_disconnect_error),
+                EventHandlerHandles {
+                    tx: event_tx.clone(),
+                    disconnect_tx,
+                    closing: Arc::clone(&closing),
+                    all_channels_subscribed: Arc::clone(&all_channels_subscribed),
+                    last_setup_session: Arc::clone(&last_setup_session),
+                    gate: Arc::clone(&gate),
+                    terminal_disconnect_error: Arc::clone(&terminal_disconnect_error),
+                },
             );
 
             let connect_attempt = tokio::select! {
@@ -888,6 +997,7 @@ impl TsAdapter {
                         res = apply_session_setup(
                             &client,
                             &config,
+                            &gate,
                             &all_channels_subscribed,
                             &last_setup_session,
                         ) => Some(res),
@@ -912,6 +1022,7 @@ impl TsAdapter {
                     Self::register_view_ready_handler(
                         &client,
                         Arc::clone(&config),
+                        Arc::clone(&gate),
                         Arc::clone(&closing),
                         Arc::clone(&all_channels_subscribed),
                         Arc::clone(&last_setup_session),
@@ -922,6 +1033,7 @@ impl TsAdapter {
                         maybe_spawn_session_setup(
                             Arc::clone(&client),
                             Arc::clone(&config),
+                            Arc::clone(&gate),
                             Arc::clone(&all_channels_subscribed),
                             Arc::clone(&last_setup_session),
                         );
@@ -929,6 +1041,7 @@ impl TsAdapter {
 
                     let adapter = Arc::new(Self {
                         client,
+                        gate,
                         event_tx,
                         all_channels_subscribed,
                         terminal_disconnect_error,
@@ -993,6 +1106,7 @@ impl TsAdapter {
     fn register_view_ready_handler(
         client: &Arc<tsclient_rs::Client>,
         config: Arc<AppConfig>,
+        gate: Arc<PermissionGate>,
         closing: Arc<AtomicBool>,
         all_channels_subscribed: Arc<AtomicBool>,
         last_setup_session: Arc<AtomicU64>,
@@ -1011,22 +1125,16 @@ impl TsAdapter {
             maybe_spawn_session_setup(
                 client,
                 Arc::clone(&config),
+                Arc::clone(&gate),
                 Arc::clone(&all_channels_subscribed),
                 Arc::clone(&last_setup_session),
             );
         }));
     }
 
-    fn register_event_handlers(
-        client: &tsclient_rs::Client,
-        tx: broadcast::Sender<TsEvent>,
-        disconnect_tx: watch::Sender<bool>,
-        closing: Arc<AtomicBool>,
-        all_channels_subscribed: Arc<AtomicBool>,
-        terminal_disconnect_error: Arc<Mutex<Option<tsclient_rs::Error>>>,
-    ) {
+    fn register_event_handlers(client: &tsclient_rs::Client, handles: EventHandlerHandles) {
         {
-            let tx = tx.clone();
+            let tx = handles.tx.clone();
             client.on_text_message(Arc::new(move |event: tsclient_rs::Event| {
                 if let tsclient_rs::Event::TextMessage(ref msg) = event {
                     let target_mode = match msg.target_mode {
@@ -1061,7 +1169,6 @@ impl TsAdapter {
         }
 
         {
-            let tx_dc = tx.clone();
             client.on_kicked(Arc::new(move |event: tsclient_rs::Event| {
                 if let tsclient_rs::Event::Kicked(ref ev) = event {
                     handle_kicked_event(ev);
@@ -1071,11 +1178,8 @@ impl TsAdapter {
                 if let tsclient_rs::Event::Disconnected(ref ev) = event {
                     handle_disconnected_event(
                         ev,
-                        &closing,
-                        &all_channels_subscribed,
-                        &terminal_disconnect_error,
-                        &tx_dc,
-                        &disconnect_tx,
+                        handles.last_setup_session.load(Ordering::Acquire),
+                        &handles,
                     );
                 }
             }));
@@ -1304,12 +1408,12 @@ impl TsAdapter {
         caller_auth_from_clientinfo(&info, clid, expected_uid, event_groups)
     }
 
-    /// 解析管理操作目标的服务器组列表（用于目标保护校验）：
-    /// 优先从本地实时 `ViewStore` 零 IO 读取；快照缺失或 `server_groups` 为 `None` 时回退
-    /// `getClientInfo` RPC，缺少 `"client_servergroups"` 字段时 fail-closed 返回错误。
-    pub(crate) async fn resolve_target_server_groups(&self, clid: u32) -> Result<Vec<u32>> {
+    /// 解析管理操作目标的完整身份快照（UID、服务器组、频道组，用于 `[admin]` 目标保护校验）：
+    /// 优先从本地实时 `ViewStore` 零 IO 读取；任一字段缺失时回退 `getClientInfo` RPC，
+    /// 缺少 UID / 服务器组 / 频道组时均 fail-closed 返回错误。
+    pub(crate) async fn resolve_target_auth(&self, clid: u32) -> Result<CallerAuthSnapshot> {
         let cached = self.cached_client(clid);
-        resolve_target_server_groups_with(cached.as_ref(), || self.get_client_info(clid)).await
+        resolve_target_auth_with(cached.as_ref(), || self.get_client_info(clid)).await
     }
 
     /// 一次 clientinfo 同时取频道组与 UID：调用者的身份与频道组必须来自同一份快照，
@@ -1324,6 +1428,7 @@ impl TsAdapter {
 
     pub async fn quit(&self) -> Result<()> {
         self.closing.store(true, Ordering::Release);
+        self.gate.clear_ts_groups_for_session(self.client.session());
         self.client
             .disconnect()
             .await
@@ -1336,6 +1441,7 @@ impl TsAdapter {
         let (_disconnect_tx, disconnect_rx) = watch::channel(false);
         Arc::new(Self {
             client,
+            gate: Arc::new(PermissionGate::new(crate::config::AclConfig::default())),
             event_tx,
             all_channels_subscribed: Arc::new(AtomicBool::new(false)),
             terminal_disconnect_error: Arc::new(Mutex::new(None)),
@@ -1395,11 +1501,13 @@ mod tests {
         format_client_summary, handle_disconnected_event, handle_kicked_event,
         is_connection_fatal_error, is_insufficient_permissions_error, is_permanent_ts_error,
         next_identity_level, parse_client_channel_group_id, parse_client_server_groups,
-        parse_client_uid, release_failed_session_setup, resolve_target_channel,
-        resolve_target_server_groups_with, should_upgrade_identity, spawn_session_setup_if_needed,
-        target_server_groups_from_clientinfo, target_server_groups_from_view, test_client_info,
-        write_identity_file, CallerAuthSnapshot, TsEvent,
+        parse_client_uid, release_failed_session_setup, resolve_target_auth_with,
+        resolve_target_channel, should_upgrade_identity, spawn_session_setup_if_needed,
+        target_auth_from_clientinfo, target_auth_from_view, test_client_info, write_identity_file,
+        CallerAuthSnapshot, EventHandlerHandles, TsEvent,
     };
+    use crate::config::AclConfig;
+    use crate::permission::{CallerIdentity, PermissionGate, TsGroupCatalog, TsGroupEntry};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1886,27 +1994,54 @@ mod tests {
         let closing = AtomicBool::new(false);
         let all_channels_subscribed = AtomicBool::new(true);
         let terminal_error = Mutex::new(None);
+        let gate = PermissionGate::new(AclConfig::default());
+        let catalog = TsGroupCatalog {
+            server_groups: vec![TsGroupEntry {
+                id: 6,
+                name: "Server Admin".to_string(),
+                group_type: tsclient_rs::GroupType::Regular as i32,
+            }],
+            channel_groups: Vec::new(),
+            default_channel_admin_group_id: None,
+        };
+        let admin_caller = CallerIdentity::TeamSpeak {
+            uid: "admin-uid",
+            server_groups: &[6],
+            channel_group_id: 0,
+        };
+        let handles = EventHandlerHandles {
+            tx,
+            disconnect_tx,
+            closing: Arc::new(closing),
+            all_channels_subscribed: Arc::new(all_channels_subscribed),
+            last_setup_session: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new(gate),
+            terminal_disconnect_error: Arc::new(terminal_error),
+        };
+        handles.gate.sync_ts_groups_for_session(1, catalog.clone());
+        assert!(handles.gate.has_admin_override(admin_caller));
 
-        // will_reconnect == true：重置 all_channels_subscribed，但不广播断线也不置位 disconnect_tx
+        // will_reconnect == true：重置 all_channels_subscribed 并清空组目录，但不广播断线也不置位 disconnect_tx
         let transient = tsclient_rs::DisconnectedEvent {
             error: Some(tsclient_rs::Error::ConnectionTimeout),
             will_reconnect: true,
         };
-        handle_disconnected_event(
-            &transient,
-            &closing,
-            &all_channels_subscribed,
-            &terminal_error,
-            &tx,
-            &disconnect_tx,
-        );
-        assert!(!all_channels_subscribed.load(Ordering::Acquire));
+        handle_disconnected_event(&transient, 1, &handles);
+        assert!(!handles.all_channels_subscribed.load(Ordering::Acquire));
+        assert!(!handles.gate.has_admin_override(admin_caller));
+        // 竞态迟到的 session 1 同步必须被丢弃
+        assert!(!handles.gate.sync_ts_groups_for_session(1, catalog.clone()));
+        assert!(!handles.gate.has_admin_override(admin_caller));
         assert!(!*disconnect_rx.borrow());
         assert!(rx.try_recv().is_err());
-        assert!(terminal_error.lock().unwrap().is_none());
+        assert!(handles.terminal_disconnect_error.lock().unwrap().is_none());
 
-        // will_reconnect == false：重置 all_channels_subscribed、记录终端错误并触发断线信号
-        all_channels_subscribed.store(true, Ordering::Release);
+        // will_reconnect == false：重置 all_channels_subscribed、清空组目录、记录终端错误并触发断线信号
+        handles
+            .all_channels_subscribed
+            .store(true, Ordering::Release);
+        assert!(handles.gate.sync_ts_groups_for_session(2, catalog));
+        assert!(handles.gate.has_admin_override(admin_caller));
         let terminal = tsclient_rs::DisconnectedEvent {
             error: Some(tsclient_rs::Error::Removed(tsclient_rs::RemovedError::new(
                 6,
@@ -1916,19 +2051,13 @@ mod tests {
             ))),
             will_reconnect: false,
         };
-        handle_disconnected_event(
-            &terminal,
-            &closing,
-            &all_channels_subscribed,
-            &terminal_error,
-            &tx,
-            &disconnect_tx,
-        );
-        assert!(!all_channels_subscribed.load(Ordering::Acquire));
+        handle_disconnected_event(&terminal, 2, &handles);
+        assert!(!handles.all_channels_subscribed.load(Ordering::Acquire));
+        assert!(!handles.gate.has_admin_override(admin_caller));
         assert!(*disconnect_rx.borrow());
         assert!(matches!(rx.try_recv(), Ok(TsEvent::Disconnected)));
         assert!(matches!(
-            *terminal_error.lock().unwrap(),
+            *handles.terminal_disconnect_error.lock().unwrap(),
             Some(tsclient_rs::Error::Removed(_))
         ));
     }
@@ -2078,67 +2207,119 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn target_server_groups_uses_view_snapshot_or_falls_back_fail_closed() {
-        // 1. 快照含 Some(groups)：零 IO 直接命中，不触发 RPC 回退
-        let cached_with_groups = tsclient_rs::ClientInfo {
+    async fn target_auth_uses_view_snapshot_or_falls_back_fail_closed() {
+        // 1. 快照含完整 uid + server_groups + channel_group_id：零 IO 直接命中，不触发 RPC 回退
+        let cached_complete = tsclient_rs::ClientInfo {
             server_groups: Some(vec![6, 9]),
+            channel_group_id: Some(5),
             ..test_client_info(7, "Admin", Some("admin-uid"), 1)
         };
         let fallback_called = AtomicBool::new(false);
-        let groups = resolve_target_server_groups_with(Some(&cached_with_groups), || async {
+        let auth = resolve_target_auth_with(Some(&cached_complete), || async {
             fallback_called.store(true, Ordering::SeqCst);
             Ok(HashMap::new())
         })
         .await
         .unwrap();
-        assert_eq!(groups, vec![6, 9]);
+        assert_eq!(
+            auth,
+            CallerAuthSnapshot {
+                uid: "admin-uid".to_string(),
+                server_groups: vec![6, 9],
+                channel_group_id: 5,
+            }
+        );
         assert!(!fallback_called.load(Ordering::SeqCst));
 
-        // 2. 快照为 server_groups: None：必须触发 RPC 回退解析 client_servergroups
-        let cached_without_groups = tsclient_rs::ClientInfo {
+        // 2. 快照缺少 channel_group_id 或 server_groups：触发 RPC 回退解析全部三项
+        let cached_incomplete = tsclient_rs::ClientInfo {
             server_groups: None,
+            channel_group_id: Some(5),
             ..test_client_info(7, "Admin", Some("admin-uid"), 1)
         };
         let fallback_called = AtomicBool::new(false);
-        let groups = resolve_target_server_groups_with(Some(&cached_without_groups), || async {
+        let auth = resolve_target_auth_with(Some(&cached_incomplete), || async {
             fallback_called.store(true, Ordering::SeqCst);
-            Ok(HashMap::from([(
-                "client_servergroups".to_string(),
-                "6, 12".to_string(),
-            )]))
+            Ok(HashMap::from([
+                (
+                    "client_unique_identifier".to_string(),
+                    "admin-uid".to_string(),
+                ),
+                ("client_servergroups".to_string(), "6, 12".to_string()),
+                ("client_channel_group_id".to_string(), "5".to_string()),
+            ]))
         })
         .await
         .unwrap();
         assert!(fallback_called.load(Ordering::SeqCst));
-        assert_eq!(groups, vec![6, 12]);
+        assert_eq!(
+            auth,
+            CallerAuthSnapshot {
+                uid: "admin-uid".to_string(),
+                server_groups: vec![6, 12],
+                channel_group_id: 5,
+            }
+        );
 
         // 3. clientinfo 中空串 "" 合法解析为空 Vec
-        let empty = HashMap::from([("client_servergroups".to_string(), String::new())]);
+        let empty_groups = HashMap::from([
+            (
+                "client_unique_identifier".to_string(),
+                "guest-uid".to_string(),
+            ),
+            ("client_servergroups".to_string(), String::new()),
+            ("client_channel_group_id".to_string(), "8".to_string()),
+        ]);
         assert_eq!(
-            target_server_groups_from_clientinfo(&empty).unwrap(),
-            Vec::<u32>::new()
+            target_auth_from_clientinfo(&empty_groups).unwrap(),
+            CallerAuthSnapshot {
+                uid: "guest-uid".to_string(),
+                server_groups: Vec::new(),
+                channel_group_id: 8,
+            }
         );
-        assert_eq!(parse_client_server_groups(&empty).unwrap(), Some(vec![]));
+        assert_eq!(
+            parse_client_server_groups(&empty_groups).unwrap(),
+            Some(vec![])
+        );
 
-        // 4. clientinfo 缺失 "client_servergroups" 键时 fail-closed 返回 Err 拒绝放行
-        assert!(target_server_groups_from_view(&cached_without_groups).is_none());
-        let missing_err =
-            resolve_target_server_groups_with(Some(&cached_without_groups), || async {
-                Ok(HashMap::from([(
+        // 4. clientinfo 缺失任一字段（uid / client_servergroups / client_channel_group_id）时 fail-closed 返回 Err
+        assert!(target_auth_from_view(&cached_incomplete).is_none());
+        let missing_sg = resolve_target_auth_with(Some(&cached_incomplete), || async {
+            Ok(HashMap::from([
+                (
                     "client_unique_identifier".to_string(),
                     "admin-uid".to_string(),
-                )]))
-            })
-            .await
-            .unwrap_err();
-        assert!(missing_err.to_string().contains("client_servergroups"));
-
-        // 5. 本地快照缺失且 RPC 报错时按原错误返回
-        let rpc_err = resolve_target_server_groups_with(None, || async {
-            Err(anyhow::anyhow!("invalid clientID"))
+                ),
+                ("client_channel_group_id".to_string(), "5".to_string()),
+            ]))
         })
         .await
         .unwrap_err();
+        assert!(missing_sg.to_string().contains("client_servergroups"));
+
+        let missing_uid = target_auth_from_clientinfo(&HashMap::from([
+            ("client_servergroups".to_string(), "6".to_string()),
+            ("client_channel_group_id".to_string(), "5".to_string()),
+        ]))
+        .unwrap_err();
+        assert!(missing_uid.to_string().contains("client_unique_identifier"));
+
+        let missing_cg = target_auth_from_clientinfo(&HashMap::from([
+            (
+                "client_unique_identifier".to_string(),
+                "admin-uid".to_string(),
+            ),
+            ("client_servergroups".to_string(), "6".to_string()),
+        ]))
+        .unwrap_err();
+        assert!(missing_cg.to_string().contains("client_channel_group_id"));
+
+        // 5. 本地快照缺失且 RPC 报错时按原错误返回
+        let rpc_err =
+            resolve_target_auth_with(None, || async { Err(anyhow::anyhow!("invalid clientID")) })
+                .await
+                .unwrap_err();
         assert!(rpc_err.to_string().contains("invalid clientID"));
     }
 
@@ -2201,6 +2382,7 @@ mod tests {
 
         let result = super::TsAdapter::connect(
             std::sync::Arc::new(crate::config::AppConfig::default()),
+            Arc::new(PermissionGate::new(AclConfig::default())),
             &shutdown,
         )
         .await
@@ -2220,13 +2402,19 @@ mod tests {
         config.headless.server_address = "127.0.0.1".to_string();
         config.headless.server_port = port;
         let config = std::sync::Arc::new(config);
+        let gate = Arc::new(PermissionGate::new(AclConfig::default()));
 
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let identity_for_task = identity_file.clone();
         let handle = tokio::spawn(async move {
-            super::TsAdapter::connect_with_identity_path(config, &identity_for_task, &task_shutdown)
-                .await
+            super::TsAdapter::connect_with_identity_path(
+                config,
+                gate,
+                &identity_for_task,
+                &task_shutdown,
+            )
+            .await
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

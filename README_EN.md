@@ -36,14 +36,14 @@ It connects to your TeamSpeak server via a headless client, allowing users to in
 ## Features
 
 - **🧠 Natural Language Interaction**: No more memorizing complicated commands. Just say "play Jay Chou's song" or "kick that guy who just joined the channel".
-- **🛡️ Fine-grained Permission Control**: Built-in powerful permission system. Configure specific skill permissions for different TeamSpeak server groups/user groups.
+- **🛡️ Layered Permission Control**: Everyday tools work out of the box while moderation and external MCP tools stay restricted by default; grant access by TeamSpeak server/channel group name (including the default channel admin alias) or UID, with safe built-in defaults even without an `acl.toml`.
 - **🔌 Flexible Skill System**:
   - **Music Control**: Supports three external music bot backends: [TS3AudioBot](https://github.com/ZHANGTIANYAO1/TS3AudioBot-NetEaseCloudmusic-plugin), [TSMusicBot](https://github.com/ZHANGTIANYAO1/teamspeak-music-bot) or [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot).
   - **Server Administration**: Support for kick, poke, move user, etc.
   - **Information Query**: Get online user list/info, server status, etc.
   - **Voice Replay**: Replay the voice of a specified speaker or all channel members within the last 120 seconds.
   - **etc.**
-- **📱 Multi-Platform IM Connectors**: Built-in Telegram Long Polling and Satori v1 protocol bridge (compatible with QQ, WeChat, Discord, etc.) with fault isolation, explicit ACL mapping, and fail-closed outbound gating
+- **📱 Multi-Platform IM Connectors**: Built-in Telegram Long Polling and Satori v1 protocol bridge (compatible with QQ, WeChat, Discord, etc.) with fault isolation, role-based `trusted_role` permissions, and fail-closed outbound gating
 - **🤖 Broad Model Support**: Compatible with OpenAI API format, easily integrates with DeepSeek, Xiaomi Mimo, and various other LLMs.
 
 ## Documentation

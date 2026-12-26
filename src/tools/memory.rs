@@ -120,9 +120,7 @@ impl Tool for MemoryTool {
 
         let action = required_non_empty_str(obj, "action")?;
         let caller_key = caller_platform_key(ctx);
-        let allowed = ctx
-            .gate
-            .get_allowed_tools(&ctx.caller_groups, ctx.caller_channel_group_id);
+        let allowed = ctx.gate.get_allowed_tools(ctx.caller_identity());
         let can_bind = can_bind_memory_identity(&allowed);
 
         match action {
@@ -411,10 +409,10 @@ fn bounded_search_response(output: &MemorySearchOutput) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::acl::{AclRule, AclSettings};
+    use crate::config::acl::{AclRoleConfig, GroupMatcher};
     use crate::config::{AclConfig, AppConfig, ChatKind, ConnectorPlatform};
     use crate::memory::{CHANNEL_MEMORY_MAX_CHARS, NOTE_ENTRY_MAX_CHARS};
-    use crate::permission::PermissionGate;
+    use crate::permission::{PermissionGate, TsGroupCatalog, TsGroupEntry};
     use crate::tools::ImCallerOrigin;
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -434,15 +432,26 @@ mod tests {
     }
 
     fn gate_with_tools(tools: &[&str]) -> Arc<PermissionGate> {
-        Arc::new(PermissionGate::new(AclConfig {
-            rules: vec![AclRule {
-                server_group_ids: vec![7],
-                channel_group_ids: vec![],
-                allowed_tools: tools.iter().map(|s| (*s).to_string()).collect(),
-                can_target_admins: false,
+        let mut cfg = AclConfig::default();
+        cfg.roles.push(AclRoleConfig {
+            name: "tester".to_string(),
+            server_groups: vec![GroupMatcher::Id(7)],
+            channel_groups: Vec::new(),
+            uids: Vec::new(),
+            allow_tools: tools.iter().map(|s| (*s).to_string()).collect(),
+            can_target_admins: false,
+        });
+        let gate = PermissionGate::new(cfg);
+        gate.sync_ts_groups(TsGroupCatalog {
+            server_groups: vec![TsGroupEntry {
+                id: 7,
+                name: "Normal".to_string(),
+                group_type: tsclient_rs::GroupType::Regular as i32,
             }],
-            acl: AclSettings::default(),
-        }))
+            channel_groups: Vec::new(),
+            default_channel_admin_group_id: None,
+        });
+        Arc::new(gate)
     }
 
     fn ts_ctx(uid: &str, name: &str, tools: &[&str]) -> UnifiedExecutionContext {
@@ -455,6 +464,7 @@ mod tests {
             caller_name: name.to_string(),
             caller_groups: vec![7],
             caller_channel_group_id: 0,
+            caller_im_role: None,
             reply_target_mode: 2,
             im_origin: None,
             gate: gate_with_tools(tools),
@@ -475,8 +485,9 @@ mod tests {
             caller_id: 0,
             caller_uid: String::new(),
             caller_name: name.to_string(),
-            caller_groups: vec![7],
+            caller_groups: vec![],
             caller_channel_group_id: 0,
+            caller_im_role: Some("tester".to_string()),
             reply_target_mode: 0,
             im_origin: Some(ImCallerOrigin {
                 connector_id: connector_id.to_string(),

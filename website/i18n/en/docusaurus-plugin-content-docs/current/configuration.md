@@ -53,11 +53,11 @@ provider = "parallel"
 
 Anonymous Parallel search uses Fast mode with server-managed search settings, so the tool accepts only `query`; `numResults` and `type` apply only to Exa. The free service has usage limits. Quota and network failures return a tool error to the model without switching providers automatically.
 
-Grant `web_search` to the relevant user groups in `config/acl.toml`, then ask the bot your question. In the example ACL, administrators already have this permission through `*`; normal users and guests need it added explicitly. Queries are sent to the selected external search service.
+`web_search` is open to all users by default without extra `config/acl.toml` setup; to disable it or restrict it to specific roles, add `"web_search"` to `[default].deny_tools` and grant it selectively in `[[roles]]`. Queries are sent to the selected external search service.
 
 ### Web Fetch
 
-`web_fetch` retrieves the body of a specific HTTP(S) URL and converts HTML to Markdown. Grant `web_fetch` to the relevant user groups in `config/acl.toml`; administrators already have it through `*` in the example ACL. Fetching accepts public destinations only: if any DNS answer is loopback, private, link-local, reserved, or a translation address, the whole fetch fails. Only same-origin redirects are followed automatically, up to five hops.
+`web_fetch` retrieves the body of a specific HTTP(S) URL and converts HTML to Markdown, and is open to all users by default (can be restricted via `[default].deny_tools`). Fetching accepts public destinations only: if any DNS answer is loopback, private, link-local, reserved, or a translation address, the whole fetch fails. Only same-origin redirects are followed automatically, up to five hops.
 
 One fetch reads at most 5 MiB of response bytes, decodes at most 100000 characters, and returns at most 20000 model-visible characters; truncation adds a notice. Scripts, styles, hidden nodes, and embedded objects are removed before Markdown conversion; HTML that cannot be converted safely becomes a fixed omission marker. Every result begins with a notice identifying the page content as external, untrusted data.
 
@@ -74,9 +74,8 @@ The `[[im_connectors]]` array connects external chat platforms and supports mult
 | `allowed_chats` | array | `[]` | Allowed chat ID allowlist (strings) |
 | `allowed_users` | array | `[]` | Allowed sender ID allowlist (strings) |
 | `trigger_prefixes` | array | `["!claw", "!bot"]` | Group chat trigger prefixes (DM, @bot mentions, and direct replies require no prefix) |
-| `acl_groups` | array | `[]` | Base `server_group_ids` mapped into `acl.toml` |
-| `trusted_users` | array | `[]` | Trusted sender ID list |
-| `trusted_acl_groups` | array | `[]` | Additional `server_group_ids` granted when sender matches `trusted_users` |
+| `trusted_users` | array | `[]` | Trusted sender ID list (non-listed admitted users automatically use `[default]`) |
+| `trusted_role` | string | `"admin"` | Role inherited by `trusted_users`: `"admin"` or a defined `[[roles]].name` in `acl.toml` |
 | `bot_token` | string | `""` | Telegram Bot Token (required when `telegram` is enabled) |
 | `api_base_url` | string | `https://api.telegram.org` | Telegram Bot API base URL (HTTP/HTTPS only) |
 | `endpoint` | string | `""` | Satori v1 HTTP base URL, e.g. `http://127.0.0.1:5500/v1` (required when `satori` is enabled; derives `ws(s)://.../events`) |
@@ -88,6 +87,7 @@ The `[[im_connectors]]` array connects external chat platforms and supports mult
 
 - Inbound admission is fail-closed: when both `allowed_chats` and `allowed_users` are empty, all external inbound messages are denied; when both are non-empty, both must match
 - Proactive cross-platform sending is off by default (`writable = false`); when enabled, outbound messages are restricted to `allowed_chats` to prevent prompt injection from messaging unauthorized chats
+- Decoupled role permissions: admitted users automatically use `[default]` in `acl.toml`, while `trusted_users` inherit `trusted_role` (defaults to `"admin"`, validated at startup with legacy permission fields rejected)
 - Disconnection or retry of one or all IM connectors is reflected in the terminal status bar (`IM 2/2` / `IM degraded` / `IM off`) and never interrupts or restarts the TeamSpeak session
 
 ### External MCP Server Configuration
@@ -168,7 +168,7 @@ Replies triggered from voice STT follow this mode as well.
 
 ### Voice Replay
 
-The `[voice_replay]` config section controls TeamSpeak recording-window replay. Enabled by default, with access controlled by the `voice_replay` permission in `acl.toml`; **restart the process** after changing config (no hot reload).
+The `[voice_replay]` config section controls TeamSpeak recording-window replay. The feature toggle is enabled by default while access is restricted by default (`[admin]` has it automatically; other users require an explicit `voice_replay` grant in `acl.toml`); **restart the process** after changing config (no hot reload).
 
 | Field | Type | Default | Description |
 |---|---|---|---|
@@ -180,7 +180,7 @@ The `[voice_replay]` config section controls TeamSpeak recording-window replay. 
 - **Default** `!replay`: mix-replay speakers **already recorded** over `window_secs` (default 30s); the bot itself is excluded. Music bots: see `musicbot_name` above.
 - **Empty window**: if nobody is available to replay, the bot says so and does not play blank audio.
 - Nicknames accept `<@clid|Name>` / `@clid|Name` / `@Name` / bare nick.
-- Per-speaker replay is more sensitive than channel mix; grant `voice_replay` by group in `acl.toml`.
+- Per-speaker replay is more sensitive than channel mix and is limited to `[admin]` by default; grant `voice_replay` by group or role in `acl.toml` only when needed.
 - Replay works with only this switch on (listen-only); voice NL trigger still needs STT.
 - Syntax and usage: [usage.md](usage.md).
 
@@ -212,7 +212,7 @@ The `[schedule]` section controls deterministic timed reminders; disabled by def
 enabled = true
 ```
 
-When enabled, tasks are stored in `data/schedules.json` next to the executable (up to 64 active tasks, supporting `once`, `daily`, and `weekly`). Due reminders are delivered directly as text by the background runner without triggering an LLM turn. Delivery defaults to the origin chat (TeamSpeak channel/private message or the originating IM chat), while explicit cross-chat IM delivery requires `writable = true` and a chat ID in `allowed_chats`; TeamSpeak channel reminders may optionally speak via TTS (requires `[headless.tts]` enabled and `schedule:tts` permission; private reminders disallow TTS to avoid broadcasting aloud in the voice channel). One-shot tasks overdue past the 10-minute grace window expire without sending, and recurring tasks advance to the next future occurrence without replaying missed bursts.
+When enabled, tasks are stored in `data/schedules.json` next to the executable (up to 64 active tasks, supporting `once`, `daily`, and `weekly`). Due reminders are delivered directly as text by the background runner without triggering an LLM turn. Delivery defaults to the origin chat (TeamSpeak channel/private message or the originating IM chat), while explicit cross-chat IM delivery requires `writable = true` and a chat ID in `allowed_chats`; TeamSpeak channel reminders may optionally speak via TTS (requires `[headless.tts]` enabled and `schedule:tts` or `[admin]` permission; private reminders disallow TTS to avoid broadcasting aloud in the voice channel). One-shot tasks overdue past the 10-minute grace window expire without sending, and recurring tasks advance to the next future occurrence without replaying missed bursts.
 
 ### System Prompt
 
@@ -220,65 +220,80 @@ The system prompt and TTS style prompt are built into the program and are not ex
 
 ## 2. Permission Configuration (acl.toml)
 
-File path: `config/acl.toml`
+File path: `config/acl.toml` (**optional**)
 
-Controls which user groups can use which features. **All matching rules' allowed skills are collected** (not just the first match), taking the union.
+When omitted, the program applies safe built-in defaults: regular tools are open to everyone, `[admin]` matches the TeamSpeak server group `"Server Admin"`, and no external MCP permissions are granted. If the file exists with syntax errors, unknown fields, a legacy format, unknown tool names, or invalid patterns, startup fails fast with migration guidance instead of falling back silently.
 
 **View full configuration example**: [acl.toml](https://github.com/Dr1mH4X/TeamSpeakClaw/blob/main/examples/config/acl.toml)
 
-### Server Group IDs
+### Three-Section Structure & Precedence
 
-`server_group_ids` holds TeamSpeak server group IDs: the default layout is `6` Server Admin, `7` Normal and `8` Guest, and the example splits permissions along those three groups. Channel groups use a separate numbering ("channel admin" is `5`), so do not mix the two; `protected_group_ids` (default `[6, 7, 8]`) lists the groups whose members cannot be kicked or banned by users without that authority.
+```toml
+[default]
+deny_tools = []
+extra_tools = []
+
+[admin]
+server_groups = ["Server Admin"]
+channel_groups = []
+uids = []
+extra_tools = []
+
+[[roles]]
+name = "channel_mod"
+server_groups = []
+channel_groups = ["@default_channel_admin"]
+uids = []
+allow_tools = ["poke_client", "kick_client", "move_client", "voice_replay"]
+can_target_admins = false
+```
+
+- `[default]`: `deny_tools` subtracts only from the built-in regular tool layer and **never** blocks permissions granted by `[admin]` or `[[roles]]`; `extra_tools` grants additional restricted tools or MCP patterns to everyone.
+- `[admin]`: automatically grants all built-in tools and sub-permissions (`memory:bind`, `schedule:tts`), admin override (cancelling others' reminders and cross-session/cross-platform `send_message`), and target protection (non-admins cannot kick, ban, or move `[admin]` members); does **not** include `mcp:*` by default—external MCP must be granted explicitly.
+- `[[roles]]`: custom roles identified by a unique ASCII `name` (letters, digits, `-`, `_`; cannot be `admin` or `default`) that combine `server_groups`, `channel_groups`, and `uids` to grant `allow_tools`; `can_target_admins` defaults to `false` and must be `true` to moderate `[admin]` members.
+- Precedence formula: `(default regular tools - [default].deny_tools) ∪ [default].extra_tools ∪ matched [admin] / [[roles]]`.
+- Matcher semantics: in `[admin]` or `[[roles]]`, leaving `uids`, `server_groups`, and `channel_groups` all empty matches nobody; matching `uids` grants the rule directly regardless of groups; otherwise every non-empty group list must match (empty lists impose no constraint).
+
+### Group Resolution & Auto-Detection
+
+- `server_groups` and `channel_groups` accept TeamSpeak **Regular group names** (case-insensitive, e.g. `"Server Admin"`) or **positive integer IDs** (e.g. `12` or `"12"`), ignoring Template and Query groups.
+- `channel_groups` supports the built-in alias `@default_channel_admin`, resolved automatically from the server's default channel admin group on connect (rejected in `server_groups`; unknown `@...` aliases fail at startup).
+- Duplicate Regular group names fail closed and emit an `error` log advising numeric IDs; unmatched group names emit a `warn` log listing all available Regular groups and IDs.
+- Before connecting to TeamSpeak and syncing the group catalog, all group-based rules fail closed and only `uids` rules can match.
 
 ### Available Skill Names
 
-| Skill Name | Description |
-|---|---|
-| `poke_client` | Poke a user |
-| `send_message` | Send message (supports TeamSpeak and `writable` IM connectors) |
-| `kick_client` | Kick a user |
-| `ban_client` | Ban a user |
-| `move_client` | Move a user to a specified channel |
-| `get_client_info` | Get detailed user info |
-| `music_control` | Music control |
-| `web_search` | Search the web for current information |
-| `web_fetch` | Fetch the body of a specified public HTTP(S) URL as Markdown |
-| `voice_replay` | Voice window replay via `!replay [N] [@Name]`; per-speaker is more sensitive |
-| `mcp_tools` | External MCP tool catalog and on-demand loader (exposed automatically with `*` or any `mcp:<server>:*` / `mcp:<server>:<raw_tool>` permission) |
-| `memory` | Read and write persistent memory (`memory:bind` or `*` required to bind cross-platform identities or edit another person's profile) |
-| `schedule` | Add, list, and cancel deterministic timed reminders (`schedule:tts` or `*` required for TeamSpeak voice TTS delivery) |
+Regular tools are open to everyone by default (still gated by their feature switches in `settings.toml`), while moderation, high-impact sub-permissions, and external MCP are denied by default. Startup static validation rejects typos, unknown tool names, bare `*`, bare `mcp_tools`, and malformed `mcp:` patterns.
 
-### IM Connector and Cross-platform Behavior Notes
+| Skill / Permission | Default | Description |
+|---|---|---|
+| `get_client_info` | Open by default | Get online user details and list |
+| `music_control` | Open by default | Music control (requires `[music_backend]`) |
+| `web_search` | Open by default | Search the web for current information |
+| `web_fetch` | Open by default | Fetch a public HTTP(S) URL body as Markdown |
+| `send_message` | Open (scoped) | Non-admins are limited to current-session replies; `[admin]` can send cross-session or via `writable` IM connectors |
+| `memory` | Open (personal) | Read and write persistent memory (requires `[memory]`; cross-platform binding and editing others' profiles require `memory:bind`) |
+| `schedule` | Open (personal text) | Add, list, and cancel own text reminders (requires `[schedule]`; TTS requires `schedule:tts`, listing or cancelling others' requires `[admin]`) |
+| `poke_client` | Denied by default | Poke a user |
+| `kick_client` | Denied by default | Kick a user (subject to `[admin]` target protection) |
+| `ban_client` | Denied by default | Ban a user (subject to `[admin]` target protection) |
+| `move_client` | Denied by default | Move a user to a specified channel (subject to `[admin]` target protection) |
+| `voice_replay` | Denied by default | Voice window replay (shared by `!replay [N] [@Name]` and the tool); per-speaker replay is sensitive |
+| `memory:bind` | Denied by default | Includes `memory` plus cross-platform identity binding (`bind_identity`) and editing others' profiles (automatic for `[admin]`) |
+| `schedule:tts` | Denied by default | Includes `schedule` plus TeamSpeak channel voice TTS delivery when `[headless.tts]` is enabled (automatic for `[admin]`) |
+| `mcp_tools` | Denied (via `mcp:` patterns only) | External MCP catalog and on-demand loader (bare `mcp_tools` is invalid in ACL; exposed automatically when granted `mcp:*`, `mcp:<server>:*`, or `mcp:<server>:<raw_tool>`, **not** included in `[admin]`) |
 
-- When no `[[im_connectors]]` instances are enabled, the program runs TeamSpeak routing only and displays `IM off`.
-- TeamSpeak-only tools (`kick_client`, `ban_client`, `move_client`, `voice_replay`) explicitly return an unsupported error in external IM contexts.
+### IM Connector Permissions & Cross-Platform Behavior
 
-### IM Connector Permission Mapping (ACL)
+- When no `[[im_connectors]]` instances are enabled, the program runs TeamSpeak routing only and displays `IM off`; TeamSpeak-only tools (`kick_client`, `ban_client`, `move_client`, `voice_replay`) explicitly return an unsupported error in external IM contexts.
+- Admitted external IM users automatically evaluate under `[default]` without any TeamSpeak group mapping; senders matching `trusted_users` inherit `trusted_role` (defaults to `"admin"`, or any defined `[[roles]].name` in `acl.toml`, validated at startup).
 
-External IM platforms do not have TeamSpeak server groups; configure explicit group ID mappings on each `[[im_connectors]]` instance in `settings.toml`:
+### External MCP Permission Isolation
 
-- `acl_groups`: base `server_group_ids` for admitted callers on that connector (for example `[8]` to reuse Guest rules, or custom group IDs)
-- `trusted_users` + `trusted_acl_groups`: additional `server_group_ids` added when the sender ID matches `trusted_users`
+External MCP tools are denied to everyone by default (including `[admin]`); grant access explicitly in `[admin].extra_tools`, `[[roles]].allow_tools`, or `[default].extra_tools` using three patterns:
 
-All mapped group IDs share the same union-based matching logic with `server_group_ids` rules in `acl.toml`.
-
-### MCP Tool Permission Granularity (ACL)
-
-External MCP tools are denied by default; grant access in `allowed_tools` in `acl.toml` using three patterns:
-
-- `*`: allow all built-in skills and all tools from configured MCP servers
+- `mcp:*`: allow all tools from all configured MCP servers
 - `mcp:<server>:*`: allow all tools from the specified MCP server (`<server>` is `name` for local MCP such as `mcp:filesystem:*`, or the hostname-derived name for cloud MCP such as `mcp:mcp_example_com:*` for `mcp.example.com`)
 - `mcp:<server>:<raw_tool>`: allow only a single tool from the specified MCP server (`<raw_tool>` is the server's original tool name)
 
-Whenever a caller matches any of the patterns above, the resident `mcp_tools` entry is exposed automatically; within a turn, the model lists and loads authorized tools on demand before invoking them, with ACL re-checked at every stage.
-
-### Memory and Schedule Permission Granularity (ACL)
-
-Persistent memory and scheduled reminder tools are denied by default; grant access in `allowed_tools` in `acl.toml` using four patterns:
-
-- `memory`: allow searching and reading memory, updating channel memory, appending notes, and editing the caller's own profile
-- `memory:bind`: includes base `memory` access plus cross-platform identity binding (`bind_identity`) and editing another person's profile (`*` includes this automatically)
-- `schedule`: allow adding, listing, and canceling reminders (non-admins can list and cancel only their own reminders; admins matching `can_target_admins = true` or `*` can list and cancel any reminder)
-- `schedule:tts`: includes base `schedule` access plus TeamSpeak TTS playback on channel reminders when `[headless.tts]` is enabled (`*` includes this automatically)
-
-Granting `memory:bind` or `schedule:tts` automatically exposes the corresponding `memory` or `schedule` tool without duplicating the base permission name.
+For high-privilege MCP servers, prefer binding a dedicated `[[roles]]` entry with explicit `uids` rather than broad server groups. Whenever a caller matches any pattern above, the resident `mcp_tools` entry is exposed automatically; within a turn, the model lists and loads authorized tools on demand before invoking them, with ACL re-checked at every stage.

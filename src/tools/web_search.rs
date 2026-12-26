@@ -310,6 +310,7 @@ mod tests {
             caller_name: "test".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            caller_im_role: None,
             reply_target_mode: 0,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
@@ -491,7 +492,7 @@ mod tests {
             .execute_tool(
                 &call(json!({"query":"rust releases"})),
                 context(configured("parallel")),
-                &["*".to_string()],
+                &["web_search".to_string()],
             )
             .await;
         let value: Value = serde_json::from_str(&result).unwrap();
@@ -524,7 +525,7 @@ mod tests {
                 .execute_tool(
                     &call(json!({"query":"rust releases"})),
                     context(configured("parallel")),
-                    &["*".to_string()],
+                    &["web_search".to_string()],
                 )
                 .await;
             assert!(result.contains(expected), "{result}");
@@ -541,7 +542,7 @@ mod tests {
             .execute_tool(
                 &call(json!({"query":"rust releases"})),
                 context(configured("parallel")),
-                &["*".to_string()],
+                &["web_search".to_string()],
             )
             .await;
         let value: Value = serde_json::from_str(&result).unwrap();
@@ -629,7 +630,7 @@ mod tests {
                 .execute_tool(
                     &call(args),
                     context(AppConfig::default()),
-                    &["*".to_string()],
+                    &["web_search".to_string()],
                 )
                 .await;
             assert!(result.starts_with("Tool execution failed:"));
@@ -655,7 +656,7 @@ mod tests {
                     .execute_tool(
                         &call(json!({"query":"rust releases"})),
                         context(configured("parallel")),
-                        &["*".to_string()],
+                        &["web_search".to_string()],
                     )
                     .await
             });

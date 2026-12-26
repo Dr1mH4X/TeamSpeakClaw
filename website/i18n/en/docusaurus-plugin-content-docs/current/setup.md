@@ -22,9 +22,9 @@ TeamSpeakClaw is a standalone binary application and does not require a complex 
 The extracted archive contains a `config/` directory with the following configuration files:
 
 - `settings.toml` — Core settings (Connection, LLM, bot behavior, Headless voice service)
-- `acl.toml` — Permission control rules
+- `acl.toml` — Permission control rules (optional; safe built-in defaults apply when omitted)
 
-Modify `config/settings.toml`, filling in your TeamSpeak server connection details, LLM API Key, and other configuration.
+Modify `config/settings.toml` with your TeamSpeak server connection details and LLM API key; edit `config/acl.toml` only if you need custom roles, tighter defaults, or external MCP access.
 
 For detailed configuration instructions, please refer to the [Configuration Guide](/docs/configuration).
 
@@ -57,7 +57,7 @@ mkdir teamspeakclaw && cd teamspeakclaw
 curl -O https://raw.githubusercontent.com/Dr1mH4X/TeamSpeakClaw/main/examples/docker-compose.yml
 ```
 
-2. Copy the configuration files from the `examples/config/` directory to `config/` and edit them.
+2. Copy `settings.toml` (and optionally `acl.toml`) from `examples/config/` to `config/` and edit them.
 
 3. Choose an STT solution:
 
@@ -144,4 +144,4 @@ If configured correctly, the bot will connect to your TeamSpeak server and begin
 
 ## 7. Grant Permissions
 
-After the bot connects, **right-click the bot in the TeamSpeak client → Edit Server Groups** and assign it the **Serveradmin** server group. Otherwise, the bot will not be able to perform administrative actions (such as kick, ban, move users, etc.).
+After the bot connects, **right-click the bot in the TeamSpeak client → Edit Server Groups** and assign it the **Server Admin** server group. Otherwise, the bot will not be able to perform administrative actions (such as kick, ban, move users, etc.).

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::config::AclConfig;
+
 /// 外部 IM 平台类型（闭集枚举）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,12 +66,17 @@ fn default_trigger_prefixes() -> Vec<String> {
     vec!["!claw".to_string(), "!bot".to_string()]
 }
 
+fn default_trusted_role() -> String {
+    "admin".to_string()
+}
+
 pub(crate) fn default_telegram_api_base_url() -> String {
     "https://api.telegram.org".to_string()
 }
 
 /// 单个外部 IM 连接器实例配置（对应 `[[im_connectors]]`）
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ImConnectorConfig {
     /// 全局唯一连接器 ID（ASCII 字母、数字、`-`、`_`，禁止 `:` 或空白）
     pub id: String,
@@ -90,15 +97,12 @@ pub struct ImConnectorConfig {
     /// 群聊触发前缀（私聊或显式 @bot 无需前缀）
     #[serde(default = "default_trigger_prefixes")]
     pub trigger_prefixes: Vec<String>,
-    /// 该连接器调用者默认映射的 `acl.toml` `server_group_ids`
-    #[serde(default)]
-    pub acl_groups: Vec<u32>,
-    /// 受信任发送者 ID 列表，命中时额外叠加 `trusted_acl_groups`
+    /// 受信任发送者 ID 列表；命中时按 `trusted_role` 评估 ACL，其余准入用户按 `[default]` 评估
     #[serde(default)]
     pub trusted_users: Vec<String>,
-    /// `trusted_users` 额外叠加的 `acl.toml` `server_group_ids`
-    #[serde(default)]
-    pub trusted_acl_groups: Vec<u32>,
+    /// `trusted_users` 绑定的 ACL 角色名：`"admin"`（默认）或 `acl.toml` 中某个 `[[roles]].name`
+    #[serde(default = "default_trusted_role")]
+    pub trusted_role: String,
     /// Telegram Bot Token（`platform = "telegram"` 启用时必填）
     #[serde(default)]
     pub bot_token: String,
@@ -131,9 +135,8 @@ impl ImConnectorConfig {
             allowed_chats: Vec::new(),
             allowed_users: Vec::new(),
             trigger_prefixes: default_trigger_prefixes(),
-            acl_groups: Vec::new(),
             trusted_users: Vec::new(),
-            trusted_acl_groups: Vec::new(),
+            trusted_role: default_trusted_role(),
             bot_token: String::new(),
             api_base_url: default_telegram_api_base_url(),
             endpoint: String::new(),
@@ -154,9 +157,8 @@ impl ImConnectorConfig {
             allowed_chats: Vec::new(),
             allowed_users: Vec::new(),
             trigger_prefixes: default_trigger_prefixes(),
-            acl_groups: Vec::new(),
             trusted_users: Vec::new(),
-            trusted_acl_groups: Vec::new(),
+            trusted_role: default_trusted_role(),
             bot_token: String::new(),
             api_base_url: default_telegram_api_base_url(),
             endpoint: "http://127.0.0.1:5500/v1".to_string(),
@@ -166,16 +168,46 @@ impl ImConnectorConfig {
         }
     }
 
-    /// 计算调用者在该连接器下映射到 `acl.toml` 的 `server_group_ids` 集合。
-    pub fn resolve_acl_groups(&self, sender_id: &str) -> Vec<u32> {
-        let mut groups = self.acl_groups.clone();
-        if self.trusted_users.iter().any(|user| user == sender_id) {
-            groups.extend(self.trusted_acl_groups.iter().copied());
-        }
-        groups.sort_unstable();
-        groups.dedup();
-        groups
+    /// 计算调用者在该连接器下命中的 ACL 角色：命中 `trusted_users` 返回 `Some(&self.trusted_role)`，
+    /// 否则返回 `None`（按 `[default]` 评估）。
+    pub fn resolve_role(&self, sender_id: &str) -> Option<&str> {
+        self.trusted_users
+            .iter()
+            .any(|user| user == sender_id)
+            .then_some(self.trusted_role.as_str())
     }
+}
+
+/// 在反序列化前检测旧版 `[[im_connectors]]` 的 `acl_groups` / `trusted_acl_groups` 键并给出迁移提示。
+pub(crate) fn reject_legacy_im_connector_keys(raw: &toml::Value) -> Result<()> {
+    let Some(items) = raw.get("im_connectors").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let Some(table) = item.as_table() else {
+            continue;
+        };
+        let mut legacy = Vec::new();
+        if table.contains_key("acl_groups") {
+            legacy.push("acl_groups");
+        }
+        if table.contains_key("trusted_acl_groups") {
+            legacy.push("trusted_acl_groups");
+        }
+        if !legacy.is_empty() {
+            let label = table
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .map(|id| format!("im_connectors[{id}]"))
+                .unwrap_or_else(|| format!("im_connectors[{idx}]"));
+            anyhow::bail!(
+                "{label}: legacy key(s) {} have been removed. Regular admitted IM users now inherit [default] from acl.toml, and trusted_users use 'trusted_role' (default = \"admin\", or a [[roles]].name in acl.toml). Remove {} and optionally set trusted_role.",
+                legacy.join(", "),
+                legacy.join(" / ")
+            );
+        }
+    }
+    Ok(())
 }
 
 fn validate_connector_id(id: &str) -> Result<()> {
@@ -187,6 +219,23 @@ fn validate_connector_id(id: &str) -> Result<()> {
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
     {
         anyhow::bail!("im_connectors[{id}].id must contain only ASCII letters, digits, '-' or '_'");
+    }
+    Ok(())
+}
+
+fn validate_trusted_role_syntax(connector_id: &str, role: &str) -> Result<()> {
+    if role.is_empty() || role.trim() != role {
+        anyhow::bail!(
+            "im_connectors[{connector_id}].trusted_role must not be empty or whitespace-padded"
+        );
+    }
+    if !role
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        anyhow::bail!(
+            "im_connectors[{connector_id}].trusted_role ('{role}') must contain only ASCII letters, digits, '_' or '-'"
+        );
     }
     Ok(())
 }
@@ -231,6 +280,7 @@ pub(crate) fn validate_connectors(connectors: &[ImConnectorConfig]) -> Result<()
         if !seen_ids.insert(connector.id.as_str()) {
             anyhow::bail!("duplicate im_connectors id '{}'", connector.id);
         }
+        validate_trusted_role_syntax(&connector.id, &connector.trusted_role)?;
         validate_trimmed_entries(&connector.id, "allowed_chats", &connector.allowed_chats)?;
         validate_trimmed_entries(&connector.id, "allowed_users", &connector.allowed_users)?;
         validate_trimmed_entries(&connector.id, "trusted_users", &connector.trusted_users)?;
@@ -295,6 +345,28 @@ pub(crate) fn validate_connectors(connectors: &[ImConnectorConfig]) -> Result<()
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// 跨配置校验：每个 `[[im_connectors]].trusted_role` 必须为 `"admin"` 或 `acl.toml` 中已定义的 `[[roles]].name`。
+pub(crate) fn validate_connector_roles(
+    connectors: &[ImConnectorConfig],
+    acl: &AclConfig,
+) -> Result<()> {
+    for connector in connectors {
+        let role = connector.trusted_role.as_str();
+        if role == "admin" || acl.roles.iter().any(|r| r.name == role) {
+            continue;
+        }
+        let mut valid_roles = vec!["admin"];
+        valid_roles.extend(acl.roles.iter().map(|r| r.name.as_str()));
+        anyhow::bail!(
+            "im_connectors[{}].trusted_role '{}' is not defined in acl.toml; valid roles: {}",
+            connector.id,
+            role,
+            valid_roles.join(", ")
+        );
     }
     Ok(())
 }
@@ -398,6 +470,7 @@ enabled = false
         .unwrap();
         assert_eq!(cfg.im_connectors.len(), 1);
         assert_eq!(cfg.im_connectors[0].platform, ConnectorPlatform::Feishu);
+        assert_eq!(cfg.im_connectors[0].trusted_role, "admin");
         cfg.validate().unwrap();
 
         let mut enabled_cfg = cfg;
@@ -407,14 +480,74 @@ enabled = false
     }
 
     #[test]
-    fn resolve_acl_groups_merges_base_and_trusted_user_groups() {
+    fn resolve_role_maps_trusted_users_to_trusted_role_and_others_to_none() {
         let mut cfg = ImConnectorConfig::test_telegram("tg-acl");
-        cfg.acl_groups = vec![8, 7];
         cfg.trusted_users = vec!["u-admin".to_string()];
-        cfg.trusted_acl_groups = vec![6, 7];
+        assert_eq!(cfg.resolve_role("u-guest"), None);
+        assert_eq!(cfg.resolve_role("u-admin"), Some("admin"));
 
-        assert_eq!(cfg.resolve_acl_groups("u-guest"), vec![7, 8]);
-        assert_eq!(cfg.resolve_acl_groups("u-admin"), vec![6, 7, 8]);
+        cfg.trusted_role = "channel_admin".to_string();
+        assert_eq!(cfg.resolve_role("u-guest"), None);
+        assert_eq!(cfg.resolve_role("u-admin"), Some("channel_admin"));
+    }
+
+    #[test]
+    fn rejects_legacy_acl_groups_and_unknown_fields_with_migration_hint() {
+        let legacy_toml = r#"
+[[im_connectors]]
+id = "tg-main"
+platform = "telegram"
+acl_groups = [8]
+trusted_acl_groups = [6]
+"#;
+        // Direct deserialization fails via deny_unknown_fields
+        assert!(toml::from_str::<AppConfig>(legacy_toml).is_err());
+
+        // AppConfig::parse_str reports clear migration hint
+        let err = AppConfig::parse_str(legacy_toml).unwrap_err().to_string();
+        assert!(err.contains("acl_groups"), "{err}");
+        assert!(err.contains("trusted_acl_groups"), "{err}");
+        assert!(err.contains("trusted_role"), "{err}");
+
+        // Unknown fields are also rejected
+        let unknown_toml = r#"
+[[im_connectors]]
+id = "tg-main"
+platform = "telegram"
+mystery_field = true
+"#;
+        assert!(AppConfig::parse_str(unknown_toml).is_err());
+    }
+
+    #[test]
+    fn validates_trusted_role_against_acl_roles() {
+        let mut cfg = AppConfig::default();
+        let mut tg = ImConnectorConfig::test_telegram("tg-main");
+        tg.trusted_role = "admin".to_string();
+        cfg.im_connectors.push(tg);
+
+        let default_acl = AclConfig::default();
+        cfg.validate_with_acl(&default_acl).unwrap();
+
+        cfg.im_connectors[0].trusted_role = "channel_admin".to_string();
+        let err = cfg.validate_with_acl(&default_acl).unwrap_err().to_string();
+        assert!(err.contains("channel_admin"), "{err}");
+        assert!(err.contains("admin"), "{err}");
+
+        let acl_with_role = AclConfig::parse_str(
+            r#"
+[[roles]]
+name = "channel_admin"
+channel_groups = ["@default_channel_admin"]
+allow_tools = ["kick_client"]
+"#,
+        )
+        .unwrap();
+        cfg.validate_with_acl(&acl_with_role).unwrap();
+
+        // Reserved "default" is rejected as trusted_role
+        cfg.im_connectors[0].trusted_role = "default".to_string();
+        assert!(cfg.validate_with_acl(&acl_with_role).is_err());
     }
 
     #[test]
@@ -432,6 +565,10 @@ enabled = false
         assert!(validate_connectors(&[cfg.clone()]).is_err());
 
         cfg.trusted_users.clear();
+        cfg.trusted_role = " admin ".to_string();
+        assert!(validate_connectors(&[cfg.clone()]).is_err());
+
+        cfg.trusted_role = "admin".to_string();
         cfg.trigger_prefixes = vec!["".to_string()];
         assert!(validate_connectors(&[cfg.clone()]).is_err());
 

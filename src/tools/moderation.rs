@@ -1,3 +1,4 @@
+use crate::permission::TsTargetIdentity;
 use crate::tools::{required_u32, unified_ts_adapter, Platform, Tool, UnifiedExecutionContext};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -22,12 +23,15 @@ async fn validate_target(ctx: &UnifiedExecutionContext, clid: u32) -> Result<()>
     }
 
     let ts_adapter = unified_ts_adapter(ctx)?;
-    let target_groups = ts_adapter.resolve_target_server_groups(clid).await?;
+    let target = ts_adapter.resolve_target_auth(clid).await?;
 
     if !ctx.gate.can_target(
-        &ctx.caller_groups,
-        ctx.caller_channel_group_id,
-        &target_groups,
+        ctx.caller_identity(),
+        TsTargetIdentity {
+            uid: &target.uid,
+            server_groups: &target.server_groups,
+            channel_group_id: target.channel_group_id,
+        },
     ) {
         return Err(anyhow::anyhow!(
             "No permission to perform this action on that user"
@@ -180,6 +184,7 @@ mod tests {
             caller_name: "tg-user".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            caller_im_role: None,
             reply_target_mode: 0,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
