@@ -90,6 +90,45 @@ The `[[im_connectors]]` array connects external chat platforms and supports mult
 - Proactive cross-platform sending is off by default (`writable = false`); when enabled, outbound messages are restricted to `allowed_chats` to prevent prompt injection from messaging unauthorized chats
 - Disconnection or retry of one or all IM connectors is reflected in the terminal status bar (`IM 2/2` / `IM degraded` / `IM off`) and never interrupts or restarts the TeamSpeak session
 
+### External MCP Server Configuration
+
+The `[[mcp_servers]]` array configures external MCP (Model Context Protocol) servers and supports multiple instances. Presence in the config enables an entry automatically; transport is inferred from `command` (local `stdio`) vs `url` (cloud `streamable-http`).
+
+**Local MCP (`stdio`) Fields**:
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | string | Required; globally unique server name (1–32 ASCII letters, digits, `-`, `_`) |
+| `description` | string | Optional; concise server summary |
+| `command` | string | Required; single launch command parsed with POSIX shell rules, supporting leading `KEY=VAL` environment variable prefixes and quotes/escapes |
+
+**Cloud MCP (`streamable-http`) Fields**:
+
+| Field | Type | Description |
+|---|---|---|
+| `url` | string | Required; HTTP(S) endpoint URL (bare host/path auto-defaults to `https://`; server name is derived from hostname, e.g. `mcp.example.com` -> `mcp_example_com`) |
+| `client_id` | string | Optional; OAuth 2.0 `client_credentials` client ID (must be paired with `client_secret`; leave both empty for unauthenticated access) |
+| `client_secret` | string | Optional; OAuth 2.0 `client_credentials` client secret (must be paired with `client_id`) |
+
+Example configuration (showing both local and cloud MCP):
+
+```toml
+[[mcp_servers]]
+name = "filesystem"
+description = "Read local files under a specified directory"
+command = "npx -y @modelcontextprotocol/server-filesystem /tmp"
+
+[[mcp_servers]]
+url = "https://mcp.example.com/mcp"
+client_id = ""
+client_secret = ""
+```
+
+**Validation and Network Policy Notes**:
+
+- Each entry must specify either `command` (local) or `url` (cloud), never both, and all resolved server names must be globally unique
+- Cloud `url` entries allow public, loopback (`127.0.0.0/8`, `::1`), and private network addresses (RFC1918, IPv6 ULA), reject embedded URL credentials, and always block unspecified (`0.0.0.0`, `::`), multicast, broadcast, and link-local addresses (including cloud metadata `169.254.169.254` and `fe80::/10`)
+
 ### Music Backend Configuration
 
 The `[music_backend]` section controls which backend is used for music functionality:
