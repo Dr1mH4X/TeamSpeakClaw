@@ -211,6 +211,7 @@ Controls which user groups can use which features. **All matching rules' allowed
 | `web_search` | Search the web for current information |
 | `web_fetch` | Fetch the body of a specified public HTTP(S) URL as Markdown |
 | `voice_replay` | Voice window replay via `!replay [N] [@Name]`; per-speaker is more sensitive |
+| `mcp_tools` | External MCP tool catalog and on-demand loader (exposed automatically with `*` or any `mcp:<server>:*` / `mcp:<server>:<raw_tool>` permission) |
 
 ### IM Connector and Cross-platform Behavior Notes
 
@@ -225,3 +226,13 @@ External IM platforms do not have TeamSpeak server groups; configure explicit gr
 - `trusted_users` + `trusted_acl_groups`: additional `server_group_ids` added when the sender ID matches `trusted_users`
 
 All mapped group IDs share the same union-based matching logic with `server_group_ids` rules in `acl.toml`.
+
+### MCP Tool Permission Granularity (ACL)
+
+External MCP tools are denied by default; grant access in `allowed_tools` in `acl.toml` using three patterns:
+
+- `*`: allow all built-in skills and all tools from configured MCP servers
+- `mcp:<server>:*`: allow all tools from the specified MCP server (`<server>` is `name` for local MCP such as `mcp:filesystem:*`, or the hostname-derived name for cloud MCP such as `mcp:mcp_example_com:*` for `mcp.example.com`)
+- `mcp:<server>:<raw_tool>`: allow only a single tool from the specified MCP server (`<raw_tool>` is the server's original tool name)
+
+Whenever a caller matches any of the patterns above, the resident `mcp_tools` entry is exposed automatically; within a turn, the model lists and loads authorized tools on demand before invoking them, with ACL re-checked at every stage.

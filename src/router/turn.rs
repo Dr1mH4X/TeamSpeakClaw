@@ -175,6 +175,7 @@ impl TurnRequest<'_> {
             build_exec_ctx,
             activity: activity.clone(),
             tool_state: TurnToolState::default(),
+            cancel: self.cancel,
         };
         let mut retries = 0usize;
         // 收缩在重试前落到存储历史上；重试被取消时用这份快照放回
@@ -310,6 +311,7 @@ struct TurnExecutor<'a, F> {
     build_exec_ctx: F,
     activity: Option<Activity>,
     tool_state: TurnToolState,
+    cancel: &'a CancellationToken,
 }
 
 #[async_trait]
@@ -334,6 +336,7 @@ where
                 (self.build_exec_ctx)(),
                 self.allowed_tools,
                 &self.tool_state,
+                self.cancel,
             )
             .await;
         if let Some(activity) = &self.activity {
@@ -1403,8 +1406,11 @@ mod tests {
             }),
             ..crate::config::AppConfig::default()
         });
-        let registry =
-            ToolRegistry::with_defaults(config.clone(), crate::tools::VoiceAudioHandles::default());
+        let registry = ToolRegistry::with_defaults(
+            config.clone(),
+            crate::tools::VoiceAudioHandles::default(),
+            None,
+        );
         let source = SessionSource::TeamSpeak {
             uid: "music-turn-test".to_string(),
         };
