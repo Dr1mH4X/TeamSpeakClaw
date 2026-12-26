@@ -83,6 +83,18 @@ impl fmt::Display for PlatformKey {
     }
 }
 
+pub(crate) fn is_hidden_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 fn validate_ts_uid(uid: &str) -> Result<()> {
     if uid.is_empty() {
         bail!("TeamSpeak UID must not be empty");
@@ -90,8 +102,11 @@ fn validate_ts_uid(uid: &str) -> Result<()> {
     if uid.starts_with("clid:") {
         bail!("ephemeral TeamSpeak clid '{uid}' cannot be used as a persistent identity");
     }
-    if uid.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        bail!("TeamSpeak UID must not contain whitespace or control characters");
+    if uid
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || is_hidden_format_char(ch))
+    {
+        bail!("TeamSpeak UID must not contain whitespace, control, or hidden format characters");
     }
     Ok(())
 }
@@ -113,9 +128,9 @@ fn validate_im_sender_id(sender_id: &str) -> Result<()> {
     }
     if sender_id
         .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control())
+        .any(|ch| ch.is_whitespace() || ch.is_control() || is_hidden_format_char(ch))
     {
-        bail!("IM sender_id must not contain whitespace or control characters");
+        bail!("IM sender_id must not contain whitespace, control, or hidden format characters");
     }
     Ok(())
 }
@@ -297,6 +312,10 @@ mod tests {
             "im:tg-main:user 1",
             "im:tg-main:user\t1",
             "im:tg-main:user\x07",
+            "ts:alice\u{200b}uid",
+            "ts:alice\u{202e}uid",
+            "im:tg-main:user\u{feff}1",
+            "im:tg-main:user\u{2066}1",
             " ts:abc",
             "ts:abc ",
         ] {

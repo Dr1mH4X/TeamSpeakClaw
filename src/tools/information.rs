@@ -69,12 +69,8 @@ pub(crate) fn merge_client_status_from_snapshot(
 
 fn format_im_client_info_response(client: &tsclient_rs::ClientInfo, groups: &[u32]) -> Value {
     let status_str = format_client_status_summary(client);
-    let uid_part = client
-        .uid
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .map(|u| format!(", uid:{u}"))
-        .unwrap_or_default();
+    let uid = client.uid.as_deref().filter(|u| !u.is_empty());
+    let uid_part = uid.map(|u| format!(", uid:{u}")).unwrap_or_default();
     let reply = format!(
         "TS user info - nickname:{}, ID:{}{uid_part}, server groups:{:?}, channel ID:{}, status:{}",
         client.nickname, client.id, groups, client.channel_id, status_str
@@ -83,7 +79,7 @@ fn format_im_client_info_response(client: &tsclient_rs::ClientInfo, groups: &[u3
         "status": "ok",
         "message": reply,
         "platform": "teamspeak",
-        "uid": client.uid,
+        "uid": uid,
         "away": client.away,
         "input_muted": client.input_muted,
         "output_muted": client.output_muted,
@@ -323,7 +319,7 @@ mod tests {
             ..test_client_info(9, "EmptyUid", Some(""), 1)
         };
         let res = format_im_client_info_response(&empty_uid, &[]);
-        assert_eq!(res["uid"], "");
+        assert_eq!(res["uid"], Value::Null);
         let msg = res["message"].as_str().unwrap();
         assert!(!msg.contains("uid:"), "{msg}");
     }
