@@ -16,6 +16,14 @@ sidebar_position: 3
 
 **查看完整配置示例**：[settings.toml](https://github.com/Dr1mH4X/TeamSpeakClaw/blob/main/examples/config/settings.toml)
 
+### 无头客户端默认频道
+
+`[headless]` 区段中的 `channel_id` 控制机器人连接成功后自动加入的初始频道：
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `channel_id` | string | `""` | 支持数字频道 ID、精确频道名称或 `父频道/子频道` 层级路径（路径片段中的 `/` 与 `\` 分别用 `\/` 与 `\\` 转义，支持可选前导 `/` 及大小写不敏感回退）；留空时停留在服务器默认频道 |
+
 ### LLM 配置
 
 `[llm]` 区段配置 OpenAI 兼容的 Chat Completions 接口：

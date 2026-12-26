@@ -257,10 +257,10 @@ fn resolve_target_channel(
         }
     }
 
-    // 2. 精确频道名匹配
+    // 2. 精确频道名匹配（保留配置值首尾空格，兼容带前后空格的 TeamSpeak 频道名）
     let exact_name_matches: Vec<&tsclient_rs::ChannelInfo> =
-        channels.iter().filter(|c| c.name == trimmed).collect();
-    if let Some(cid) = select_channel_match(trimmed, &exact_name_matches) {
+        channels.iter().filter(|c| c.name == configured).collect();
+    if let Some(cid) = select_channel_match(configured, &exact_name_matches) {
         return (cid != current_cid).then_some(cid);
     }
 
@@ -272,7 +272,7 @@ fn resolve_target_channel(
         .map(|c| (c, channel_path_segments(c, &by_id)))
         .collect();
 
-    let parsed_segments = parse_channel_path(trimmed);
+    let parsed_segments = parse_channel_path(configured);
     if !parsed_segments.is_empty() {
         let exact_path_matches: Vec<&tsclient_rs::ChannelInfo> = channel_paths
             .iter()
@@ -285,18 +285,18 @@ fn resolve_target_channel(
             })
             .map(|(ch, _)| *ch)
             .collect();
-        if let Some(cid) = select_channel_match(trimmed, &exact_path_matches) {
+        if let Some(cid) = select_channel_match(configured, &exact_path_matches) {
             return (cid != current_cid).then_some(cid);
         }
     }
 
     // 4. 大小写不敏感回退（先频道名，再层级路径）
-    let target_lower = trimmed.to_lowercase();
+    let target_lower = configured.to_lowercase();
     let ci_name_matches: Vec<&tsclient_rs::ChannelInfo> = channels
         .iter()
         .filter(|c| c.name.to_lowercase() == target_lower)
         .collect();
-    if let Some(cid) = select_channel_match(trimmed, &ci_name_matches) {
+    if let Some(cid) = select_channel_match(configured, &ci_name_matches) {
         return (cid != current_cid).then_some(cid);
     }
 
@@ -313,13 +313,13 @@ fn resolve_target_channel(
             })
             .map(|(ch, _)| *ch)
             .collect();
-        if let Some(cid) = select_channel_match(trimmed, &ci_path_matches) {
+        if let Some(cid) = select_channel_match(configured, &ci_path_matches) {
             return (cid != current_cid).then_some(cid);
         }
     }
 
     warn!(
-        target = %trimmed,
+        target = %configured,
         "configured channel not found; staying in current channel"
     );
     None
@@ -1662,6 +1662,30 @@ mod tests {
         assert_eq!(resolve_target_channel("Voice", &channels, 1), Some(2));
         assert_eq!(resolve_target_channel("Gaming", &channels, 1), Some(3));
         assert_eq!(resolve_target_channel("Gaming", &channels, 3), None);
+    }
+
+    #[test]
+    fn resolve_target_channel_preserves_leading_and_trailing_whitespace_in_names_and_paths() {
+        let channels = vec![
+            test_channel(1, 0, "Default"),
+            test_channel(2, 0, "  Voice"),
+            test_channel(3, 0, "Lobby "),
+            test_channel(4, 3, " Child "),
+        ];
+
+        assert_eq!(resolve_target_channel("  Voice", &channels, 1), Some(2));
+        assert_eq!(resolve_target_channel("  voice", &channels, 1), Some(2));
+        assert_eq!(resolve_target_channel("Lobby ", &channels, 1), Some(3));
+        assert_eq!(
+            resolve_target_channel("Lobby / Child ", &channels, 1),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_target_channel("/Lobby / child ", &channels, 1),
+            Some(4)
+        );
+        // 缺少真实首尾空格时不应误匹配带空格的频道名
+        assert_eq!(resolve_target_channel("Voice", &channels, 1), None);
     }
 
     #[test]

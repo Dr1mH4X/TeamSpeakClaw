@@ -16,6 +16,14 @@ Contains basic configurations for connecting to the TeamSpeak server, LLM provid
 
 **View full configuration example**: [settings.toml](https://github.com/Dr1mH4X/TeamSpeakClaw/blob/main/examples/config/settings.toml)
 
+### Headless Default Channel
+
+`channel_id` in the `[headless]` section controls the initial channel the bot joins after connecting:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `channel_id` | string | `""` | Accepts a numeric channel ID, exact channel name, or `Parent/Child` hierarchy path (escape `/` and `\` in segments as `\/` and `\\`, optional leading `/`, with case-insensitive fallback); leave empty to stay in the server default channel |
+
 ### LLM Configuration
 
 The `[llm]` section configures an OpenAI-compatible Chat Completions endpoint:
