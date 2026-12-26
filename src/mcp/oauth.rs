@@ -1133,6 +1133,16 @@ mod tests {
             .await
             .is_err());
 
+        // Also verify a failed rm_changed discovery does NOT poison prior discovered config
+        let blocked_rm_challenge = OAuthChallenge {
+            resource_metadata: Some("http://169.254.169.254/latest/meta-data".to_string()),
+            scope: Some("also-bogus:scope".to_string()),
+        };
+        assert!(provider
+            .force_refresh(Some("good-tok-1"), Some(&blocked_rm_challenge))
+            .await
+            .is_err());
+
         // Step 3: next get_access_token succeeds without carrying the rejected bogus:scope
         assert_eq!(provider.get_access_token().await.unwrap(), "good-tok-2");
         let bodies = seen_bodies.lock().unwrap();

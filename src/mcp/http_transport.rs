@@ -1463,6 +1463,25 @@ mod tests {
         assert!(retry_policy.retry(0).is_some());
         assert!(retry_policy.retry(SSE_MAX_RECONNECT_ATTEMPTS).is_none());
 
+        // Custom authorization header must be rejected by WORKER_RESERVED_HEADERS
+        let mut bad_headers = HashMap::new();
+        bad_headers.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer spoofed"),
+        );
+        let reserved_err = client
+            .apply_headers(
+                client.client.get(format!("http://{addr}/mcp")),
+                None,
+                &bad_headers,
+            )
+            .expect_err("custom authorization header must be rejected");
+        assert!(matches!(
+            reserved_err,
+            StreamableHttpError::ReservedHeaderConflict(ref name)
+                if name.eq_ignore_ascii_case("authorization")
+        ));
+
         let uri: Arc<str> = Arc::from(format!("http://{addr}/mcp"));
         let redirect_err = client
             .post_message(uri.clone(), ping_message(), None, None, HashMap::new())

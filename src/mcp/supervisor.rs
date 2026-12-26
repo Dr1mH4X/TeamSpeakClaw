@@ -1376,6 +1376,7 @@ mod tests {
     struct MockHttpMcpState {
         tools_version: AtomicUsize,
         fail_tools_list: AtomicBool,
+        failed_tools_list_hits: AtomicUsize,
         delay_call_ms: AtomicUsize,
         delete_called: AtomicUsize,
         last_called_tool: std::sync::Mutex<Option<String>>,
@@ -1520,6 +1521,7 @@ mod tests {
                         }),
                         "tools/list" => {
                             if state.fail_tools_list.load(Ordering::SeqCst) {
+                                state.failed_tools_list_hits.fetch_add(1, Ordering::SeqCst);
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
@@ -1686,7 +1688,17 @@ mod tests {
         state.push_sse_notification(
             json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string(),
         );
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state.failed_tools_list_hits.load(Ordering::SeqCst) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("failed tools/list refresh request must actually execute");
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(manager.list_tools().len(), 1);
         assert_eq!(manager.list_tools()[0].public_name, expected_public);
 
