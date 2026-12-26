@@ -63,7 +63,7 @@ const MAX_U32 = 0xffffffff;
 const ALL_BUILTIN_TOOL_SET: ReadonlySet<string> = new Set(ALL_BUILTIN_TOOLS);
 
 function isValidPositiveU32(value: number): boolean {
-  return Number.isInteger(value) && value > 0 && value <= MAX_U32;
+  return Number.isSafeInteger(value) && value > 0 && value <= MAX_U32;
 }
 
 function isHttpUrl(raw: string): boolean {
@@ -453,7 +453,7 @@ export function validateSettings(
   }
 
   if (
-    !Number.isInteger(config.llm.max_context_turns) ||
+    !Number.isSafeInteger(config.llm.max_context_turns) ||
     config.llm.max_context_turns < 0
   ) {
     issues.push({
@@ -463,8 +463,8 @@ export function validateSettings(
       field: 'llm.max_context_turns',
       severity: 'error',
       message: {
-        zh: 'llm.max_context_turns 必须是大于等于 0 的整数。',
-        en: 'llm.max_context_turns must be an integer >= 0.',
+        zh: `llm.max_context_turns 必须是 0 到 ${Number.MAX_SAFE_INTEGER} 之间的整数。`,
+        en: `llm.max_context_turns must be an integer between 0 and ${Number.MAX_SAFE_INTEGER}.`,
       },
     });
   }
@@ -997,8 +997,9 @@ export function validateSettings(
   }
 
   if (
-    !Number.isInteger(config.logging.max_log_days) ||
-    config.logging.max_log_days < 1
+    !Number.isSafeInteger(config.logging.max_log_days) ||
+    config.logging.max_log_days < 1 ||
+    config.logging.max_log_days > MAX_U32
   ) {
     issues.push({
       id: 'logging.max_log_days.invalid',
@@ -1007,8 +1008,8 @@ export function validateSettings(
       field: 'logging.max_log_days',
       severity: 'error',
       message: {
-        zh: 'logging.max_log_days 必须是大于等于 1 的整数。',
-        en: 'logging.max_log_days must be an integer >= 1.',
+        zh: `logging.max_log_days 必须是 1 到 ${MAX_U32} 之间的整数。`,
+        en: `logging.max_log_days must be an integer between 1 and ${MAX_U32}.`,
       },
     });
   }

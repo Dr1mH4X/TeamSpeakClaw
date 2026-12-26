@@ -887,6 +887,94 @@ protected_group_ids = [6, 7, 8]
       expect(r3.error.line).toBe(2);
     }
   });
+
+  test('rejects cross-kind [[mcp_servers]] fields with hard parse errors matching Rust', () => {
+    const localWithClientId = `
+[[mcp_servers]]
+name = "filesystem"
+command = "npx -y server"
+client_id = "oauth-id"
+`;
+    const r1 = parseSettingsToml(localWithClientId);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) {
+      expect(r1.error.line).toBe(5);
+      expect(r1.error.message).toContain('client_id');
+    }
+
+    const localWithClientSecret = `
+[[mcp_servers]]
+name = "filesystem"
+command = "npx -y server"
+client_secret = "oauth-secret"
+`;
+    const r2 = parseSettingsToml(localWithClientSecret);
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) {
+      expect(r2.error.line).toBe(5);
+      expect(r2.error.message).toContain('client_secret');
+    }
+
+    const cloudWithName = `
+[[mcp_servers]]
+url = "https://mcp.example.com/mcp"
+name = "custom"
+`;
+    const r3 = parseSettingsToml(cloudWithName);
+    expect(r3.ok).toBe(false);
+    if (!r3.ok) {
+      expect(r3.error.line).toBe(4);
+      expect(r3.error.message).toContain('"name"');
+    }
+
+    const cloudWithDesc = `
+[[mcp_servers]]
+url = "https://mcp.example.com/mcp"
+description = "desc"
+`;
+    const r4 = parseSettingsToml(cloudWithDesc);
+    expect(r4.ok).toBe(false);
+    if (!r4.ok) {
+      expect(r4.error.line).toBe(4);
+      expect(r4.error.message).toContain('"description"');
+    }
+
+    const emptyCrossFields = `
+[[mcp_servers]]
+name = "filesystem"
+command = "npx -y server"
+client_id = ""
+client_secret = ""
+
+[[mcp_servers]]
+url = "https://mcp.example.com/mcp"
+name = ""
+description = ""
+`;
+    const r5 = parseSettingsToml(emptyCrossFields);
+    expect(r5.ok).toBe(true);
+    if (r5.ok) {
+      expect(r5.warnings).toEqual([]);
+      expect(r5.value.mcp_servers).toHaveLength(2);
+    }
+  });
+
+  test('never emits scientific float syntax for huge integers in formatTomlInt', () => {
+    const cfg = createDefaultSettings();
+    cfg.llm.max_context_turns = 1e21;
+    cfg.logging.max_log_days = 1e21;
+
+    const toml = serializeSettingsToml(cfg);
+    expect(toml).toContain('max_context_turns = 1000000000000000000000');
+    expect(toml).toContain('max_log_days = 1000000000000000000000');
+    expect(toml).not.toContain('1e+21');
+
+    const reparsed = parseSettingsToml(toml);
+    expect(reparsed.ok).toBe(false);
+    if (!reparsed.ok) {
+      expect(reparsed.error.message).toContain('safe integer');
+    }
+  });
 });
 
 describe('configValidation (Rust validation parity)', () => {
@@ -934,6 +1022,26 @@ describe('configValidation (Rust validation parity)', () => {
     expect(ids).toContain('voice_replay.window_secs.range');
     expect(ids).toContain('music_backend.base_url.required');
     expect(ids).toContain('logging.max_log_days.invalid');
+  });
+
+  test('rejects out-of-range u32 and unsafe integers for max_log_days and max_context_turns', () => {
+    const u32Overflow = createDefaultSettings();
+    u32Overflow.logging.max_log_days = 5_000_000_000;
+    expect(validateSettings(u32Overflow).map((i) => i.id)).toContain(
+      'logging.max_log_days.invalid',
+    );
+
+    const sciNotation = createDefaultSettings();
+    sciNotation.logging.max_log_days = 1e21;
+    sciNotation.llm.max_context_turns = 1e21;
+    const sciIds = validateSettings(sciNotation).map((i) => i.id);
+    expect(sciIds).toContain('logging.max_log_days.invalid');
+    expect(sciIds).toContain('llm.max_context_turns.invalid');
+
+    const maxValid = createDefaultSettings();
+    maxValid.logging.max_log_days = 0xffffffff;
+    maxValid.llm.max_context_turns = Number.MAX_SAFE_INTEGER;
+    expect(validateSettings(maxValid)).toEqual([]);
   });
 
   test('validates im_connectors rules including trusted_role cross-check with acl.toml', () => {

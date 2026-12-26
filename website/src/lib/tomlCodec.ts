@@ -65,8 +65,17 @@ function formatTomlString(value: string): string {
 }
 
 function formatTomlInt(value: number): string {
-  const normalized = Number.isFinite(value) ? Math.trunc(value) : 0;
-  return String(normalized);
+  if (!Number.isFinite(value)) {
+    return '0';
+  }
+  const normalized = Math.trunc(value);
+  if (normalized === 0) {
+    return '0';
+  }
+  if (Number.isSafeInteger(normalized)) {
+    return String(normalized);
+  }
+  return BigInt(normalized).toString();
 }
 
 function formatTomlBool(value: boolean): string {
@@ -1701,8 +1710,13 @@ export function parseSettingsToml(source: string): ParseResult<SettingsConfig> {
 
         if (hasCommand || (!hasUrl && hasLocalKey && !hasCloudKey)) {
           if (client_id.trim().length > 0 || client_secret.trim().length > 0) {
-            warnings.push(
-              `${prefix}: "client_id" and "client_secret" are not allowed for local MCP servers and were ignored`,
+            const errLine =
+              client_id.trim().length > 0
+                ? (t.entries.get('client_id')?.line ?? t.line)
+                : (t.entries.get('client_secret')?.line ?? t.line);
+            throw new TomlSyntaxError(
+              errLine,
+              `${prefix}: "client_id" and "client_secret" are not allowed for local stdio MCP servers`,
             );
           }
           servers.push({
@@ -1712,9 +1726,16 @@ export function parseSettingsToml(source: string): ParseResult<SettingsConfig> {
             command,
           });
         } else if (hasUrl || (hasCloudKey && !hasLocalKey)) {
-          if (name.trim().length > 0 || description.trim().length > 0) {
-            warnings.push(
-              `${prefix}: "name" and "description" are not allowed for cloud MCP servers and were ignored`,
+          if (name.trim().length > 0) {
+            throw new TomlSyntaxError(
+              t.entries.get('name')?.line ?? t.line,
+              `${prefix}: "name" is not allowed for cloud MCP servers (derived automatically from url)`,
+            );
+          }
+          if (description.trim().length > 0) {
+            throw new TomlSyntaxError(
+              t.entries.get('description')?.line ?? t.line,
+              `${prefix}: "description" is not allowed for cloud MCP servers`,
             );
           }
           servers.push({
