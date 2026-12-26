@@ -717,6 +717,19 @@ async fn acquire_voice_turn_session(
     permit.acquire_session(llm, source, ticket).await
 }
 
+fn checked_reply_target_mode(raw: i32) -> u8 {
+    match u8::try_from(raw) {
+        Ok(mode @ 1..=3) => mode,
+        _ => {
+            warn!(
+                raw_reply_target_mode = raw,
+                "invalid reply_target_mode from voice bridge; failing safe to private (1)"
+            );
+            1
+        }
+    }
+}
+
 fn is_audio_session_valid_for(session: u64, last_session: u64, live_session: u64) -> bool {
     if session == 0 {
         return last_session == 0 && live_session == 0;
@@ -1708,6 +1721,7 @@ impl VoiceRouter {
                             caller_name: ctx.caller_name.clone(),
                             caller_groups: ctx.groups.clone(),
                             caller_channel_group_id: ctx.channel_group_id,
+                            reply_target_mode: checked_reply_target_mode(ctx.reply_target_mode),
                             connectors: self.connectors.clone(),
                         },
                         self.gate.clone(),
@@ -1802,6 +1816,7 @@ impl VoiceRouter {
                             caller_name: ctx.caller_name.clone(),
                             caller_groups: ctx.groups.clone(),
                             caller_channel_group_id: ctx.channel_group_id,
+                            reply_target_mode: checked_reply_target_mode(ctx.reply_target_mode),
                             connectors: self.connectors.clone(),
                         },
                         self.gate.clone(),
@@ -1966,14 +1981,19 @@ impl VoiceRouter {
     async fn build_llm_base_context(&self, ctx: &CallerContext) -> (String, Vec<String>) {
         let (online_clients, _) = self.ts_adapter.list_clients_json(0).await;
         let caller_key = PlatformKey::for_ts(&ctx.caller_uid);
-        let hot_memory =
-            crate::router::build_turn_extras(self.memory.as_ref(), caller_key.as_ref()).await;
+        let (local_now, hot_memory) = crate::router::build_turn_extras(
+            &self.config,
+            self.memory.as_ref(),
+            caller_key.as_ref(),
+        )
+        .await;
 
         let user_ctx = crate::prompt::context::ts_context_with_extras(
             &ctx.caller_name,
             ctx.caller_id,
             ctx.channel_id,
             &online_clients,
+            local_now.as_deref(),
             hot_memory.as_deref(),
         );
         let allowed_tools = self
@@ -3772,7 +3792,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_router_build_llm_base_context_injects_hot_memory() {
+    async fn voice_router_build_llm_base_context_injects_time_and_hot_memory() {
         let dir = std::env::temp_dir().join(format!("tsc-vr-ctx-{}", uuid::Uuid::new_v4()));
         let store = Arc::new(MemoryStore::open(dir.clone()).await.unwrap());
         store.save_channel("- Voice room rules").await.unwrap();
@@ -3783,6 +3803,7 @@ mod tests {
             .unwrap();
 
         let mut config = AppConfig::default();
+        config.schedule.enabled = true;
         config.memory.enabled = true;
         let config = Arc::new(config);
         let llm = Arc::new(LlmEngine::new(config.clone()).unwrap());
@@ -3819,6 +3840,7 @@ mod tests {
             reply_target_client_id: 0,
         };
         let (user_ctx, _) = router.build_llm_base_context(&caller).await;
+        assert!(user_ctx.contains("Now: "), "{user_ctx}");
         assert!(user_ctx.contains("Voice room rules"), "{user_ctx}");
         assert!(
             user_ctx.contains("Prefers brief voice replies"),

@@ -921,6 +921,7 @@ mod tests {
             caller_name: "tester".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            reply_target_mode: 2,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig {
@@ -1096,8 +1097,13 @@ mod tests {
             }),
         ));
 
-        let registry =
-            ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), Some(mock_mcp), None);
+        let registry = ToolRegistry::with_defaults(
+            config,
+            VoiceAudioHandles::default(),
+            Some(mock_mcp),
+            None,
+            None,
+        );
         let baseline_11: Vec<String> = [
             "ban_client",
             "get_client_info",

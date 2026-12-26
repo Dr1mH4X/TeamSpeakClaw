@@ -68,12 +68,12 @@ musicbot_name = "TS3AudioBot"  # 音乐机器人昵称（子串匹配）。不�
 # 多平台 IM 连接器（可选，支持配置多个 [[im_connectors]] 实例）
 # 平台支持：telegram（Long Polling）、satori（Satori v1 协议桥，兼容 QQ/微信/Discord 等）
 # 准入默认 fail-closed：allowed_chats 与 allowed_users 均为空时拒绝入站；
-# writable = true 允许通过 send_message 工具主动出站，且必须配置非空 allowed_chats。
+# writable = true 允许通过 send_message 或显式跨会话 schedule 主动出站，且必须配置非空 allowed_chats。
 [[im_connectors]]
 id = "tg-main"                           # 全局唯一连接器 ID（ASCII 字母/数字/-/_）
 platform = "telegram"                    # 平台类型："telegram" | "satori"
 enabled = false                          # 是否启用该连接器
-writable = false                         # 是否允许 send_message 工具主动向 allowed_chats 外发
+writable = false                         # 是否允许 send_message / 跨会话 schedule 向 allowed_chats 外发
 allowed_chats = []                       # 允许的会话 ID 白名单（字符串）
 allowed_users = []                       # 允许的发送者 ID 白名单（字符串）
 trigger_prefixes = ["!claw", "!bot"]     # 群聊触发前缀（私聊或 @bot 无需前缀）
@@ -87,7 +87,7 @@ api_base_url = "https://api.telegram.org" # Telegram Bot API 基地址
 id = "satori-qq"                         # 全局唯一连接器 ID（ASCII 字母/数字/-/_）
 platform = "satori"                      # Satori v1 协议桥
 enabled = false                          # 是否启用该连接器
-writable = false                         # 是否允许 send_message 工具主动向 allowed_chats 外发
+writable = false                         # 是否允许 send_message / 跨会话 schedule 向 allowed_chats 外发
 allowed_chats = []                       # 允许的频道/私聊 ID 白名单（字符串）
 allowed_users = []                       # 允许的发送者 ID 白名单（字符串）
 trigger_prefixes = ["!claw", "!bot"]     # 群聊触发前缀（私聊或 @bot 无需前缀）
@@ -114,6 +114,10 @@ satori_self_id = ""                      # 可选：限定 Satori 机器人账�
 
 # 持久化记忆（可选，默认关闭；数据存放在可执行文件同级 data/ 目录）
 [memory]
+enabled = false
+
+# 定时提醒（可选，默认关闭；到点直接发送，不消耗 LLM 回合，数据存放在同级 data/schedules.json）
+[schedule]
 enabled = false
 
 # 日志配置

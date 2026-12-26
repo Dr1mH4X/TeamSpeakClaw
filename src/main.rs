@@ -8,6 +8,7 @@ mod memory;
 mod permission;
 mod prompt;
 mod router;
+mod schedule;
 mod tools;
 mod ui;
 
@@ -45,8 +46,15 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
     let voice_audio = crate::tools::VoiceAudioHandles::default();
     let data_dir = crate::config::data_dir();
     let memory_store = if config.memory.enabled {
-        let store = Arc::new(crate::memory::MemoryStore::open(data_dir).await?);
+        let store = Arc::new(crate::memory::MemoryStore::open(data_dir.clone()).await?);
         ui.step_ok("memory", "enabled");
+        Some(store)
+    } else {
+        None
+    };
+    let schedule_store = if config.schedule.enabled {
+        let store = Arc::new(crate::schedule::ScheduleStore::open(data_dir).await?);
+        ui.step_ok("schedule", "enabled");
         Some(store)
     } else {
         None
@@ -72,6 +80,7 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
         voice_audio.clone(),
         Some(mcp_manager.clone()),
         memory_store.clone(),
+        schedule_store.clone(),
     ));
     ui.step_ok("tools", format!("{} enabled", registry.list_tools().len()));
     let llm = match LlmEngine::new(config.clone()) {
@@ -91,6 +100,7 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
         shutdown: shutdown.clone(),
         voice_audio,
         memory: memory_store,
+        schedule: schedule_store,
         ui: ui.clone(),
     });
     tokio::pin!(run);

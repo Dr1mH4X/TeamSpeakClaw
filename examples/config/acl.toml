@@ -38,6 +38,8 @@
 #   - mcp_tools: 外部 MCP 工具目录与按需加载入口（拥有 "*" 或任一 mcp:<server>:* / mcp:<server>:<raw_tool> 权限时自动暴露）
 #   - memory: 读写持久化记忆（跨平台身份绑定与修改他人档案需另授 memory:bind 或 "*"）
 #   - memory:bind: 在 memory 基础上允许跨平台身份绑定与修改他人档案
+#   - schedule: 创建、查看与取消确定性定时提醒（到点直接发送，不触发 LLM 回合）
+#   - schedule:tts: 在 schedule 基础上允许创建带 TeamSpeak 语音 TTS 播报的定时提醒
 
 # 6 Server Admin：全部技能，并可对受保护组的成员执行踢出/封禁
 [[rules]]
@@ -56,7 +58,8 @@ allowed_tools = [
   "get_client_info",
   "music_control",
   "voice_replay",
-  "memory"
+  "memory",
+  "schedule"
 ]
 can_target_admins = false
 
@@ -82,7 +85,9 @@ allowed_tools = [
   "music_control",
   "kick_client",
   "voice_replay",
-  "memory"
+  "memory",
+  "schedule",
+  "schedule:tts"
 ]
 can_target_admins = false
 

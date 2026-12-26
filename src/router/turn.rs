@@ -953,6 +953,7 @@ mod tests {
                     caller_name: "test".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
+                    reply_target_mode: 2,
                     im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
                         crate::config::AclConfig::default(),
@@ -1277,6 +1278,7 @@ mod tests {
                     caller_name: "test".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
+                    reply_target_mode: 2,
                     im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
                         crate::config::AclConfig::default(),
@@ -1413,6 +1415,7 @@ mod tests {
             crate::tools::VoiceAudioHandles::default(),
             None,
             None,
+            None,
         );
         let source = SessionSource::TeamSpeak {
             uid: "music-turn-test".to_string(),
@@ -1447,6 +1450,7 @@ mod tests {
                     caller_name: "tester".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
+                    reply_target_mode: 2,
                     im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
                         crate::config::AclConfig::default(),
@@ -1619,6 +1623,7 @@ mod tests {
             crate::tools::VoiceAudioHandles::default(),
             Some(mcp),
             None,
+            None,
         );
         let source = SessionSource::TeamSpeak {
             uid: "mcp-turn-test".to_string(),
@@ -1653,6 +1658,7 @@ mod tests {
                 caller_name: "tester".to_string(),
                 caller_groups: Vec::new(),
                 caller_channel_group_id: 0,
+                reply_target_mode: 2,
                 im_origin: None,
                 gate: Arc::new(crate::permission::PermissionGate::new(
                     crate::config::AclConfig::default(),
@@ -1691,6 +1697,7 @@ mod tests {
                 caller_name: "tester".to_string(),
                 caller_groups: Vec::new(),
                 caller_channel_group_id: 0,
+                reply_target_mode: 2,
                 im_origin: None,
                 gate: Arc::new(crate::permission::PermissionGate::new(
                     crate::config::AclConfig::default(),

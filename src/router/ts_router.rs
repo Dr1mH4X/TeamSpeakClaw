@@ -215,14 +215,19 @@ impl EventRouter {
         let (online_clients, invoker_channel) =
             self.adapter.list_clients_json(event.invoker_id).await;
         let caller_key = PlatformKey::for_ts(&session_uid);
-        let hot_memory =
-            crate::router::build_turn_extras(self.memory.as_ref(), caller_key.as_ref()).await;
+        let (local_now, hot_memory) = crate::router::build_turn_extras(
+            &self.config,
+            self.memory.as_ref(),
+            caller_key.as_ref(),
+        )
+        .await;
 
         let user_ctx = crate::prompt::context::ts_context_with_extras(
             &event.invoker_name,
             event.invoker_id,
             invoker_channel,
             &online_clients,
+            local_now.as_deref(),
             hot_memory.as_deref(),
         );
 
@@ -278,6 +283,7 @@ impl EventRouter {
                             caller_name: event.invoker_name.clone(),
                             caller_groups: groups.clone(),
                             caller_channel_group_id: channel_group_id,
+                            reply_target_mode: reply_mode,
                             connectors: self.connectors.clone(),
                         },
                         self.gate.clone(),

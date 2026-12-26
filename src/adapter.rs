@@ -18,12 +18,13 @@ use crate::adapter::im::{ConnectorRegistry, ConnectorState};
 use crate::adapter::lifecycle::{
     retry_after_failure, FailureKind, ReconnectState, RetryAction, SessionCompletion,
 };
-use crate::adapter::reconnect::wait_with_timeout;
+use crate::adapter::reconnect::{join_or_abort, wait_with_timeout};
 use crate::config::AppConfig;
 use crate::llm::LlmEngine;
 use crate::memory::MemoryStore;
 use crate::permission::PermissionGate;
 use crate::router::{EventRouter, ImRouterHandles, RouterContext, RouterExit};
+use crate::schedule::{ScheduleRunnerHandles, ScheduleStore};
 use crate::tools::ToolRegistry;
 use crate::ui::{ImUiStatus, Ui};
 
@@ -117,6 +118,7 @@ pub struct AdapterHandles {
     pub shutdown: CancellationToken,
     pub voice_audio: crate::tools::VoiceAudioHandles,
     pub memory: Option<Arc<MemoryStore>>,
+    pub schedule: Option<Arc<ScheduleStore>>,
     pub ui: Ui,
 }
 
@@ -124,6 +126,62 @@ struct ConnectedTs {
     adapter: Arc<TsAdapter>,
     event_rx: broadcast::Receiver<TsEvent>,
     disconnect_rx: watch::Receiver<bool>,
+}
+
+/// 保护会话级定时提醒后台运行器：会话退出、headless 故障或 future 被丢弃时立即取消并回收任务。
+struct ScheduleRunnerGuard {
+    shutdown: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ScheduleRunnerGuard {
+    fn spawn(
+        schedule: Option<Arc<ScheduleStore>>,
+        config: Arc<AppConfig>,
+        ts_adapter: Arc<TsAdapter>,
+        connectors: Option<Arc<ConnectorRegistry>>,
+        voice_audio: crate::tools::VoiceAudioHandles,
+        parent_shutdown: &CancellationToken,
+    ) -> Self {
+        let child_shutdown = parent_shutdown.child_token();
+        let handle = schedule.map(|store| {
+            let runner_shutdown = child_shutdown.clone();
+            tokio::spawn(crate::schedule::run(
+                ScheduleRunnerHandles {
+                    store,
+                    config,
+                    ts_adapter,
+                    connectors,
+                    voice_audio,
+                },
+                runner_shutdown,
+            ))
+        });
+        Self {
+            shutdown: child_shutdown,
+            handle,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.shutdown.cancel();
+        if let Some(mut handle) = self.handle.take() {
+            if let Err(error) =
+                join_or_abort(&mut handle, "schedule runner", COMPONENT_SHUTDOWN_TIMEOUT).await
+            {
+                warn!("Failed to stop schedule runner cleanly: {error}");
+            }
+        }
+    }
+}
+
+impl Drop for ScheduleRunnerGuard {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 pub async fn run(handles: AdapterHandles) -> Result<()> {
@@ -135,6 +193,7 @@ pub async fn run(handles: AdapterHandles) -> Result<()> {
         shutdown,
         voice_audio,
         memory,
+        schedule,
         ui,
     } = handles;
     let wakeword_models = if config.headless.wakeword.enabled {
@@ -195,6 +254,7 @@ pub async fn run(handles: AdapterHandles) -> Result<()> {
                     shutdown.clone(),
                     voice_audio.clone(),
                     wakeword_models.clone(),
+                    schedule.clone(),
                 )
                 .await;
 
@@ -254,6 +314,7 @@ async fn run_connected_session(
     shutdown: CancellationToken,
     voice_audio: crate::tools::VoiceAudioHandles,
     wakeword_models: Option<Arc<WakewordModels>>,
+    schedule: Option<Arc<ScheduleStore>>,
 ) -> SessionCompletion {
     let ConnectedTs {
         adapter,
@@ -326,6 +387,7 @@ async fn run_connected_session(
         )));
     }
 
+    let schedule_voice_audio = voice_audio.clone();
     let headless_runtime = match headless::Runtime::start(
         context.config.clone(),
         context.gate.clone(),
@@ -362,6 +424,16 @@ async fn run_connected_session(
         }
     };
 
+    // 定时提醒运行器归属当前已连接会话：在 headless 就绪后启动，会话退出或异常时先停机再回收连接器与适配器。
+    let schedule_guard = ScheduleRunnerGuard::spawn(
+        schedule,
+        context.config.clone(),
+        adapter.clone(),
+        connectors.clone(),
+        schedule_voice_audio,
+        &shutdown,
+    );
+
     // 将 routers future 严格限定在独立作用域内：若 headless 组件故障抢先退出，
     // routers 立即释放并触发 IM 路由任务停机/中止，避免僵尸任务残留至断连清理或下一次重连。
     let result = {
@@ -384,6 +456,7 @@ async fn run_connected_session(
         }
     };
 
+    schedule_guard.shutdown().await;
     stop_status_tasks(&mut status_tasks).await;
     shutdown_im_connectors(connectors.as_deref(), &im_shutdown).await;
     headless_runtime.shutdown().await;
@@ -520,7 +593,7 @@ async fn disconnect_adapter(adapter: &TsAdapter) {
 mod tests {
     use super::{
         aggregate_im_status, format_terminal_disconnect_error, load_wakeword_models,
-        wait_headless_failure, wait_with_timeout,
+        wait_headless_failure, wait_with_timeout, ScheduleRunnerGuard,
     };
     use crate::adapter::im::ConnectorState;
     use crate::config::AppConfig;
@@ -599,5 +672,55 @@ mod tests {
             without_cause.to_string(),
             "TeamSpeak session terminated permanently"
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_runner_guard_stops_cleanly_on_shutdown_and_drop() {
+        use crate::adapter::headless::TsAdapter;
+        use crate::schedule::ScheduleStore;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = std::env::temp_dir().join(format!("tsc-adapter-sch-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(ScheduleStore::open(dir.clone()).await.unwrap());
+        let client = Arc::new(tsclient_rs::Client::new(
+            tsclient_rs::generate_identity(8),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            tsclient_rs::ClientOptions::default(),
+        ));
+        let adapter = TsAdapter::for_test(client);
+        let parent = CancellationToken::new();
+
+        // Explicit shutdown stops child token and joins cleanly without cancelling parent
+        let guard = ScheduleRunnerGuard::spawn(
+            Some(store.clone()),
+            Arc::new(AppConfig::default()),
+            adapter.clone(),
+            None,
+            crate::tools::VoiceAudioHandles::default(),
+            &parent,
+        );
+        let child = guard.shutdown.clone();
+        guard.shutdown().await;
+        assert!(child.is_cancelled());
+        assert!(!parent.is_cancelled());
+
+        // Drop guard cancels child token and aborts runner task
+        let child_drop = {
+            let guard = ScheduleRunnerGuard::spawn(
+                Some(store),
+                Arc::new(AppConfig::default()),
+                adapter,
+                None,
+                crate::tools::VoiceAudioHandles::default(),
+                &parent,
+            );
+            guard.shutdown.clone()
+        };
+        assert!(child_drop.is_cancelled());
+        assert!(!parent.is_cancelled());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

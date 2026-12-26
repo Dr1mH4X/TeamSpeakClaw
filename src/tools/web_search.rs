@@ -310,6 +310,7 @@ mod tests {
             caller_name: "test".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            reply_target_mode: 0,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(config),
@@ -391,6 +392,7 @@ mod tests {
             VoiceAudioHandles::default(),
             None,
             None,
+            None,
         );
         let mut tool = WebSearch::new(provider);
         tool.endpoint = endpoint;
@@ -409,6 +411,7 @@ mod tests {
             let registry = ToolRegistry::with_defaults(
                 Arc::new(configured(provider)),
                 VoiceAudioHandles::default(),
+                None,
                 None,
                 None,
             );
@@ -678,6 +681,7 @@ mod tests {
             VoiceAudioHandles::default(),
             None,
             None,
+            None,
         );
         let result = registry
             .execute_tool(
@@ -701,6 +705,7 @@ mod tests {
         let registry = ToolRegistry::with_defaults(
             Arc::new(config.clone()),
             VoiceAudioHandles::default(),
+            None,
             None,
             None,
         );

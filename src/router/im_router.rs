@@ -206,12 +206,17 @@ impl ImRouter {
             sender_id: event.sender_id.clone(),
         };
         let caller_key = PlatformKey::for_im(&origin.connector_id, &origin.sender_id);
-        let hot_memory =
-            crate::router::build_turn_extras(self.memory.as_ref(), caller_key.as_ref()).await;
+        let (local_now, hot_memory) = crate::router::build_turn_extras(
+            &self.config,
+            self.memory.as_ref(),
+            caller_key.as_ref(),
+        )
+        .await;
         let user_ctx = crate::prompt::context::im_context_with_extras(
             &origin,
             &event.sender_name,
             &online,
+            local_now.as_deref(),
             hot_memory.as_deref(),
         );
         let allowed_tools = self.gate.get_allowed_tools(&caller_groups, 0);

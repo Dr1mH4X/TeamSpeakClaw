@@ -63,6 +63,20 @@ pub fn can_bind_memory_identity(allowed_tools: &[String]) -> bool {
         .any(|rule| matches!(rule.as_str(), "*" | "memory:bind"))
 }
 
+/// 校验调用者是否被授权使用 `schedule` 工具（`*`、`schedule` 或 `schedule:tts`）。
+pub fn is_schedule_allowed(allowed_tools: &[String]) -> bool {
+    allowed_tools
+        .iter()
+        .any(|rule| matches!(rule.as_str(), "*" | "schedule" | "schedule:tts"))
+}
+
+/// 校验调用者是否被授权创建带 TTS 播报的定时提醒（`*` 或 `schedule:tts`）。
+pub fn can_schedule_tts(allowed_tools: &[String]) -> bool {
+    allowed_tools
+        .iter()
+        .any(|rule| matches!(rule.as_str(), "*" | "schedule:tts"))
+}
+
 pub struct PermissionGate {
     config: AclConfig,
 }
@@ -130,6 +144,14 @@ impl PermissionGate {
         self.config.rules.iter().any(|rule| {
             rule.can_target_admins
                 && self.matches_rule(rule, caller_groups, caller_channel_group_id)
+        })
+    }
+
+    /// 校验调用者是否拥有管理员覆盖权限：命中任一 `can_target_admins == true` 或允许 `"*"` 的规则。
+    pub fn has_admin_override(&self, caller_groups: &[u32], caller_channel_group_id: u32) -> bool {
+        self.config.rules.iter().any(|rule| {
+            self.matches_rule(rule, caller_groups, caller_channel_group_id)
+                && (rule.can_target_admins || rule.allowed_tools.iter().any(|t| t == "*"))
         })
     }
 }
@@ -315,7 +337,7 @@ mod tests {
 
         for denied in [
             tools(&[]),
-            tools(&["web_search"]),
+            tools(&["web_search", "schedule"]),
             tools(&["memory:"]),
             tools(&["memory:*"]),
             tools(&["memory:read"]),
@@ -331,5 +353,103 @@ mod tests {
                 "unexpected memory:bind allow for {denied:?}"
             );
         }
+    }
+
+    #[test]
+    fn schedule_acl_helpers_distinguish_base_access_and_tts() {
+        let wildcard = tools(&["*"]);
+        assert!(is_schedule_allowed(&wildcard));
+        assert!(can_schedule_tts(&wildcard));
+
+        let base = tools(&["schedule"]);
+        assert!(is_schedule_allowed(&base));
+        assert!(!can_schedule_tts(&base));
+
+        let tts = tools(&["schedule:tts"]);
+        assert!(is_schedule_allowed(&tts));
+        assert!(can_schedule_tts(&tts));
+
+        let mixed = tools(&["poke_client", "schedule:tts"]);
+        assert!(is_schedule_allowed(&mixed));
+        assert!(can_schedule_tts(&mixed));
+
+        for denied in [
+            tools(&[]),
+            tools(&["web_search", "memory"]),
+            tools(&["schedule:"]),
+            tools(&["schedule:*"]),
+            tools(&["schedule:text"]),
+            tools(&["schedule:tts:extra"]),
+            tools(&["schedule_tts"]),
+        ] {
+            assert!(
+                !is_schedule_allowed(&denied),
+                "unexpected schedule allow for {denied:?}"
+            );
+            assert!(
+                !can_schedule_tts(&denied),
+                "unexpected schedule:tts allow for {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_admin_override_checks_matching_can_target_admins_or_wildcard_rules() {
+        let gate = PermissionGate::new(AclConfig {
+            rules: vec![
+                AclRule {
+                    server_group_ids: vec![8],
+                    channel_group_ids: Vec::new(),
+                    allowed_tools: tools(&["memory", "schedule:tts"]),
+                    can_target_admins: false,
+                },
+                AclRule {
+                    server_group_ids: vec![6],
+                    channel_group_ids: Vec::new(),
+                    allowed_tools: tools(&["kick_client"]),
+                    can_target_admins: true,
+                },
+                AclRule {
+                    server_group_ids: vec![7],
+                    channel_group_ids: Vec::new(),
+                    allowed_tools: tools(&["*"]),
+                    can_target_admins: false,
+                },
+                AclRule {
+                    server_group_ids: vec![9],
+                    channel_group_ids: vec![42],
+                    allowed_tools: tools(&["*"]),
+                    can_target_admins: false,
+                },
+                AclRule {
+                    server_group_ids: Vec::new(),
+                    channel_group_ids: vec![99],
+                    allowed_tools: Vec::new(),
+                    can_target_admins: true,
+                },
+            ],
+            acl: AclSettings::default(),
+        });
+
+        // 普通组无管理员覆盖
+        assert!(!gate.has_admin_override(&[8], 0));
+        // 未命中任何规则无管理员覆盖
+        assert!(!gate.has_admin_override(&[100], 0));
+        // 命中 can_target_admins == true
+        assert!(gate.has_admin_override(&[6], 0));
+        // 命中 allowed_tools 含 "*"（即使 can_target_admins == false）
+        assert!(gate.has_admin_override(&[7], 0));
+        // 多组并集命中其一
+        assert!(gate.has_admin_override(&[8, 7], 0));
+        // 服务器组 + 频道组联合规则需同时匹配
+        assert!(!gate.has_admin_override(&[9], 0));
+        assert!(!gate.has_admin_override(&[8], 42));
+        assert!(gate.has_admin_override(&[9], 42));
+        // 仅频道组规则命中 can_target_admins == true
+        assert!(gate.has_admin_override(&[], 99));
+
+        // 空规则表默认拒绝
+        let empty_gate = PermissionGate::new(AclConfig::default());
+        assert!(!empty_gate.has_admin_override(&[6], 99));
     }
 }
