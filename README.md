@@ -54,7 +54,7 @@ TeamSpeakClaw 是一个基于 LLM (大语言模型) 的 TeamSpeak 智能助手�
 
 ## 社区
 
-- [OpenTeamSpeak Telegram 群组](https://t.me/+6SV537naGlg2NmRl) — FlSpeak 与 TeamSpeakClaw 交流及正式版发版通知。
+- [OpenTeamSpeak 社区](https://t.me/+6SV537naGlg2NmRl)
 
 ## 致谢
 

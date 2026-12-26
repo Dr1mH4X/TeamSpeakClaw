@@ -52,7 +52,7 @@ It connects to your TeamSpeak server via a headless client, allowing users to in
 
 ## Community
 
-- [OpenTeamSpeak Telegram Group](https://t.me/+6SV537naGlg2NmRl) — Discussion and formal release notifications for FlSpeak and TeamSpeakClaw.
+- [OpenTeamSpeak Community](https://t.me/+6SV537naGlg2NmRl)
 
 ## Acknowledgements
 
