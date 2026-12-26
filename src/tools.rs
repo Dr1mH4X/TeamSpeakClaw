@@ -1385,10 +1385,34 @@ mod tests {
     #[test]
     fn all_tool_schemas_obey_shape_order_and_size_budgets() {
         use crate::config::web_search::{SearchProvider, WebSearchConfig};
-        use crate::config::VoiceReplayConfig;
+        use crate::config::{McpTransport, VoiceReplayConfig};
+        use crate::mcp::{McpCallOutput, McpServerState, McpServerStatus};
 
         const MAX_SINGLE_TOOL_SCHEMA_CHARS: usize = 2_500;
+        const MAX_MCP_TOOLS_SCHEMA_CHARS: usize = 1_000;
         const MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS: usize = 8_000;
+
+        let mock_mcp = Arc::new(McpManager::for_mock_servers(
+            vec![McpServerStatus {
+                name: "docs".to_string(),
+                description: String::new(),
+                transport: McpTransport::StreamableHttp,
+                state: McpServerState::Connected,
+                tool_count: 1,
+                last_error: None,
+            }],
+            Vec::new(),
+            Arc::new(|public_tool, _, _| {
+                Box::pin(async move {
+                    Ok(McpCallOutput {
+                        server: "docs".to_string(),
+                        public_tool,
+                        is_error: false,
+                        text: "ok".to_string(),
+                    })
+                })
+            }),
+        ));
 
         fn assert_valid_schema(schema: &Value) -> &str {
             assert_eq!(schema["type"], "function");
@@ -1468,14 +1492,24 @@ mod tests {
                         web_search: WebSearchConfig { provider },
                         ..AppConfig::default()
                     });
-                    let registry =
-                        ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), None);
+                    let registry = ToolRegistry::with_defaults(
+                        config,
+                        VoiceAudioHandles::default(),
+                        Some(mock_mcp.clone()),
+                    );
                     let schemas = registry.to_tool_schemas(&["*".to_string()]);
-                    assert_eq!(schemas.len(), DEFAULT_TOOLS.len() - 1);
+                    assert_eq!(schemas.len(), DEFAULT_TOOLS.len());
 
                     let mut prev_name: Option<&str> = None;
                     for schema in &schemas {
                         let name = assert_valid_schema(schema);
+                        if name == "mcp_tools" {
+                            let mcp_chars = schema.to_string().chars().count();
+                            assert!(
+                                mcp_chars <= MAX_MCP_TOOLS_SCHEMA_CHARS,
+                                "mcp_tools compact schema is {mcp_chars} chars (budget <= {MAX_MCP_TOOLS_SCHEMA_CHARS})"
+                            );
+                        }
                         if let Some(prev) = prev_name {
                             assert!(
                                 prev < name,
@@ -1499,5 +1533,832 @@ mod tests {
             let schema = module.schema();
             assert_valid_schema(&schema);
         }
+    }
+
+    fn mock_mcp_manager(handler: crate::mcp::supervisor::MockCallHandler) -> Arc<McpManager> {
+        use crate::config::McpTransport;
+        use crate::mcp::{McpServerState, McpServerStatus, McpToolInfo};
+
+        let long_desc = format!("Search docs\n   with   details {}", "x".repeat(220));
+        Arc::new(McpManager::for_mock_servers(
+            vec![
+                McpServerStatus {
+                    name: "docs".to_string(),
+                    description: String::new(),
+                    transport: McpTransport::StreamableHttp,
+                    state: McpServerState::Connected,
+                    tool_count: 3,
+                    last_error: None,
+                },
+                McpServerStatus {
+                    name: "ops".to_string(),
+                    description: "Production operations runner".to_string(),
+                    transport: McpTransport::Stdio,
+                    state: McpServerState::Connected,
+                    tool_count: 1,
+                    last_error: None,
+                },
+                McpServerStatus {
+                    name: "down_srv".to_string(),
+                    description: String::new(),
+                    transport: McpTransport::StreamableHttp,
+                    state: McpServerState::Reconnecting,
+                    tool_count: 0,
+                    last_error: Some("connection refused".to_string()),
+                },
+            ],
+            vec![
+                McpToolInfo {
+                    public_name: "mcp__docs__a_search".to_string(),
+                    server_name: "docs".to_string(),
+                    raw_name: "a_search".to_string(),
+                    description: long_desc,
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": ["q"]
+                    }),
+                },
+                McpToolInfo {
+                    public_name: "mcp__docs__m_read".to_string(),
+                    server_name: "docs".to_string(),
+                    raw_name: "m_read".to_string(),
+                    description: "Read a single wiki page".to_string(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                },
+                McpToolInfo {
+                    public_name: "mcp__docs__z_write".to_string(),
+                    server_name: "docs".to_string(),
+                    raw_name: "z_write".to_string(),
+                    description: "Write documentation entry".to_string(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                },
+                McpToolInfo {
+                    public_name: "mcp__ops__deploy".to_string(),
+                    server_name: "ops".to_string(),
+                    raw_name: "deploy".to_string(),
+                    description: "Deploy production service".to_string(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                },
+            ],
+            handler,
+        ))
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_registration_gates_on_enabled_servers() {
+        use crate::mcp::McpCallOutput;
+
+        let config = Arc::new(AppConfig::default());
+        let reg_none =
+            ToolRegistry::with_defaults(config.clone(), VoiceAudioHandles::default(), None);
+        assert!(!reg_none.list_tools().contains(&"mcp_tools".to_string()));
+        assert!(reg_none
+            .to_tool_schemas(&["*".to_string()])
+            .iter()
+            .all(|s| s["function"]["name"] != "mcp_tools"));
+
+        let empty_mcp = Arc::new(McpManager::for_mock_servers(
+            Vec::new(),
+            Vec::new(),
+            Arc::new(|public_tool, _, _| {
+                Box::pin(async move {
+                    Ok(McpCallOutput {
+                        server: "none".to_string(),
+                        public_tool,
+                        is_error: false,
+                        text: String::new(),
+                    })
+                })
+            }),
+        ));
+        let reg_empty = ToolRegistry::with_defaults(
+            config.clone(),
+            VoiceAudioHandles::default(),
+            Some(empty_mcp),
+        );
+        assert!(!reg_empty.list_tools().contains(&"mcp_tools".to_string()));
+        let not_found_entry = reg_empty
+            .execute_tool(
+                &ToolCall {
+                    id: "m0".to_string(),
+                    name: "mcp_tools".to_string(),
+                    arguments: json!({"action": "list"}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &["*".to_string()],
+            )
+            .await;
+        assert_eq!(not_found_entry, "Tool not found");
+        let not_found_tool = reg_empty
+            .execute_tool(
+                &ToolCall {
+                    id: "m1".to_string(),
+                    name: "mcp__docs__a_search".to_string(),
+                    arguments: json!({}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &["*".to_string()],
+            )
+            .await;
+        assert_eq!(not_found_tool, "Tool not found");
+
+        let active_mcp = mock_mcp_manager(Arc::new(|public_tool, _, _| {
+            Box::pin(async move {
+                Ok(McpCallOutput {
+                    server: "docs".to_string(),
+                    public_tool,
+                    is_error: false,
+                    text: "ok".to_string(),
+                })
+            })
+        }));
+        let reg_active =
+            ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), Some(active_mcp));
+        assert!(reg_active.list_tools().contains(&"mcp_tools".to_string()));
+    }
+
+    #[tokio::test]
+    async fn mcp_triple_acl_list_filters_atomic_load_and_direct_call_guards() {
+        use crate::mcp::McpCallOutput;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let mcp = mock_mcp_manager(Arc::new(move |public_tool, _, _| {
+            let calls_ref = calls_ref.clone();
+            Box::pin(async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(McpCallOutput {
+                    server: "docs".to_string(),
+                    public_tool,
+                    is_error: false,
+                    text: "search hits".to_string(),
+                })
+            })
+        }));
+        let registry = ToolRegistry::with_defaults(
+            Arc::new(AppConfig::default()),
+            VoiceAudioHandles::default(),
+            Some(mcp),
+        );
+        let cancel = CancellationToken::new();
+
+        // 1. 无 MCP 权限或仅裸写 "mcp_tools" 时，隐藏 schema 并拒绝执行
+        for no_mcp_acl in [
+            vec![],
+            vec!["web_search".to_string()],
+            vec!["mcp_tools".to_string()],
+        ] {
+            let schemas = registry.to_tool_schemas(&no_mcp_acl);
+            assert!(
+                schemas.iter().all(|s| s["function"]["name"] != "mcp_tools"),
+                "{no_mcp_acl:?}"
+            );
+
+            let denied = registry
+                .execute_tool(
+                    &ToolCall {
+                        id: "d1".to_string(),
+                        name: "mcp_tools".to_string(),
+                        arguments: json!({"action": "list"}),
+                    },
+                    unified_context(Platform::TeamSpeak),
+                    &no_mcp_acl,
+                )
+                .await;
+            assert_eq!(denied, "Tool execution denied");
+
+            let denied_direct = registry
+                .execute_tool(
+                    &ToolCall {
+                        id: "d2".to_string(),
+                        name: "mcp__docs__a_search".to_string(),
+                        arguments: json!({}),
+                    },
+                    unified_context(Platform::TeamSpeak),
+                    &no_mcp_acl,
+                )
+                .await;
+            assert_eq!(denied_direct, "Tool execution denied");
+
+            let denied_unknown = registry
+                .execute_tool(
+                    &ToolCall {
+                        id: "d3".to_string(),
+                        name: "mcp__unknown__ghost".to_string(),
+                        arguments: json!({}),
+                    },
+                    unified_context(Platform::TeamSpeak),
+                    &no_mcp_acl,
+                )
+                .await;
+            assert_eq!(denied_unknown, "Tool execution denied");
+        }
+
+        // 2. 精确工具授权：mcp_tools 可见，list 仅展示被授权服务器与工具，且单行摘要 <= 160 字符
+        let single_acl = vec!["mcp:docs:a_search".to_string()];
+        assert!(registry
+            .to_tool_schemas(&single_acl)
+            .iter()
+            .any(|s| s["function"]["name"] == "mcp_tools"));
+        let state = TurnToolState::default();
+        let list_raw = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "l1".to_string(),
+                    name: "mcp_tools".to_string(),
+                    arguments: json!({"action": "list"}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &single_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+        let servers = list_val["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "docs");
+        assert_eq!(servers[0]["transport"], "streamable-http");
+        assert_eq!(servers[0]["state"], "connected");
+        assert_eq!(servers[0]["tools"], 1);
+        assert!(
+            servers[0].get("description").is_none(),
+            "empty cloud server description must be omitted from list output"
+        );
+        let tools_arr = list_val["tools"].as_array().unwrap();
+        assert_eq!(tools_arr.len(), 1);
+        let entry = tools_arr[0].as_str().unwrap();
+        assert!(!entry.contains('\n'), "catalog entry must be single-line");
+        let summary = entry.split_once(": ").unwrap().1;
+        assert!(
+            summary.chars().count() <= 160,
+            "summary exceeded 160 chars: {}",
+            summary.chars().count()
+        );
+        assert!(entry.starts_with("mcp__docs__a_search [docs]: Search docs with details"));
+
+        // 3. 通配授权 "*" 下，list 暴露 reconnecting 服务器状态与 last_error，且 server/query 过滤生效
+        let all_acl = vec!["*".to_string()];
+        let full_list: Value = serde_json::from_str(
+            &registry
+                .execute_tool_in_turn(
+                    &ToolCall {
+                        id: "l2".to_string(),
+                        name: "mcp_tools".to_string(),
+                        arguments: json!({"action": "list"}),
+                    },
+                    unified_context(Platform::TeamSpeak),
+                    &all_acl,
+                    &state,
+                    &cancel,
+                )
+                .await,
+        )
+        .unwrap();
+        let down_srv = full_list["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "down_srv")
+            .unwrap();
+        assert_eq!(down_srv["state"], "reconnecting");
+        assert_eq!(down_srv["error"], "connection refused");
+        assert!(
+            down_srv.get("description").is_none(),
+            "empty cloud server description must be omitted from list output"
+        );
+
+        let by_server: Value = serde_json::from_str(
+            &registry
+                .execute_tool_in_turn(
+                    &ToolCall {
+                        id: "l3".to_string(),
+                        name: "mcp_tools".to_string(),
+                        arguments: json!({"action": "list", "server": "ops"}),
+                    },
+                    unified_context(Platform::TeamSpeak),
+                    &all_acl,
+                    &state,
+                    &cancel,
+                )
+                .await,
+        )
+        .unwrap();
+        assert_eq!(by_server["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            by_server["servers"][0]["description"],
+            "Production operations runner"
+        );
+        assert_eq!(by_server["tools"].as_array().unwrap().len(), 1);
+        assert!(by_server["tools"][0]
+            .as_str()
+            .unwrap()
+            .contains("mcp__ops__deploy"));
+
+        let by_query: Value = serde_json::from_str(
+            &registry
+                .execute_tool_in_turn(
+                    &ToolCall {
+                        id: "l4".to_string(),
+                        name: "mcp_tools".to_string(),
+                        arguments: json!({"action": "list", "query": "WIKI PAGE"}),
+                    },
+                    unified_context(Platform::TeamSpeak),
+                    &all_acl,
+                    &state,
+                    &cancel,
+                )
+                .await,
+        )
+        .unwrap();
+        assert_eq!(by_query["tools"].as_array().unwrap().len(), 1);
+        assert!(by_query["tools"][0]
+            .as_str()
+            .unwrap()
+            .contains("mcp__docs__m_read"));
+
+        // 4. load 原子拒绝：任一工具未授权或不存在时，整个请求失败且不污染 TurnToolState
+        for bad_args in [
+            json!({"action": "list", "tools": ["mcp__docs__a_search"]}),
+            json!({"action": "list", "unknown_field": true}),
+            json!({"action": "load"}),
+            json!({"action": "load", "tools": ["mcp__docs__a_search"], "server": "docs"}),
+            json!({"action": "load", "tools": ["mcp__docs__a_search"], "query": "doc"}),
+            json!({"action": "load", "tools": ["mcp__docs__a_search", "mcp__docs__z_write"]}),
+            json!({"action": "load", "tools": ["mcp__docs__a_search", "mcp__docs__missing"]}),
+            json!({"action": "load", "tools": []}),
+        ] {
+            let err = registry
+                .execute_tool_in_turn(
+                    &ToolCall {
+                        id: "bad-load".to_string(),
+                        name: "mcp_tools".to_string(),
+                        arguments: bad_args,
+                    },
+                    unified_context(Platform::TeamSpeak),
+                    &single_acl,
+                    &state,
+                    &cancel,
+                )
+                .await;
+            assert!(err.starts_with("Tool execution failed:"), "{err}");
+            assert!(state.loaded_mcp_tool_names().is_empty());
+        }
+
+        // 5. 未加载直接调用：授权工具给出 load 纠正提示；未授权工具直接拒调；未知工具在有权限时给 list 提示
+        let unloaded_allowed = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "u1".to_string(),
+                    name: "mcp__docs__a_search".to_string(),
+                    arguments: json!({"q": "rust"}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &single_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert!(unloaded_allowed.contains("not loaded in this turn"));
+        assert!(unloaded_allowed.contains(r#"{"action":"load","tools":["mcp__docs__a_search"]}"#));
+
+        let unloaded_denied = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "u2".to_string(),
+                    name: "mcp__docs__z_write".to_string(),
+                    arguments: json!({}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &single_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert_eq!(unloaded_denied, "Tool execution denied");
+
+        let unloaded_unknown = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "u3".to_string(),
+                    name: "mcp__docs__missing".to_string(),
+                    arguments: json!({}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &single_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert!(unloaded_unknown.contains("not loaded or unavailable"));
+        assert!(unloaded_unknown.contains(r#"{"action":"list"}"#));
+
+        // 6. 加载后调用成功；若后续 ACL 收紧则执行期和 schema 导出均再次拦截
+        let loaded_ok: Value = serde_json::from_str(
+            &registry
+                .execute_tool_in_turn(
+                    &ToolCall {
+                        id: "ok-load".to_string(),
+                        name: "mcp_tools".to_string(),
+                        arguments: json!({"action": "load", "tools": ["mcp__docs__a_search"]}),
+                    },
+                    unified_context(Platform::TeamSpeak),
+                    &single_acl,
+                    &state,
+                    &cancel,
+                )
+                .await,
+        )
+        .unwrap();
+        assert_eq!(loaded_ok["ok"], true);
+        assert_eq!(loaded_ok["loaded"], json!(["mcp__docs__a_search"]));
+
+        let revoked_acl = vec!["mcp:ops:*".to_string()];
+        assert!(registry
+            .to_tool_schemas_for_turn(&revoked_acl, &state)
+            .iter()
+            .all(|s| s["function"]["name"] != "mcp__docs__a_search"));
+        let revoked_exec = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "revoked".to_string(),
+                    name: "mcp__docs__a_search".to_string(),
+                    arguments: json!({"q": "rust"}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &revoked_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert_eq!(revoked_exec, "Tool execution denied");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let exec_raw = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "exec-ok".to_string(),
+                    name: "mcp__docs__a_search".to_string(),
+                    arguments: json!({"q": "rust"}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &single_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let exec_val: Value = serde_json::from_str(&exec_raw).unwrap();
+        assert_eq!(exec_val["status"], "ok");
+        assert_eq!(exec_val["trust"], "untrusted_external");
+        assert_eq!(exec_val["server"], "docs");
+        assert_eq!(exec_val["tool"], "mcp__docs__a_search");
+        assert_eq!(exec_val["truncated"], false);
+        assert!(exec_val["result"].as_str().unwrap().contains("search hits"));
+    }
+
+    #[tokio::test]
+    async fn mixed_music_and_mcp_loads_preserve_prefix_cache_order() {
+        use crate::mcp::McpCallOutput;
+
+        let config = Arc::new(AppConfig {
+            music_backend: Some(MusicBackendConfig {
+                backend: "tsbot_backend".to_string(),
+                base_url: "http://127.0.0.1:1".to_string(),
+                musicbot_name: "TSBot".to_string(),
+            }),
+            ..AppConfig::default()
+        });
+        let mcp = mock_mcp_manager(Arc::new(|public_tool, _, _| {
+            Box::pin(async move {
+                Ok(McpCallOutput {
+                    server: "docs".to_string(),
+                    public_tool,
+                    is_error: false,
+                    text: "ok".to_string(),
+                })
+            })
+        }));
+        let registry = ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), Some(mcp));
+        let state = TurnToolState::default();
+        let all_acl = vec!["*".to_string()];
+        let cancel = CancellationToken::new();
+
+        let base_names: Vec<String> = registry
+            .to_tool_schemas(&all_acl)
+            .iter()
+            .map(|s| s["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        let tail_names = |state: &TurnToolState| -> Vec<String> {
+            let full: Vec<String> = registry
+                .to_tool_schemas_for_turn(&all_acl, state)
+                .iter()
+                .map(|s| s["function"]["name"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(&full[..base_names.len()], base_names.as_slice());
+            full[base_names.len()..].to_vec()
+        };
+
+        // 1. 加载 music_queue
+        let _ = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "s1".to_string(),
+                    name: "music_control".to_string(),
+                    arguments: json!({"action": "load_modules", "modules": ["music_queue"]}),
+                },
+                tsbot_context("http://127.0.0.1:1"),
+                &all_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert_eq!(tail_names(&state), vec!["music_queue"]);
+
+        // 2. 乱序且带重复地加载 MCP 工具，按字典序确定性追加在 music_queue 后
+        let res1: Value = serde_json::from_str(
+            &registry
+                .execute_tool_in_turn(
+                    &ToolCall {
+                        id: "s2".to_string(),
+                        name: "mcp_tools".to_string(),
+                        arguments: json!({
+                            "action": "load",
+                            "tools": ["mcp__docs__z_write", "mcp__docs__a_search", "mcp__docs__z_write"]
+                        }),
+                    },
+                    tsbot_context("http://127.0.0.1:1"),
+                    &all_acl,
+                    &state,
+                    &cancel,
+                )
+                .await,
+        )
+        .unwrap();
+        assert_eq!(
+            res1["loaded"],
+            json!(["mcp__docs__a_search", "mcp__docs__z_write"])
+        );
+        assert_eq!(res1["already_loaded"], json!([]));
+        assert_eq!(
+            tail_names(&state),
+            vec!["music_queue", "mcp__docs__a_search", "mcp__docs__z_write"]
+        );
+
+        // 3. 再加载 music_extras，追到末尾
+        let _ = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "s3".to_string(),
+                    name: "music_control".to_string(),
+                    arguments: json!({"action": "load_modules", "modules": ["music_extras"]}),
+                },
+                tsbot_context("http://127.0.0.1:1"),
+                &all_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert_eq!(
+            tail_names(&state),
+            vec![
+                "music_queue",
+                "mcp__docs__a_search",
+                "mcp__docs__z_write",
+                "music_extras"
+            ]
+        );
+
+        // 4. 再次加载新旧混合 MCP 工具，已有工具不重复，新工具仅追到末尾
+        let res2: Value = serde_json::from_str(
+            &registry
+                .execute_tool_in_turn(
+                    &ToolCall {
+                        id: "s4".to_string(),
+                        name: "mcp_tools".to_string(),
+                        arguments: json!({
+                            "action": "load",
+                            "tools": ["mcp__docs__m_read", "mcp__docs__a_search"]
+                        }),
+                    },
+                    tsbot_context("http://127.0.0.1:1"),
+                    &all_acl,
+                    &state,
+                    &cancel,
+                )
+                .await,
+        )
+        .unwrap();
+        assert_eq!(res2["loaded"], json!(["mcp__docs__m_read"]));
+        assert_eq!(res2["already_loaded"], json!(["mcp__docs__a_search"]));
+        assert_eq!(
+            res2["active_tools"],
+            json!([
+                "mcp__docs__a_search",
+                "mcp__docs__z_write",
+                "mcp__docs__m_read"
+            ])
+        );
+        assert_eq!(
+            tail_names(&state),
+            vec![
+                "music_queue",
+                "mcp__docs__a_search",
+                "mcp__docs__z_write",
+                "music_extras",
+                "mcp__docs__m_read",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_oversized_output_shrinks_envelope_and_cancellation_aborts_cleanly() {
+        use crate::mcp::McpCallOutput;
+
+        let mcp = mock_mcp_manager(Arc::new(|public_tool, args, cancel| {
+            Box::pin(async move {
+                if args.get("q").and_then(Value::as_str) == Some("hang") {
+                    cancel.cancelled().await;
+                    return Err(McpCallError::Cancelled {
+                        public_name: public_tool,
+                    });
+                }
+                Ok(McpCallOutput {
+                    server: "docs".to_string(),
+                    public_tool,
+                    is_error: false,
+                    text: "文档片段📄".repeat(MAX_TOOL_OUTPUT_CHARS),
+                })
+            })
+        }));
+        let registry = ToolRegistry::with_defaults(
+            Arc::new(AppConfig::default()),
+            VoiceAudioHandles::default(),
+            Some(mcp),
+        );
+        let state = TurnToolState::default();
+        let all_acl = vec!["*".to_string()];
+        let cancel = CancellationToken::new();
+
+        let _ = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "load".to_string(),
+                    name: "mcp_tools".to_string(),
+                    arguments: json!({"action": "load", "tools": ["mcp__docs__a_search"]}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &all_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+
+        let oversized = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "big".to_string(),
+                    name: "mcp__docs__a_search".to_string(),
+                    arguments: json!({"q": "big"}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &all_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert!(oversized.chars().count() <= MAX_TOOL_OUTPUT_CHARS);
+        let parsed: Value = serde_json::from_str(&oversized).expect("valid JSON envelope");
+        assert_eq!(parsed["trust"], "untrusted_external");
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["server"], "docs");
+        assert_eq!(parsed["tool"], "mcp__docs__a_search");
+        assert!(parsed["result"]
+            .as_str()
+            .unwrap()
+            .ends_with(TOOL_OUTPUT_TRUNCATION_NOTICE));
+
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            canceller.cancel();
+        });
+        let cancelled = registry
+            .execute_tool_in_turn(
+                &ToolCall {
+                    id: "cancel".to_string(),
+                    name: "mcp__docs__a_search".to_string(),
+                    arguments: json!({"q": "hang"}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &all_acl,
+                &state,
+                &cancel,
+            )
+            .await;
+        assert_eq!(cancelled, "Tool execution cancelled");
+    }
+
+    #[tokio::test]
+    async fn mcp_list_surfaces_bounded_local_description_and_omits_empty() {
+        use crate::config::McpTransport;
+        use crate::mcp::{McpCallOutput, McpServerState, McpServerStatus};
+
+        let exact_160 = "x".repeat(160);
+        let oversized_desc = format!("  Local\n  workspace   tools {} ", "a".repeat(220));
+        let mcp = Arc::new(McpManager::for_mock_servers(
+            vec![
+                McpServerStatus {
+                    name: "local_brief".to_string(),
+                    description: "  Read\n  project   files  ".to_string(),
+                    transport: McpTransport::Stdio,
+                    state: McpServerState::Connected,
+                    tool_count: 0,
+                    last_error: None,
+                },
+                McpServerStatus {
+                    name: "local_exact".to_string(),
+                    description: exact_160.clone(),
+                    transport: McpTransport::Stdio,
+                    state: McpServerState::Connected,
+                    tool_count: 0,
+                    last_error: None,
+                },
+                McpServerStatus {
+                    name: "local_long".to_string(),
+                    description: oversized_desc,
+                    transport: McpTransport::Stdio,
+                    state: McpServerState::Connected,
+                    tool_count: 0,
+                    last_error: None,
+                },
+                McpServerStatus {
+                    name: "local_blank".to_string(),
+                    description: "   \n\t  ".to_string(),
+                    transport: McpTransport::Stdio,
+                    state: McpServerState::Connected,
+                    tool_count: 0,
+                    last_error: None,
+                },
+                McpServerStatus {
+                    name: "cloud_docs".to_string(),
+                    description: String::new(),
+                    transport: McpTransport::StreamableHttp,
+                    state: McpServerState::Connected,
+                    tool_count: 0,
+                    last_error: None,
+                },
+            ],
+            Vec::new(),
+            Arc::new(|public_tool, _, _| {
+                Box::pin(async move {
+                    Ok(McpCallOutput {
+                        server: "local_brief".to_string(),
+                        public_tool,
+                        is_error: false,
+                        text: "ok".to_string(),
+                    })
+                })
+            }),
+        ));
+
+        let registry = ToolRegistry::with_defaults(
+            Arc::new(AppConfig::default()),
+            VoiceAudioHandles::default(),
+            Some(mcp),
+        );
+        let raw = registry
+            .execute_tool(
+                &ToolCall {
+                    id: "desc-list".to_string(),
+                    name: "mcp_tools".to_string(),
+                    arguments: json!({"action": "list"}),
+                },
+                unified_context(Platform::TeamSpeak),
+                &["*".to_string()],
+            )
+            .await;
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        let servers = parsed["servers"].as_array().unwrap();
+        let by_name = |name: &str| {
+            servers
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap_or_else(|| panic!("missing server {name}"))
+        };
+
+        assert_eq!(by_name("local_brief")["description"], "Read project files");
+        assert_eq!(by_name("local_exact")["description"], exact_160);
+
+        let long_rendered = by_name("local_long")["description"].as_str().unwrap();
+        assert!(!long_rendered.contains('\n'));
+        assert!(long_rendered.starts_with("Local workspace tools "));
+        assert!(long_rendered.ends_with('…'));
+        assert_eq!(long_rendered.chars().count(), 160);
+
+        assert!(by_name("local_blank").get("description").is_none());
+        assert!(by_name("cloud_docs").get("description").is_none());
     }
 }

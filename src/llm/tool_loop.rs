@@ -363,6 +363,50 @@ mod tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn cancellation_during_tool_batch_exits_immediately_before_remaining_calls() {
+        struct BatchCancellingExecutor {
+            calls: AtomicUsize,
+            cancel: CancellationToken,
+        }
+
+        #[async_trait]
+        impl ToolExecutor for BatchCancellingExecutor {
+            fn tool_schemas(&self) -> Vec<Value> {
+                Vec::new()
+            }
+
+            async fn execute(&self, _call: &ToolCall) -> String {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.cancel.cancel();
+                "Tool execution cancelled".to_string()
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let provider = FixedProvider {
+            calls: AtomicUsize::new(0),
+            finish_reason: "tool_calls",
+            tool_calls: tool_calls(2, json!({})),
+        };
+        let executor = BatchCancellingExecutor {
+            calls: AtomicUsize::new(0),
+            cancel: cancel.clone(),
+        };
+        let mut messages = Vec::new();
+        let error = run_tool_loop(&mut messages, &provider, &executor, None, &cancel)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ToolLoopError::Cancelled));
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            messages.iter().all(|m| m["role"] != "tool"),
+            "cancelled tool call must not append tool result message"
+        );
+    }
+
     #[async_trait]
     impl ToolExecutor for CountingExecutor {
         fn tool_schemas(&self) -> Vec<Value> {

@@ -64,4 +64,59 @@ mod tests {
         assert_ne!(c, d);
         assert_eq!(public_tool_name("docs", "search"), "mcp__docs__search");
     }
+
+    fn is_valid_public_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= MAX_PUBLIC_TOOL_NAME_LEN
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    }
+
+    #[test]
+    fn clean_short_names_pass_through_verbatim() {
+        assert_eq!(public_tool_name("fs", "read_file"), "mcp__fs__read_file");
+        assert_eq!(
+            public_tool_name("my-srv_1", "list-dir_2"),
+            "mcp__my-srv_1__list-dir_2"
+        );
+        let exact_64_raw = "a".repeat(64 - "mcp__srv__".len());
+        let exact_64 = public_tool_name("srv", &exact_64_raw);
+        assert_eq!(exact_64.len(), 64);
+        assert_eq!(exact_64, format!("mcp__srv__{exact_64_raw}"));
+    }
+
+    #[test]
+    fn normalizes_illegal_chars_and_avoids_collisions_with_hash_suffix() {
+        let dotted = public_tool_name("srv", "a.b");
+        let underscored = public_tool_name("srv", "a_b");
+        let spaced = public_tool_name("srv", "a b");
+        let unicode = public_tool_name("srv", "查询/结果");
+
+        assert_eq!(underscored, "mcp__srv__a_b");
+        assert!(dotted.starts_with("mcp__srv__a_b_"));
+        assert_eq!(dotted.len(), "mcp__srv__a_b_".len() + 12);
+        assert_ne!(dotted, underscored);
+        assert_ne!(dotted, spaced);
+        assert!(is_valid_public_name(&dotted));
+        assert!(is_valid_public_name(&spaced));
+        assert!(is_valid_public_name(&unicode));
+    }
+
+    #[test]
+    fn truncates_overlong_names_deterministically_without_collision() {
+        let prefix = "x".repeat(60);
+        let first = public_tool_name("github", &format!("{prefix}_alpha"));
+        let second = public_tool_name("github", &format!("{prefix}_beta"));
+
+        assert!(is_valid_public_name(&first));
+        assert!(is_valid_public_name(&second));
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert_ne!(first, second);
+        assert_eq!(
+            first,
+            public_tool_name("github", &format!("{prefix}_alpha"))
+        );
+    }
 }

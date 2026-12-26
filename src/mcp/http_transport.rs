@@ -1026,3 +1026,483 @@ fn bounded_sse_stream(
     );
     SseStream::from_bytes_stream(chunk_stream).boxed()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::{PingRequest, RequestId};
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    fn ping_message() -> ClientJsonRpcMessage {
+        ClientJsonRpcMessage::request(
+            ClientRequest::PingRequest(PingRequest::default()),
+            RequestId::Number(1),
+        )
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_unspecified_link_local_imds_and_multicast() {
+        let client = McpHttpClient::new(None, SecretRedactor::default()).unwrap();
+
+        for always_blocked in [
+            "http://0.0.0.0:8080/mcp",
+            "http://[::]:8080/mcp",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fe80::1]/mcp",
+            "http://[::ffff:169.254.169.254]/mcp",
+            "http://224.0.0.1/mcp",
+        ] {
+            let err = client
+                .post_message(
+                    Arc::from(always_blocked),
+                    ping_message(),
+                    None,
+                    None,
+                    HashMap::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    StreamableHttpError::Client(McpHttpError::BlockedEndpoint(_))
+                ),
+                "client must block {always_blocked}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn allows_loopback_and_handles_protocol_responses_and_size_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+
+            // Request 1: return 202 Accepted
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req_text
+                .to_ascii_lowercase()
+                .contains("accept: text/event-stream, application/json"));
+            sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(sock);
+
+            // Request 2: attached session -> return 404 SessionExpired
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(sock);
+
+            // Request 3: oversized JSON response -> ResponseBodyTooLarge
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let big = "x".repeat(512);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                big.len(),
+                big
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let url = format!("http://{addr}/mcp");
+        let client = McpHttpClient::new(None, SecretRedactor::default()).unwrap();
+
+        let resp1 = client
+            .post_message(
+                Arc::from(url.as_str()),
+                ping_message(),
+                None,
+                None,
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(resp1, StreamableHttpPostResponse::Accepted));
+
+        let resp2 = client
+            .post_message(
+                Arc::from(url.as_str()),
+                ping_message(),
+                Some(Arc::from("sess-1")),
+                None,
+                HashMap::new(),
+            )
+            .await;
+        assert!(matches!(resp2, Err(StreamableHttpError::SessionExpired)));
+
+        let mut tiny_limits = StreamableHttpResponseLimits::default();
+        tiny_limits.max_json_response_size = 64;
+        let resp3 = client
+            .post_message_with_response_limits(
+                Arc::from(url.as_str()),
+                ping_message(),
+                None,
+                None,
+                HashMap::new(),
+                tiny_limits,
+            )
+            .await;
+        assert!(matches!(
+            resp3,
+            Err(StreamableHttpError::ResponseBodyTooLarge { max_size: 64 })
+        ));
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_3xx_on_get_stream_and_delete_and_redacts_error_and_auth_challenges() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+
+            // 1. GET stream returns 302 with text/event-stream — must be rejected
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(sock);
+
+            // 2. DELETE session returns 307 — must be rejected
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(sock);
+
+            // 3. POST returns 400 non-JSON-RPC JSON with secret straddling max_error_response_size (32)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"detail":"prefix_padding_TOP_SECRET_CRED_999"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            drop(sock);
+
+            // 4. POST returns 401 with WWW-Authenticate echoing secret
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\", error_description=\"bad TOP_SECRET_CRED_999\"\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+
+        let redactor = SecretRedactor::from_secrets(&["TOP_SECRET_CRED_999"], &BTreeMap::new());
+        let client = McpHttpClient::new(None, redactor).unwrap();
+        let uri: Arc<str> = Arc::from(format!("http://{addr}/mcp"));
+
+        let get_err = client
+            .get_stream(uri.clone(), None, None, None, HashMap::new())
+            .await
+            .err()
+            .expect("HTTP 302 on get_stream must fail");
+        assert!(
+            matches!(get_err, StreamableHttpError::UnexpectedServerResponse(ref msg) if msg.contains("302")),
+            "expected UnexpectedServerResponse(302), got {get_err:?}"
+        );
+
+        let del_err = client
+            .delete_session(uri.clone(), Arc::from("sess-1"), None, HashMap::new())
+            .await
+            .expect_err("HTTP 307 on delete_session must fail");
+        assert!(
+            matches!(del_err, StreamableHttpError::UnexpectedServerResponse(ref msg) if msg.contains("307")),
+            "expected UnexpectedServerResponse(307), got {del_err:?}"
+        );
+
+        let mut limits = StreamableHttpResponseLimits::default();
+        limits.max_error_response_size = 32;
+        let post_400_err = client
+            .post_message_with_response_limits(
+                uri.clone(),
+                ping_message(),
+                None,
+                None,
+                HashMap::new(),
+                limits,
+            )
+            .await
+            .expect_err("HTTP 400 non-JSON-RPC JSON must fail");
+        let err_str = post_400_err.to_string();
+        assert!(
+            !err_str.contains("TOP_SECRET") && !err_str.contains("TOP_"),
+            "partial secret leaked across truncation boundary: {err_str}"
+        );
+
+        let post_401_err = client
+            .post_message(uri, ping_message(), None, None, HashMap::new())
+            .await
+            .expect_err("HTTP 401 with WWW-Authenticate must fail");
+        match post_401_err {
+            StreamableHttpError::AuthRequired(auth) => {
+                assert!(!auth.www_authenticate_header.contains("TOP_SECRET_CRED_999"));
+                assert!(auth.www_authenticate_header.contains("[REDACTED]"));
+            }
+            other => panic!("expected AuthRequired, got {other:?}"),
+        }
+
+        server_task.await.unwrap();
+    }
+
+    async fn read_full_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, String)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let request_line = lines.next()?.to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < header_end + content_length {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body =
+            String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string();
+        Some((request_line, header_str, body))
+    }
+
+    #[tokio::test]
+    async fn oauth_retries_once_on_401_and_returns_redacted_error_if_retry_also_401() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token_counter_srv = token_counter.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((first_line, headers, body)) = read_full_http_request(&mut sock).await
+                else {
+                    continue;
+                };
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                match path {
+                    "/.well-known/oauth-protected-resource/mcp" => {
+                        let payload = serde_json::json!({
+                            "authorization_servers": [format!("http://{addr}")]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    "/.well-known/oauth-authorization-server" => {
+                        let payload = serde_json::json!({
+                            "token_endpoint": format!("http://{addr}/token")
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    "/token" => {
+                        let idx =
+                            token_counter_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        if idx == 2 {
+                            assert!(
+                                body.contains("scope=mcp%3Atools") && !body.contains("wrong"),
+                                "retry token fetch must use Bearer scope from multi-header WWW-Authenticate, got: {body}"
+                            );
+                        }
+                        let payload = serde_json::json!({
+                            "access_token": format!("ephemeral-tok-{idx}"),
+                            "expires_in": 300
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    "/mcp" => {
+                        // Always reject with 401 (with both Basic and Bearer WWW-Authenticate headers)
+                        // echoing the sent token to verify multi-header parsing, 1x retry cap, and redaction
+                        let echoed = if headers.contains("ephemeral-tok-2") {
+                            "ephemeral-tok-2"
+                        } else {
+                            "ephemeral-tok-1"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"admin\", scope=\"wrong\"\r\nWWW-Authenticate: Bearer realm=\"mcp\", scope=\"mcp:tools\", error_description=\"rejected {echoed}\"\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    _ => {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let url_str = format!("http://{addr}/mcp");
+        let redactor = SecretRedactor::default();
+        let oauth = Arc::new(
+            OAuthTokenProvider::new(
+                Url::parse(&url_str).unwrap(),
+                "cid".to_string(),
+                "my-client-secret".to_string(),
+                redactor.clone(),
+            )
+            .unwrap(),
+        );
+        let client = McpHttpClient::new(Some(oauth), redactor).unwrap();
+
+        let err = client
+            .post_message(
+                Arc::from(url_str.as_str()),
+                ping_message(),
+                None,
+                None,
+                HashMap::new(),
+            )
+            .await
+            .expect_err("persistent 401 must fail after 1x refresh retry");
+
+        // Exactly 2 token fetches: initial + 1x force_refresh retry (never infinite loop)
+        assert_eq!(token_counter.load(std::sync::atomic::Ordering::SeqCst), 2);
+        match err {
+            StreamableHttpError::AuthRequired(auth) => {
+                assert!(!auth.www_authenticate_header.contains("ephemeral-tok-2"));
+                assert!(auth.www_authenticate_header.contains("[REDACTED]"));
+            }
+            other => panic!("expected AuthRequired, got {other:?}"),
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_rejects_3xx_even_with_json_rpc_error_and_oversized_sse_stops_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. 302 redirect carrying a JSON-RPC error + Mcp-Session-Id must still be rejected
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_full_http_request(&mut sock).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"redirected"}}"#;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/other\r\nMcp-Session-Id: evil-sess\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            drop(sock);
+
+            // 2. Oversized SSE event on GET stream must trip sse_retry_policy to None
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_full_http_request(&mut sock).await;
+            let big = format!("data: {}\n\n", "a".repeat(512));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                big.len(),
+                big
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = McpHttpClient::new(None, SecretRedactor::default()).unwrap();
+        let retry_policy = client.sse_retry_policy();
+        assert!(retry_policy.retry(0).is_some());
+        assert!(retry_policy.retry(SSE_MAX_RECONNECT_ATTEMPTS).is_none());
+
+        // Custom authorization header must be rejected by WORKER_RESERVED_HEADERS
+        let mut bad_headers = HashMap::new();
+        bad_headers.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer spoofed"),
+        );
+        let reserved_err = client
+            .apply_headers(
+                client.client.get(format!("http://{addr}/mcp")),
+                None,
+                &bad_headers,
+            )
+            .expect_err("custom authorization header must be rejected");
+        assert!(matches!(
+            reserved_err,
+            StreamableHttpError::ReservedHeaderConflict(ref name)
+                if name.eq_ignore_ascii_case("authorization")
+        ));
+
+        let uri: Arc<str> = Arc::from(format!("http://{addr}/mcp"));
+        let redirect_err = client
+            .post_message(uri.clone(), ping_message(), None, None, HashMap::new())
+            .await
+            .expect_err("HTTP 302 with JSON-RPC error must still fail");
+        assert!(
+            matches!(redirect_err, StreamableHttpError::UnexpectedServerResponse(ref msg) if msg.contains("302")),
+            "expected UnexpectedServerResponse(302), got {redirect_err:?}"
+        );
+
+        let mut sse = client
+            .get_stream_with_max_sse_event_size(uri, None, None, None, HashMap::new(), 64)
+            .await
+            .unwrap();
+        let first = sse.next().await.expect("expected SSE size error");
+        assert!(first.is_err());
+        assert!(
+            retry_policy.retry(0).is_none(),
+            "oversized SSE event must terminate retries immediately"
+        );
+
+        server.await.unwrap();
+    }
+}

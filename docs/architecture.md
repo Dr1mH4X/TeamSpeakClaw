@@ -4,8 +4,8 @@ TeamSpeakClaw 是单二进制 `teamspeakclaw` 机器人，连接 TeamSpeak 无�
 
 ## 分层与数据流
 
-- `main.rs` 只负责配置加载、核心依赖装配与停机信号监听；`adapter/` 负责连接建立、状态恢复与退避生命周期；`router/` 只消费事件并驱动回合，不持有连接重连状态（分层边界由 `tests/repo_rules.rs` 校验）。
-- 语音特性启用且 `BridgeReadiness`（Service、Stream、Actor 全就绪）成立时，TeamSpeak 文本由 `VoiceRouter` 接管以与语音共享回合取消和 TTS 出声；未就绪或未启用语音时回退至 `EventRouter`。三条入站路径（`EventRouter`、`ImRouter`、`VoiceRouter`）统一经 `router/turn.rs` 进入 `LlmEngine`、`ToolRegistry` 与 `PermissionGate`。
+- `main.rs` 只负责配置加载、核心依赖装配（含 `McpManager` 启停与 `ToolRegistry` 注入）与停机信号监听；`adapter/` 负责连接建立、状态恢复与退避生命周期；`router/` 只消费事件并驱动回合，不持有连接重连状态（分层边界由 `tests/repo_rules.rs` 校验）。
+- 语音特性启用且 `BridgeReadiness`（Service、Stream、Actor 全就绪）成立时，TeamSpeak 文本由 `VoiceRouter` 接管以与语音共享回合取消和 TTS 出声；未就绪或未启用语音时回退至 `EventRouter`。三条入站路径（`EventRouter`、`ImRouter`、`VoiceRouter`）统一经 `router/turn.rs` 进入 `LlmEngine`、`ToolRegistry` 与 `PermissionGate`，外部 MCP 工具经 `ToolRegistry` 委托 `McpManager` 执行。
 
 ## 子系统索引
 
@@ -16,10 +16,11 @@ TeamSpeakClaw 是单二进制 `teamspeakclaw` 机器人，连接 TeamSpeak 无�
 | [唤醒门](subsystems/wakeword.md) | OpenWakeWord 流式推理、开门窗口与插话触发 | `adapter/headless/wakeword.rs`、`adapter/headless/wakeword/` |
 | [语音回合与 gRPC 语音桥](subsystems/voice-turns.md) | 进程内 gRPC 桥、STT/TTS 流水线、活跃回合取消、出站音频总线 | `adapter/headless/voice_service.rs`、`proto/voice.proto`、`router/voice_router.rs`、`router/voice_turns.rs` |
 | [多平台 IM 连接器](subsystems/im-connectors.md) | `ImConnector` 抽象、`ConnectorRegistry` 受控出站、Telegram 轮询与 Satori v1 协议客户端 | `adapter/im.rs`、`adapter/im/`、`router/im_router.rs` |
+| [MCP 客户端运行时](subsystems/mcp.md) | 外部 MCP 服务器连接监管、故障隔离重连、双阶段目录刷新与外部结果隔离 | `mcp.rs`、`mcp/`、`config/mcp.rs`、`tools/mcp.rs` |
 | [事件路由与回合准入](subsystems/routing.md) | 触发判定、同步准入占位、到达顺序票据与回合骨架 | `router.rs`、`router/turn.rs`、`router/trigger.rs` |
 | [LLM 引擎与上下文](subsystems/llm.md) | 流式补全、wire 音频体积预算、工具循环与失败分类收缩 | `llm.rs`、`llm/` |
 | [模型可见提示词装配](subsystems/prompt.md) | 编译期有序段落渲染、严格变量插值、运行期上下文快照 | `prompt.rs`、`prompt/` |
-| [工具系统与权限门](subsystems/tools.md) | 工具注册与 schema 过滤、ACL 目标保护、外部网页安全清洗 | `tools.rs`、`tools/`、`permission.rs` |
+| [工具系统与权限门](subsystems/tools.md) | 工具注册与 schema 过滤、按需工具加载、ACL 目标保护、外部网页与 MCP 安全清洗 | `tools.rs`、`tools/`、`permission.rs` |
 | [配置加载与日志](subsystems/config.md) | 可执行文件同级配置解析校验、按日轮转日志与第三方降噪 | `config.rs`、`config/`、`log.rs` |
 
 ## 组件拓扑
@@ -27,6 +28,7 @@ TeamSpeakClaw 是单二进制 `teamspeakclaw` 机器人，连接 TeamSpeak 无�
 ```mermaid
 flowchart TD
     main["main.rs：装配与信号监听"] --> adapt["adapter::run()"]
+    main --> mcp["McpManager（stdio / streamable-http，故障隔离）"]
     adapt --> ts["TeamSpeak 无头客户端"]
     adapt --> im["ConnectorRegistry（Telegram / Satori，故障隔离）"]
     ts --> er["EventRouter（TS 文本回退）"]
@@ -37,4 +39,5 @@ flowchart TD
     imr --> turn
     vr --> turn
     turn --> tools["ToolRegistry → PermissionGate"]
+    tools --> mcp
 ```

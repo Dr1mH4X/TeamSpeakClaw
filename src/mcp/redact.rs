@@ -216,3 +216,89 @@ fn strip_auth_scheme_prefix(value: &str) -> Option<&str> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_cloud_client_secret_and_dynamic_oauth_tokens_across_clones() {
+        let mut cfg = McpServerConfig::test_cloud("https://mcp.example.com/mcp");
+        cfg.client_id = "cid".to_string();
+        cfg.client_secret = "s3".to_string();
+
+        let redactor = SecretRedactor::from_config(&cfg);
+        let shared = redactor.clone();
+        shared.add_runtime_secret("oauth-live-token-xyz-999");
+
+        let msg = "failed using secret s3 and Authorization: Bearer oauth-live-token-xyz-999 and raw oauth-live-token-xyz-999";
+        let cleaned = redactor.redact(msg);
+        assert!(!cleaned.contains("s3"));
+        assert!(!cleaned.contains("oauth-live-token-xyz-999"));
+        assert!(cleaned.contains("Authorization: [REDACTED] and raw [REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_stdio_command_env_secrets_without_mangling_short_benign_values() {
+        let mut cfg = McpServerConfig::test_local("local-env");
+        cfg.command = r#"LOG_LEVEL=info PORT=8080 API_KEY=abc CUSTOM_SETTING="long-secret-value" npx -y server"#.to_string();
+
+        let redactor = SecretRedactor::from_config(&cfg);
+        let msg = "info server on 8080 failed with abc and long-secret-value";
+        let cleaned = redactor.redact(msg);
+
+        assert!(cleaned.contains("info server on 8080"));
+        assert!(!cleaned.contains("abc"));
+        assert!(!cleaned.contains("long-secret-value"));
+    }
+
+    #[test]
+    fn static_secrets_survive_runtime_token_rotation_eviction() {
+        let redactor = SecretRedactor::default();
+        redactor.add_static_secret("permanent-client-secret");
+        redactor.add_static_secret("Basic cGVybWFuZW50OmNyZWQ=");
+
+        for idx in 0..(MAX_RUNTIME_SECRETS + 20) {
+            redactor.add_runtime_secret(&format!("rotating-token-{idx}"));
+        }
+
+        let latest = format!("rotating-token-{}", MAX_RUNTIME_SECRETS + 19);
+        let msg = format!(
+            "secret=permanent-client-secret auth=Basic cGVybWFuZW50OmNyZWQ= latest={latest}"
+        );
+        let cleaned = redactor.redact(&msg);
+        assert!(!cleaned.contains("permanent-client-secret"));
+        assert!(!cleaned.contains("cGVybWFuZW50OmNyZWQ="));
+        assert!(!cleaned.contains(&latest));
+    }
+
+    #[test]
+    fn redact_and_bound_prevents_partial_secret_leak_at_boundary() {
+        let redactor = SecretRedactor::from_secrets(&["SUPER_SECRET_TOKEN_999"], &BTreeMap::new());
+        let raw = format!("{}SUPER_SECRET_TOKEN_999", "a".repeat(18));
+        let bounded = redactor.redact_and_bound(&raw, 22);
+        assert!(!bounded.contains("SUPER"));
+        assert!(bounded.chars().count() <= 23);
+    }
+
+    #[test]
+    fn runtime_fifo_retains_full_capacity_and_evicts_token_variants_atomically() {
+        let redactor = SecretRedactor::default();
+        // Leading '0' sorts before 'B' ("Bearer "), testing atomic eviction of both raw and Bearer forms
+        for idx in 0..MAX_RUNTIME_SECRETS {
+            redactor.add_runtime_secret(&format!("000-tok-{idx:03}"));
+        }
+        // First token must still be redacted in both raw and Bearer forms at exact capacity
+        let at_cap = redactor.redact("raw=000-tok-000 hdr=Bearer 000-tok-000");
+        assert!(!at_cap.contains("000-tok-000"));
+
+        // Adding one more token evicts 000-tok-000 atomically (both raw and Bearer) while retaining 000-tok-001
+        redactor.add_runtime_secret("000-tok-extra");
+        let after_evict = redactor
+            .redact("old=000-tok-000 oldhdr=Bearer 000-tok-000 keep=000-tok-001 new=000-tok-extra");
+        assert!(after_evict.contains("old=000-tok-000"));
+        assert!(after_evict.contains("oldhdr=Bearer 000-tok-000"));
+        assert!(!after_evict.contains("000-tok-001"));
+        assert!(!after_evict.contains("000-tok-extra"));
+    }
+}

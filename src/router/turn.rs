@@ -1478,4 +1478,243 @@ mod tests {
         assert!(tool_results[1].contains("Test Song"), "{}", tool_results[1]);
         assert_eq!(sink.sent(), vec!["queue has Test Song", "fresh turn"]);
     }
+
+    #[tokio::test]
+    async fn per_turn_mcp_loading_resets_between_turns_and_barge_in_cancels_inflight_call() {
+        use crate::config::McpTransport;
+        use crate::mcp::{
+            McpCallError, McpCallOutput, McpManager, McpServerState, McpServerStatus, McpToolInfo,
+        };
+
+        let mcp = Arc::new(McpManager::for_mock_servers(
+            vec![McpServerStatus {
+                name: "docs".to_string(),
+                description: String::new(),
+                transport: McpTransport::StreamableHttp,
+                state: McpServerState::Connected,
+                tool_count: 1,
+                last_error: None,
+            }],
+            vec![McpToolInfo {
+                public_name: "mcp__docs__search".to_string(),
+                server_name: "docs".to_string(),
+                raw_name: "search".to_string(),
+                description: "Search docs".to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}}
+                }),
+            }],
+            Arc::new(|public_tool, args, cancel| {
+                Box::pin(async move {
+                    if args.get("q").and_then(Value::as_str) == Some("wait_cancel") {
+                        cancel.cancelled().await;
+                        return Err(McpCallError::Cancelled {
+                            public_name: public_tool,
+                        });
+                    }
+                    Ok(McpCallOutput {
+                        server: "docs".to_string(),
+                        public_tool,
+                        is_error: false,
+                        text: "doc result".to_string(),
+                    })
+                })
+            }),
+        ));
+
+        struct ScriptedMcpProvider {
+            seen_tools: Mutex<Vec<Vec<String>>>,
+            step: AtomicUsize,
+            cancel_on_step: Option<(usize, CancellationToken)>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for Arc<ScriptedMcpProvider> {
+            async fn chat_completion_stream(
+                &self,
+                _messages: Vec<Value>,
+                tools: Vec<Value>,
+            ) -> anyhow::Result<BoxStream<'static, anyhow::Result<LlmStreamEvent>>> {
+                let names: Vec<String> = tools
+                    .iter()
+                    .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+                    .collect();
+                self.seen_tools.lock().unwrap().push(names);
+                let step = self.step.fetch_add(1, Ordering::SeqCst);
+                if let Some((target_step, ref token)) = self.cancel_on_step {
+                    if step == target_step {
+                        let token = token.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            token.cancel();
+                        });
+                    }
+                }
+                let events = match step {
+                    0 => vec![Ok(LlmStreamEvent::Done {
+                        finish_reason: "tool_calls".to_string(),
+                        tool_calls: vec![ToolCall {
+                            id: "m-load-1".to_string(),
+                            name: "mcp_tools".to_string(),
+                            arguments: serde_json::json!({
+                                "action": "load",
+                                "tools": ["mcp__docs__search"]
+                            }),
+                        }],
+                    })],
+                    1 => vec![Ok(LlmStreamEvent::Done {
+                        finish_reason: "tool_calls".to_string(),
+                        tool_calls: vec![ToolCall {
+                            id: "m-call-1".to_string(),
+                            name: "mcp__docs__search".to_string(),
+                            arguments: serde_json::json!({"q": "ok"}),
+                        }],
+                    })],
+                    2 => vec![
+                        Ok(LlmStreamEvent::Token("found doc result".to_string())),
+                        Ok(LlmStreamEvent::Done {
+                            finish_reason: "stop".to_string(),
+                            tool_calls: Vec::new(),
+                        }),
+                    ],
+                    3 => vec![Ok(LlmStreamEvent::Done {
+                        finish_reason: "tool_calls".to_string(),
+                        tool_calls: vec![ToolCall {
+                            id: "m-load-2".to_string(),
+                            name: "mcp_tools".to_string(),
+                            arguments: serde_json::json!({
+                                "action": "load",
+                                "tools": ["mcp__docs__search"]
+                            }),
+                        }],
+                    })],
+                    _ => vec![Ok(LlmStreamEvent::Done {
+                        finish_reason: "tool_calls".to_string(),
+                        tool_calls: vec![ToolCall {
+                            id: "m-call-2".to_string(),
+                            name: "mcp__docs__search".to_string(),
+                            arguments: serde_json::json!({"q": "wait_cancel"}),
+                        }],
+                    })],
+                };
+                Ok(Box::pin(stream::iter(events)))
+            }
+        }
+
+        let cancel_turn_2 = CancellationToken::new();
+        let provider = Arc::new(ScriptedMcpProvider {
+            seen_tools: Mutex::new(Vec::new()),
+            step: AtomicUsize::new(0),
+            cancel_on_step: Some((4, cancel_turn_2.clone())),
+        });
+        let llm = LlmEngine::with_provider(Box::new(provider.clone()), 8);
+        let config = Arc::new(crate::config::AppConfig::default());
+        let registry = ToolRegistry::with_defaults(
+            config.clone(),
+            crate::tools::VoiceAudioHandles::default(),
+            Some(mcp),
+        );
+        let source = SessionSource::TeamSpeak {
+            uid: "mcp-turn-test".to_string(),
+        };
+        let allowed = vec!["mcp:docs:*".to_string(), "web_search".to_string()];
+        let sink = RecordingSink::new();
+
+        // Turn 1: 加载 -> 调用 -> 完成
+        let permit1 = TurnPermit::reserve(&llm).unwrap();
+        let session1 = permit1
+            .acquire_session(&llm, &source, llm.enqueue_turn_ticket(&source))
+            .await;
+        let cfg1 = config.clone();
+        let res1 = TurnRequest {
+            llm: &llm,
+            registry: &registry,
+            source: &source,
+            user_ctx: "{}",
+            allowed_tools: &allowed,
+            input: TurnInput::Text("search docs"),
+            callbacks: None,
+            cancel: &CancellationToken::new(),
+        }
+        .run(
+            session1,
+            move || UnifiedExecutionContext {
+                platform: crate::tools::Platform::TeamSpeak,
+                ts_adapter: None,
+                connectors: None,
+                caller_id: 1,
+                caller_name: "tester".to_string(),
+                caller_groups: Vec::new(),
+                caller_channel_group_id: 0,
+                im_origin: None,
+                gate: Arc::new(crate::permission::PermissionGate::new(
+                    crate::config::AclConfig::default(),
+                )),
+                config: cfg1.clone(),
+            },
+            &sink,
+        )
+        .await;
+        assert!(res1.is_ok());
+
+        // Turn 2: 验证重新开始时已释放 mcp__docs__search；加载后在执行中被插话取消
+        let permit2 = TurnPermit::reserve(&llm).unwrap();
+        let session2 = permit2
+            .acquire_session(&llm, &source, llm.enqueue_turn_ticket(&source))
+            .await;
+        let cfg2 = config.clone();
+        let res2 = TurnRequest {
+            llm: &llm,
+            registry: &registry,
+            source: &source,
+            user_ctx: "{}",
+            allowed_tools: &allowed,
+            input: TurnInput::Text("slow search"),
+            callbacks: None,
+            cancel: &cancel_turn_2,
+        }
+        .run(
+            session2,
+            move || UnifiedExecutionContext {
+                platform: crate::tools::Platform::TeamSpeak,
+                ts_adapter: None,
+                connectors: None,
+                caller_id: 1,
+                caller_name: "tester".to_string(),
+                caller_groups: Vec::new(),
+                caller_channel_group_id: 0,
+                im_origin: None,
+                gate: Arc::new(crate::permission::PermissionGate::new(
+                    crate::config::AclConfig::default(),
+                )),
+                config: cfg2.clone(),
+            },
+            &sink,
+        )
+        .await;
+        assert!(matches!(res2, Err(TurnError::Cancelled)));
+
+        let seen = provider.seen_tools.lock().unwrap().clone();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0], vec!["mcp_tools", "web_search"]);
+        assert_eq!(
+            seen[1],
+            vec!["mcp_tools", "web_search", "mcp__docs__search"]
+        );
+        assert_eq!(
+            seen[2],
+            vec!["mcp_tools", "web_search", "mcp__docs__search"]
+        );
+        // Turn 2 第一步回到精简常驻集合
+        assert_eq!(seen[3], vec!["mcp_tools", "web_search"]);
+        assert_eq!(
+            seen[4],
+            vec!["mcp_tools", "web_search", "mcp__docs__search"]
+        );
+
+        // Turn 2 取消未投递回复也未落库
+        assert_eq!(sink.sent(), vec!["found doc result"]);
+        assert_eq!(llm.stored_history(&source).len(), 1);
+    }
 }

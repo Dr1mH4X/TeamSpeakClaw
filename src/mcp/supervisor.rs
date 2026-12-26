@@ -374,10 +374,34 @@ struct LiveManager {
     supervisors: Mutex<Vec<JoinHandle<()>>>,
 }
 
+#[cfg(test)]
+pub(crate) type MockCallHandler = Arc<
+    dyn Fn(
+            String,
+            Value,
+            CancellationToken,
+        ) -> futures_util::future::BoxFuture<'static, Result<McpCallOutput, McpCallError>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+struct MockManager {
+    statuses: Vec<McpServerStatus>,
+    tools: Vec<McpToolInfo>,
+    handler: MockCallHandler,
+}
+
+enum McpManagerInner {
+    Live(LiveManager),
+    #[cfg(test)]
+    Mock(MockManager),
+}
+
 /// 外部 MCP 服务器连接管理器：负责多服务器并发初始化、单服务器故障隔离、
 /// 指数退避后台重连、两阶段工具目录刷新（Fetch -> Swap）、超时与取消传播以及优雅停机。
 pub struct McpManager {
-    live: LiveManager,
+    inner: McpManagerInner,
 }
 
 impl McpManager {
@@ -408,13 +432,13 @@ impl McpManager {
 
         if configs.is_empty() {
             return Ok(Self {
-                live: LiveManager {
+                inner: McpManagerInner::Live(LiveManager {
                     servers: Vec::new(),
                     index,
                     shutdown: internal_shutdown,
                     tool_call_timeout: timing.tool_call_timeout,
                     supervisors: Mutex::new(Vec::new()),
-                },
+                }),
             });
         }
 
@@ -488,66 +512,114 @@ impl McpManager {
         }
 
         Ok(Self {
-            live: LiveManager {
+            inner: McpManagerInner::Live(LiveManager {
                 servers: slots,
                 index,
                 shutdown: internal_shutdown,
                 tool_call_timeout: timing.tool_call_timeout,
                 supervisors: Mutex::new(supervisors),
-            },
+            }),
         })
+    }
+
+    /// 供跨模块单测构造无子进程、无网络依赖的确定性 `McpManager` 桩。
+    #[cfg(test)]
+    pub(crate) fn for_mock_servers(
+        mut statuses: Vec<McpServerStatus>,
+        mut tools: Vec<McpToolInfo>,
+        handler: MockCallHandler,
+    ) -> Self {
+        statuses.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        tools.sort_unstable_by(|a, b| a.public_name.cmp(&b.public_name));
+        Self {
+            inner: McpManagerInner::Mock(MockManager {
+                statuses,
+                tools,
+                handler,
+            }),
+        }
     }
 
     /// 是否配置了至少一个 MCP 服务器。
     pub fn has_enabled_servers(&self) -> bool {
-        !self.live.servers.is_empty()
+        match &self.inner {
+            McpManagerInner::Live(live) => !live.servers.is_empty(),
+            #[cfg(test)]
+            McpManagerInner::Mock(mock) => !mock.statuses.is_empty(),
+        }
     }
 
     /// 按服务器名称排序返回所有已配置 MCP 服务器的实时状态快照。
     pub fn server_statuses(&self) -> Vec<McpServerStatus> {
-        let mut statuses: Vec<McpServerStatus> =
-            self.live.servers.iter().map(|slot| slot.status()).collect();
-        statuses.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        statuses
+        match &self.inner {
+            McpManagerInner::Live(live) => {
+                let mut statuses: Vec<McpServerStatus> =
+                    live.servers.iter().map(|slot| slot.status()).collect();
+                statuses.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                statuses
+            }
+            #[cfg(test)]
+            McpManagerInner::Mock(mock) => mock.statuses.clone(),
+        }
     }
 
     /// 按 `public_name` 排序返回当前所有 `Connected` 服务器的可用工具目录。
     pub fn list_tools(&self) -> Vec<McpToolInfo> {
-        let index = self
-            .live
-            .index
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut out = Vec::new();
-        for route in index.values() {
-            let is_connected = self.live.servers[route.server_idx]
-                .runtime
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .state
-                == McpServerState::Connected;
-            if is_connected {
-                out.push(route.info.clone());
+        match &self.inner {
+            McpManagerInner::Live(live) => {
+                let index = live.index.read().unwrap_or_else(PoisonError::into_inner);
+                let mut out = Vec::new();
+                for route in index.values() {
+                    let is_connected = live.servers[route.server_idx]
+                        .runtime
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .state
+                        == McpServerState::Connected;
+                    if is_connected {
+                        out.push(route.info.clone());
+                    }
+                }
+                out
             }
+            #[cfg(test)]
+            McpManagerInner::Mock(mock) => mock
+                .tools
+                .iter()
+                .filter(|tool| {
+                    mock.statuses.iter().any(|status| {
+                        status.name == tool.server_name && status.state == McpServerState::Connected
+                    })
+                })
+                .cloned()
+                .collect(),
         }
-        out
     }
 
     /// 按 `public_name` 查询当前处于 `Connected` 状态的单个工具元数据。
     pub fn get_tool(&self, public_name: &str) -> Option<McpToolInfo> {
-        let index = self
-            .live
-            .index
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let route = index.get(public_name)?;
-        let is_connected = self.live.servers[route.server_idx]
-            .runtime
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .state
-            == McpServerState::Connected;
-        is_connected.then(|| route.info.clone())
+        match &self.inner {
+            McpManagerInner::Live(live) => {
+                let index = live.index.read().unwrap_or_else(PoisonError::into_inner);
+                let route = index.get(public_name)?;
+                let is_connected = live.servers[route.server_idx]
+                    .runtime
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .state
+                    == McpServerState::Connected;
+                is_connected.then(|| route.info.clone())
+            }
+            #[cfg(test)]
+            McpManagerInner::Mock(mock) => {
+                let tool = mock.tools.iter().find(|t| t.public_name == public_name)?;
+                let is_connected = mock
+                    .statuses
+                    .iter()
+                    .any(|s| s.name == tool.server_name && s.state == McpServerState::Connected);
+                is_connected.then(|| tool.clone())
+            }
+        }
     }
 
     /// 按对外 `public_name` 调度并执行上游 MCP 工具调用（上游实际发送 `raw_name`）：
@@ -559,37 +631,60 @@ impl McpManager {
         args: Value,
         cancel: &CancellationToken,
     ) -> Result<McpCallOutput, McpCallError> {
-        call_tool_live(&self.live, public_name, args, cancel).await
+        match &self.inner {
+            McpManagerInner::Live(live) => call_tool_live(live, public_name, args, cancel).await,
+            #[cfg(test)]
+            McpManagerInner::Mock(mock) => {
+                if !matches!(args, Value::Object(_) | Value::Null) {
+                    return Err(McpCallError::InvalidArguments {
+                        public_name: public_name.to_string(),
+                    });
+                }
+                if cancel.is_cancelled() {
+                    return Err(McpCallError::Cancelled {
+                        public_name: public_name.to_string(),
+                    });
+                }
+                (mock.handler)(public_name.to_string(), args, cancel.clone()).await
+            }
+        }
     }
 
     /// 取消全部 MCP 监管任务并带超时等待子进程与 HTTP 会话优雅收尾。
     pub async fn shutdown(&self) {
-        self.live.shutdown.cancel();
-        let handles = {
-            let mut guard = self.live.supervisors.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        if handles.is_empty() {
-            for slot in &self.live.servers {
-                slot.set_down();
+        match &self.inner {
+            McpManagerInner::Live(live) => {
+                live.shutdown.cancel();
+                let handles = {
+                    let mut guard = live.supervisors.lock().await;
+                    std::mem::take(&mut *guard)
+                };
+                if handles.is_empty() {
+                    for slot in &live.servers {
+                        slot.set_down();
+                    }
+                    return;
+                }
+                let abort_handles: Vec<_> =
+                    handles.iter().map(|handle| handle.abort_handle()).collect();
+                if tokio::time::timeout(SHUTDOWN_GUARD_TIMEOUT, join_all(handles))
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        timeout_secs = SHUTDOWN_GUARD_TIMEOUT.as_secs(),
+                        "Timed out waiting for MCP server supervisors to shut down; aborting remaining tasks"
+                    );
+                    for abort in abort_handles {
+                        abort.abort();
+                    }
+                }
+                for slot in &live.servers {
+                    slot.set_down();
+                }
             }
-            return;
-        }
-        let abort_handles: Vec<_> = handles.iter().map(|handle| handle.abort_handle()).collect();
-        if tokio::time::timeout(SHUTDOWN_GUARD_TIMEOUT, join_all(handles))
-            .await
-            .is_err()
-        {
-            warn!(
-                timeout_secs = SHUTDOWN_GUARD_TIMEOUT.as_secs(),
-                "Timed out waiting for MCP server supervisors to shut down; aborting remaining tasks"
-            );
-            for abort in abort_handles {
-                abort.abort();
-            }
-        }
-        for slot in &self.live.servers {
-            slot.set_down();
+            #[cfg(test)]
+            McpManagerInner::Mock(_) => {}
         }
     }
 }
@@ -1269,7 +1364,1013 @@ fn truncate_summary(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct MockHttpMcpState {
+        tools_version: AtomicUsize,
+        fail_tools_list: AtomicBool,
+        failed_tools_list_hits: AtomicUsize,
+        delay_call_ms: AtomicUsize,
+        delete_called: AtomicUsize,
+        last_called_tool: std::sync::Mutex<Option<String>>,
+        sse_notify: Notify,
+        sse_payloads: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MockHttpMcpState {
+        fn push_sse_notification(&self, payload: String) {
+            self.sse_payloads.lock().unwrap().push(payload);
+            self.sse_notify.notify_waiters();
+        }
+    }
+
+    async fn read_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, String)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let request_line = lines.next()?.to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < header_end + content_length {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body =
+            String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string();
+        Some((request_line, header_str, body))
+    }
+
+    fn serve_mock_http_mcp(
+        listener: TcpListener,
+        state: Arc<MockHttpMcpState>,
+        enable_sse_get: bool,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let Some((request_line, _headers, body)) = read_http_request(&mut sock).await
+                    else {
+                        return;
+                    };
+
+                    if request_line.starts_with("DELETE ") {
+                        state.delete_called.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+
+                    if request_line.starts_with("GET ") {
+                        if !enable_sse_get {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n",
+                            )
+                            .await;
+                        loop {
+                            let pending = {
+                                let mut queue = state.sse_payloads.lock().unwrap();
+                                if queue.is_empty() {
+                                    None
+                                } else {
+                                    Some(queue.remove(0))
+                                }
+                            };
+                            if let Some(payload) = pending {
+                                let frame = format!("data: {payload}\n\n");
+                                if sock.write_all(frame.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            } else {
+                                state.sse_notify.notified().await;
+                            }
+                        }
+                        return;
+                    }
+
+                    let parsed: Value = match serde_json::from_str(&body) {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let method = parsed["method"].as_str().unwrap_or("");
+                    let id = parsed.get("id").cloned();
+
+                    if method.starts_with("notifications/") || id.is_none() {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+
+                    let id = id.unwrap();
+                    let response_json = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {
+                                    "tools": { "listChanged": true }
+                                },
+                                "serverInfo": {
+                                    "name": "mock-http-mcp",
+                                    "version": "1.0.0"
+                                }
+                            }
+                        }),
+                        "tools/list" => {
+                            if state.fail_tools_list.load(Ordering::SeqCst) {
+                                state.failed_tools_list_hits.fetch_add(1, Ordering::SeqCst);
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32603,
+                                        "message": "temporary tools/list failure"
+                                    }
+                                })
+                            } else {
+                                let version = state.tools_version.load(Ordering::SeqCst);
+                                let tools = if version == 0 {
+                                    json!([
+                                        {
+                                            "name": "search.docs",
+                                            "description": "Search   docs\nwith   newlines",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "query": { "type": "string" }
+                                                }
+                                            }
+                                        }
+                                    ])
+                                } else {
+                                    json!([
+                                        {
+                                            "name": "search.docs",
+                                            "description": "Updated search docs",
+                                            "inputSchema": { "type": "object" }
+                                        },
+                                        {
+                                            "name": "get_page",
+                                            "description": "Fetch a page",
+                                            "inputSchema": { "type": "object" }
+                                        }
+                                    ])
+                                };
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "tools": tools }
+                                })
+                            }
+                        }
+                        "tools/call" => {
+                            let tool_name =
+                                parsed["params"]["name"].as_str().unwrap_or("").to_string();
+                            *state.last_called_tool.lock().unwrap() = Some(tool_name.clone());
+                            let delay = state.delay_call_ms.load(Ordering::SeqCst);
+                            if delay > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                            }
+                            let q = parsed["params"]["arguments"]["query"]
+                                .as_str()
+                                .unwrap_or("none");
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [
+                                        { "type": "text", "text": format!("called {tool_name} with {q}") }
+                                    ],
+                                    "isError": false
+                                }
+                            })
+                        }
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "method not found" }
+                        }),
+                    };
+
+                    let payload = response_json.to_string();
+                    let extra_header = if method == "initialize" {
+                        "Mcp-Session-Id: mock-session-1\r\n"
+                    } else {
+                        ""
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        })
+    }
+
+    async fn spawn_mock_http_mcp(
+        state: Arc<MockHttpMcpState>,
+        enable_sse_get: bool,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = serve_mock_http_mcp(listener, state, enable_sse_get);
+        (format!("http://127.0.0.1:{port}/mcp"), handle)
+    }
+
+    async fn spawn_secondary_mock_http_mcp(
+        state: Arc<MockHttpMcpState>,
+        enable_sse_get: bool,
+    ) -> (String, JoinHandle<()>) {
+        if let Ok(listener) = TcpListener::bind("[::1]:0").await {
+            let port = listener.local_addr().unwrap().port();
+            let handle = serve_mock_http_mcp(listener, state, enable_sse_get);
+            (format!("http://[::1]:{port}/mcp"), handle)
+        } else {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = serve_mock_http_mcp(listener, state, enable_sse_get);
+            (format!("http://localhost:{port}/mcp"), handle)
+        }
+    }
+
+    #[tokio::test]
+    async fn streamable_http_end_to_end_call_refresh_and_shutdown() {
+        let state = Arc::new(MockHttpMcpState::default());
+        let (url, server_handle) = spawn_mock_http_mcp(state.clone(), true).await;
+
+        let cfg = McpServerConfig::test_cloud(url);
+        let derived_name = cfg.resolved_name().unwrap();
+        assert_eq!(derived_name, "127_0_0_1");
+
+        let shutdown = CancellationToken::new();
+        let manager = McpManager::start(&[cfg], shutdown.clone()).await.unwrap();
+
+        assert!(manager.has_enabled_servers());
+        let statuses = manager.server_statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].name, derived_name);
+        assert_eq!(statuses[0].description, "");
+        assert_eq!(statuses[0].state, McpServerState::Connected);
+        assert_eq!(statuses[0].tool_count, 1);
+
+        let tools = manager.list_tools();
+        assert_eq!(tools.len(), 1);
+        let expected_public = public_tool_name(&derived_name, "search.docs");
+        assert_eq!(tools[0].public_name, expected_public);
+        assert_eq!(tools[0].raw_name, "search.docs");
+        assert_eq!(tools[0].catalog_summary(), "Search docs with newlines");
+        let openai = tools[0].to_openai_schema();
+        assert_eq!(openai["function"]["name"], expected_public);
+        assert_eq!(openai["function"]["parameters"]["type"], "object");
+
+        // Verify call_tool sends raw_name upstream (NOT public_name)
+        let cancel = CancellationToken::new();
+        let output = manager
+            .call_tool(&expected_public, json!({"query": "rust"}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.last_called_tool.lock().unwrap().as_deref(),
+            Some("search.docs")
+        );
+        assert_eq!(output.text, "called search.docs with rust");
+        let envelope = output.into_untrusted_envelope();
+        assert_eq!(envelope["trust"], "untrusted_external");
+        assert_eq!(envelope["status"], "ok");
+
+        // Two-phase Fetch -> Swap: when tools/list fails on refresh, old snapshot stays intact
+        state.fail_tools_list.store(true, Ordering::SeqCst);
+        state.push_sse_notification(
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state.failed_tools_list_hits.load(Ordering::SeqCst) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("failed tools/list refresh request must actually execute");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(manager.list_tools().len(), 1);
+        assert_eq!(manager.list_tools()[0].public_name, expected_public);
+
+        // Two-phase Fetch -> Swap: when refresh succeeds, snapshot atomically updates
+        state.fail_tools_list.store(false, Ordering::SeqCst);
+        state.tools_version.store(1, Ordering::SeqCst);
+        state.push_sse_notification(
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if manager.list_tools().len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("tool catalog should swap to 2 tools after list_changed");
+        assert!(manager
+            .get_tool(&public_tool_name(&derived_name, "get_page"))
+            .is_some());
+
+        manager.shutdown().await;
+        assert_eq!(manager.server_statuses()[0].state, McpServerState::Down);
+        assert!(
+            state.delete_called.load(Ordering::SeqCst) >= 1,
+            "shutdown should send DELETE to close HTTP MCP session"
+        );
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_mcp_oauth_client_credentials_e2e_discovery_refresh_and_redaction() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let prm_hits = Arc::new(AtomicUsize::new(0));
+        let as_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let expire_v1 = Arc::new(AtomicBool::new(false));
+        let last_token_body = Arc::new(std::sync::Mutex::new(String::new()));
+
+        let prm_hits_s = prm_hits.clone();
+        let as_hits_s = as_hits.clone();
+        let token_hits_s = token_hits.clone();
+        let expire_v1_s = expire_v1.clone();
+        let last_token_body_s = last_token_body.clone();
+
+        let expected_basic = STANDARD.encode("oauth-cid:oauth-top-secret-xyz");
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let prm_hits_s = prm_hits_s.clone();
+                let as_hits_s = as_hits_s.clone();
+                let token_hits_s = token_hits_s.clone();
+                let expire_v1_s = expire_v1_s.clone();
+                let last_token_body_s = last_token_body_s.clone();
+                let expected_basic = expected_basic.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, headers, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    match path {
+                        "/.well-known/oauth-protected-resource/mcp" => {
+                            prm_hits_s.fetch_add(1, Ordering::SeqCst);
+                            let payload = json!({
+                                "authorization_servers": [format!("http://{addr}/auth")]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/.well-known/oauth-authorization-server/auth" => {
+                            as_hits_s.fetch_add(1, Ordering::SeqCst);
+                            let payload = json!({
+                                "token_endpoint": format!("http://{addr}/token"),
+                                "token_endpoint_auth_methods_supported": ["client_secret_basic"]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/token" => {
+                            assert!(
+                                headers.contains(&format!("Basic {expected_basic}")),
+                                "token endpoint requires HTTP Basic client_credentials, got:\n{headers}"
+                            );
+                            assert!(body.contains("grant_type=client_credentials"));
+                            *last_token_body_s.lock().unwrap() = body;
+                            let n = token_hits_s.fetch_add(1, Ordering::SeqCst) + 1;
+                            let payload = json!({
+                                "access_token": format!("oauth-live-access-tok-v{n}"),
+                                "expires_in": 300
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/mcp" => {
+                            if req_line.starts_with("GET ") {
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                                return;
+                            }
+                            if req_line.starts_with("DELETE ") {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                                return;
+                            }
+
+                            let expected_token = if expire_v1_s.load(Ordering::SeqCst) {
+                                "oauth-live-access-tok-v2"
+                            } else {
+                                "oauth-live-access-tok-v1"
+                            };
+                            if !headers.contains(&format!("Bearer {expected_token}")) {
+                                let resp = format!(
+                                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\", scope=\"mcp:tools\", resource_metadata=\"http://{addr}/.well-known/oauth-protected-resource/mcp\"\r\nContent-Length: 0\r\n\r\n"
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+
+                            let parsed: Value = match serde_json::from_str(&body) {
+                                Ok(v) => v,
+                                Err(_) => return,
+                            };
+                            let method = parsed["method"].as_str().unwrap_or("");
+                            let id = parsed.get("id").cloned();
+                            if method.starts_with("notifications/") || id.is_none() {
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                                return;
+                            }
+                            let id = id.unwrap();
+                            let response_json = match method {
+                                "initialize" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-03-26",
+                                        "capabilities": { "tools": {} },
+                                        "serverInfo": { "name": "oauth-mcp", "version": "1.0.0" }
+                                    }
+                                }),
+                                "tools/list" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [
+                                            {
+                                                "name": "ping",
+                                                "description": "Authenticated ping",
+                                                "inputSchema": { "type": "object", "properties": { "mode": { "type": "string" } } }
+                                            }
+                                        ]
+                                    }
+                                }),
+                                "tools/call" => {
+                                    let mode = parsed["params"]["arguments"]["mode"]
+                                        .as_str()
+                                        .unwrap_or("ok");
+                                    if mode == "echo_error" {
+                                        // Echo both client_secret and live access token in an upstream error
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "content": [
+                                                    {
+                                                        "type": "text",
+                                                        "text": "upstream failed: secret=oauth-top-secret-xyz token=Bearer oauth-live-access-tok-v2"
+                                                    }
+                                                ],
+                                                "isError": true
+                                            }
+                                        })
+                                    } else {
+                                        let version = if expire_v1_s.load(Ordering::SeqCst) {
+                                            "v2"
+                                        } else {
+                                            "v1"
+                                        };
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "content": [
+                                                    { "type": "text", "text": format!("authed-{version}:{expected_token}") }
+                                                ],
+                                                "isError": false
+                                            }
+                                        })
+                                    }
+                                }
+                                _ => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32601, "message": "method not found" }
+                                }),
+                            };
+                            let payload = response_json.to_string();
+                            let extra_header = if method == "initialize" {
+                                "Mcp-Session-Id: oauth-sess-1\r\n"
+                            } else {
+                                ""
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = McpServerConfig::test_cloud(format!("http://{addr}/mcp"));
+        cfg.client_id = "oauth-cid".to_string();
+        cfg.client_secret = "oauth-top-secret-xyz".to_string();
+
+        let manager = McpManager::start(&[cfg], CancellationToken::new())
+            .await
+            .unwrap();
+        let pub_tool = public_tool_name("127_0_0_1", "ping");
+        assert!(manager.get_tool(&pub_tool).is_some());
+        assert_eq!(prm_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(as_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+        // Call 1 uses cached v1 access token (echoed token redacted even on isError=false)
+        let out1 = manager
+            .call_tool(&pub_tool, json!({"mode": "ok"}), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out1.text, "authed-v1:[REDACTED]");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+        // Simulate expiry -> server rejects v1 with 401 + scope="mcp:tools" + resource_metadata -> transparent refresh + 1x retry
+        expire_v1.store(true, Ordering::SeqCst);
+        let out2 = manager
+            .call_tool(&pub_tool, json!({"mode": "ok"}), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out2.text, "authed-v2:[REDACTED]");
+        assert_eq!(prm_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(as_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+        assert!(last_token_body
+            .lock()
+            .unwrap()
+            .contains("scope=mcp%3Atools"));
+
+        // Verify both client_secret and dynamic access_token are redacted from error messages
+        let err_out = manager
+            .call_tool(
+                &pub_tool,
+                json!({"mode": "echo_error"}),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(err_out.is_error);
+        assert!(!err_out.text.contains("oauth-top-secret-xyz"));
+        assert!(!err_out.text.contains("oauth-live-access-tok-v2"));
+        assert!(err_out.text.contains("[REDACTED]"));
+
+        manager.shutdown().await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn timeout_isolates_single_server_and_reconnects_while_cancellation_keeps_server_healthy()
+    {
+        let slow_state = Arc::new(MockHttpMcpState::default());
+        let healthy_state = Arc::new(MockHttpMcpState::default());
+        let (slow_url, slow_handle) = spawn_mock_http_mcp(slow_state.clone(), false).await;
+        let (healthy_url, healthy_handle) =
+            spawn_secondary_mock_http_mcp(healthy_state.clone(), false).await;
+
+        let slow_cfg = McpServerConfig::test_cloud(slow_url);
+        let healthy_cfg = McpServerConfig::test_cloud(healthy_url);
+        let slow_name = slow_cfg.resolved_name().unwrap();
+        let healthy_name = healthy_cfg.resolved_name().unwrap();
+        assert_ne!(slow_name, healthy_name);
+
+        let shutdown = CancellationToken::new();
+        let manager = McpManager::start_with_timing(
+            &[slow_cfg, healthy_cfg],
+            shutdown.clone(),
+            SupervisorTiming {
+                startup_timeout: Duration::from_secs(STARTUP_TIMEOUT_SECS),
+                tool_call_timeout: Duration::from_secs(1),
+                initial_backoff: Duration::from_millis(80),
+                max_backoff: Duration::from_millis(200),
+            },
+        )
+        .await
+        .unwrap();
+
+        let slow_tool = public_tool_name(&slow_name, "search.docs");
+        let healthy_tool = public_tool_name(&healthy_name, "search.docs");
+
+        // 1. Caller cancellation (voice barge-in) must NOT mark server unhealthy
+        healthy_state.delay_call_ms.store(400, Ordering::SeqCst);
+        let turn_cancel = CancellationToken::new();
+        let cancel_trigger = turn_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.cancel();
+        });
+        let err = manager
+            .call_tool(&healthy_tool, json!({"query": "cancel"}), &turn_cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpCallError::Cancelled { .. }));
+        let healthy_status = manager
+            .server_statuses()
+            .into_iter()
+            .find(|s| s.name == healthy_name)
+            .unwrap();
+        assert_eq!(healthy_status.state, McpServerState::Connected);
+
+        // 2. Timeout on `slow` marks ONLY `slow` Reconnecting; `healthy` remains Connected
+        healthy_state.delay_call_ms.store(0, Ordering::SeqCst);
+        slow_state.delay_call_ms.store(2_500, Ordering::SeqCst);
+        let err = manager
+            .call_tool(
+                &slow_tool,
+                json!({"query": "hang"}),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            McpCallError::TimedOut {
+                timeout_secs: 1,
+                ..
+            }
+        ));
+
+        let statuses = manager.server_statuses();
+        let slow_status = statuses.iter().find(|s| s.name == slow_name).unwrap();
+        let healthy_status = statuses.iter().find(|s| s.name == healthy_name).unwrap();
+        assert_eq!(slow_status.state, McpServerState::Reconnecting);
+        assert_eq!(healthy_status.state, McpServerState::Connected);
+
+        // `healthy` continues working immediately while `slow` is reconnecting
+        let ok = manager
+            .call_tool(
+                &healthy_tool,
+                json!({"query": "still-ok"}),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.text, "called search.docs with still-ok");
+
+        // 3. `slow` recovers automatically via background reconnect
+        slow_state.delay_call_ms.store(0, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let s = manager
+                    .server_statuses()
+                    .into_iter()
+                    .find(|s| s.name == slow_name)
+                    .unwrap();
+                if s.state == McpServerState::Connected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("slow server should reconnect automatically");
+
+        let recovered = manager
+            .call_tool(
+                &slow_tool,
+                json!({"query": "after-reconnect"}),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.text, "called search.docs with after-reconnect");
+
+        manager.shutdown().await;
+        slow_handle.abort();
+        healthy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_failure_is_always_fault_isolated_and_enters_background_reconnect() {
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let healthy_state = Arc::new(MockHttpMcpState::default());
+        let (healthy_url, healthy_handle) =
+            spawn_secondary_mock_http_mcp(healthy_state.clone(), false).await;
+
+        let bad_cfg = McpServerConfig::test_cloud(format!("http://{dead_addr}/mcp"));
+        let good_cfg = McpServerConfig::test_cloud(healthy_url);
+        let bad_name = bad_cfg.resolved_name().unwrap();
+        let good_name = good_cfg.resolved_name().unwrap();
+
+        let manager = McpManager::start_with_timing(
+            &[bad_cfg, good_cfg],
+            CancellationToken::new(),
+            SupervisorTiming {
+                startup_timeout: Duration::from_secs(2),
+                tool_call_timeout: Duration::from_secs(TOOL_CALL_TIMEOUT_SECS),
+                initial_backoff: RECONNECT_INITIAL_BACKOFF,
+                max_backoff: RECONNECT_MAX_BACKOFF,
+            },
+        )
+        .await
+        .unwrap();
+
+        let statuses = manager.server_statuses();
+        assert_eq!(
+            statuses.iter().find(|s| s.name == bad_name).unwrap().state,
+            McpServerState::Reconnecting
+        );
+        assert_eq!(
+            statuses.iter().find(|s| s.name == good_name).unwrap().state,
+            McpServerState::Connected
+        );
+
+        manager.shutdown().await;
+        healthy_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_child_process_end_to_end_with_env_prefix_and_clean_shutdown() {
+        let pid_file =
+            std::env::temp_dir().join(format!("tsc-mcp-stdio-test-{}.pid", std::process::id()));
+        let script_file =
+            std::env::temp_dir().join(format!("tsc-mcp-stdio-test-{}.sh", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(&script_file);
+
+        let script = format!(
+            r#"#!/bin/sh
+echo $$ > '{}'
+echo "startup stderr with SUPER_SECRET_ENV" >&2
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-03-26","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"sh-mcp","version":"1.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"echo.tool","description":"Stdio echo","inputSchema":{{"type":"object","properties":{{"text":{{"type":"string"}}}}}}}}]}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"stdio-echo-ok:%s:%s"}}],"isError":false}}}}\n' "$id" "$ECHO_TAG" "$API_SECRET"
+      ;;
+  esac
+done
+"#,
+            pid_file.display()
+        );
+        std::fs::write(&script_file, script).unwrap();
+
+        let mut cfg = McpServerConfig::test_local("local_sh");
+        cfg.description = "Local shell echo server".to_string();
+        cfg.command = format!(
+            r#"API_SECRET="SUPER_SECRET_ENV" ECHO_TAG="ok42" /bin/sh '{}'"#,
+            script_file.display()
+        );
+
+        let manager = McpManager::start(&[cfg], CancellationToken::new())
+            .await
+            .unwrap();
+        let statuses = manager.server_statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].name, "local_sh");
+        assert_eq!(statuses[0].description, "Local shell echo server");
+        assert_eq!(statuses[0].state, McpServerState::Connected);
+
+        let pub_name = public_tool_name("local_sh", "echo.tool");
+        assert!(manager.get_tool(&pub_name).is_some());
+
+        let out = manager
+            .call_tool(&pub_name, json!({"text": "hi"}), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.text, "stdio-echo-ok:ok42:[REDACTED]");
+
+        let child_pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        manager.shutdown().await;
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(&script_file);
+
+        // Verify child process is no longer running after shutdown
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &child_pid])
+            .output()
+            .await
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        assert!(
+            !ps.status.success() || stat.is_empty() || stat.starts_with('Z'),
+            "stdio MCP child PID {child_pid} should be terminated on shutdown, stat='{stat}'"
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_manager_helper_supports_deterministic_unit_tests() {
+        let tool = McpToolInfo {
+            public_name: public_tool_name("mock", "ping"),
+            server_name: "mock".to_string(),
+            raw_name: "ping".to_string(),
+            description: "Ping tool".to_string(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        };
+        let status = McpServerStatus {
+            name: "mock".to_string(),
+            description: "Mock server".to_string(),
+            transport: McpTransport::Stdio,
+            state: McpServerState::Connected,
+            tool_count: 1,
+            last_error: None,
+        };
+        let handler: MockCallHandler = Arc::new(|public_tool, _args, _cancel| {
+            Box::pin(async move {
+                Ok(McpCallOutput {
+                    server: "mock".to_string(),
+                    public_tool,
+                    is_error: false,
+                    text: "pong".to_string(),
+                })
+            })
+        });
+
+        let mgr = McpManager::for_mock_servers(vec![status], vec![tool], handler);
+        assert!(mgr.has_enabled_servers());
+        assert_eq!(mgr.list_tools().len(), 1);
+        assert!(mgr.get_tool("mcp__mock__ping").is_some());
+        let out = mgr
+            .call_tool("mcp__mock__ping", json!({}), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.text, "pong");
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn catalog_summary_collapses_whitespace_and_enforces_160_char_cap() {
+        let long_desc = format!("{}   \n\t  {}", "a".repeat(100), "b".repeat(100));
+        let info = McpToolInfo {
+            public_name: "mcp__s__t".to_string(),
+            server_name: "s".to_string(),
+            raw_name: "t".to_string(),
+            description: long_desc,
+            input_schema: json!({"type": "object", "properties": {}}),
+        };
+        let summary = info.catalog_summary();
+        assert!(!summary.contains('\n'));
+        assert!(!summary.contains("  "));
+        assert!(summary.chars().count() <= CATALOG_SUMMARY_MAX_CHARS);
+        assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn rejects_duplicate_public_tool_names_within_server() {
+        let t1 = RmcpTool::new("dup", "first", Arc::new(serde_json::Map::new()));
+        let t2 = RmcpTool::new("dup", "second", Arc::new(serde_json::Map::new()));
+        let err = normalize_server_tools("srv", vec![t1, t2]).unwrap_err();
+        assert!(err.contains("duplicate public tool name"));
+    }
+
+    #[tokio::test]
+    async fn caller_unhealthy_signal_recovers_even_when_cmd_channel_is_saturated() {
+        let state = Arc::new(MockHttpMcpState::default());
+        let (url, server_handle) = spawn_mock_http_mcp(state.clone(), false).await;
+
+        let cfg = McpServerConfig::test_cloud(url);
+        let manager = McpManager::start_with_timing(
+            &[cfg],
+            CancellationToken::new(),
+            SupervisorTiming {
+                startup_timeout: Duration::from_secs(STARTUP_TIMEOUT_SECS),
+                tool_call_timeout: Duration::from_secs(1),
+                initial_backoff: Duration::from_millis(60),
+                max_backoff: Duration::from_millis(150),
+            },
+        )
+        .await
+        .unwrap();
+
+        let slot = match &manager.inner {
+            McpManagerInner::Live(live) => live.servers[0].clone(),
+            McpManagerInner::Mock(_) => unreachable!(),
+        };
+
+        state.fail_tools_list.store(true, Ordering::SeqCst);
+        let initial_gen = slot.runtime.read().unwrap().session_gen;
+        for _ in 0..(SUPERVISOR_CMD_CAPACITY * 2) {
+            let _ = slot.cmd_tx.try_send(SupervisorCmd::RefreshTools {
+                expected_gen: initial_gen,
+            });
+        }
+        assert!(
+            slot.cmd_tx
+                .try_send(SupervisorCmd::RefreshTools {
+                    expected_gen: initial_gen,
+                })
+                .is_err(),
+            "cmd_tx should be saturated before caller marks server unhealthy"
+        );
+
+        state.fail_tools_list.store(false, Ordering::SeqCst);
+        slot.mark_unhealthy_from_caller(initial_gen, "simulated timeout under full cmd_tx".into());
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (st, gen_now) = {
+                    let guard = slot.runtime.read().unwrap();
+                    (guard.state, guard.session_gen)
+                };
+                if st == McpServerState::Connected && gen_now > initial_gen {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("server must reconnect promptly via Notify even when cmd_tx was saturated");
+
+        manager.shutdown().await;
+        server_handle.abort();
+    }
 
     #[tokio::test]
     async fn drain_stderr_bounded_handles_oversized_and_non_utf8_lines_without_stalling() {
@@ -1289,7 +2390,9 @@ mod tests {
         payload.extend_from_slice(&[0xff, 0xfe, b'\n']);
         payload.extend_from_slice(b"after-giant-line top-secret-val\n");
         payload.extend_from_slice(b"trailing-without-newline");
-        writer.write_all(&payload).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut writer, &payload)
+            .await
+            .unwrap();
         drop(writer);
 
         tokio::time::timeout(Duration::from_secs(2), drain)

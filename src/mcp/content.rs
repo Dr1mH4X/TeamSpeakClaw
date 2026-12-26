@@ -186,4 +186,105 @@ mod tests {
         assert!(rendered_err.is_error);
         assert!(!rendered_err.text.contains("sk-live-secret-987654"));
     }
+
+    use rmcp::model::Resource;
+
+    #[test]
+    fn joins_text_and_downgrades_binary_and_embedded_resources_without_leaking_payloads() {
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::text("first line"),
+            ContentBlock::image("iVBORw0KGgoAAAANSUhEUgSECRETBASE64", "image/png"),
+            ContentBlock::audio("UklGRiQAAABXQVZFSECRETBASE64", "audio/wav"),
+            ContentBlock::resource(ResourceContents::blob(
+                "BLOB_BASE64_SHOULD_NEVER_APPEAR",
+                "file:///secret.bin",
+            )),
+            ContentBlock::embedded_text("file:///embedded.txt", "RAW_EMBEDDED_PAYLOAD"),
+            ContentBlock::resource_link(Resource::new("https://example.com/doc", "Spec")),
+            ContentBlock::text("last\u{1b}[31m\u{202e}line\u{200b}"),
+        ]);
+        result.structured_content = Some(serde_json::json!({"ignored": true}));
+
+        let output = render_call_tool_result(
+            "demo",
+            "mcp__demo__inspect",
+            "inspect",
+            result,
+            &SecretRedactor::default(),
+        );
+
+        assert!(!output.is_error);
+        assert_eq!(
+            output.text,
+            [
+                "first line",
+                "[image omitted: image/png]",
+                "[audio omitted: audio/wav]",
+                "[embedded resource omitted: file:///secret.bin]",
+                "[embedded resource omitted: file:///embedded.txt]",
+                "Resource link: Spec (https://example.com/doc)",
+                "lastline",
+            ]
+            .join("\n")
+        );
+        assert!(!output.text.contains("SECRETBASE64"));
+        assert!(!output.text.contains("BLOB_BASE64"));
+        assert!(!output.text.contains("RAW_EMBEDDED_PAYLOAD"));
+
+        let envelope = output.into_untrusted_envelope();
+        assert_eq!(envelope["status"], "ok");
+        assert_eq!(envelope["trust"], "untrusted_external");
+        assert_eq!(envelope["server"], "demo");
+        assert_eq!(envelope["tool"], "mcp__demo__inspect");
+        assert_eq!(envelope["truncated"], false);
+        assert!(envelope["result"]
+            .as_str()
+            .unwrap()
+            .starts_with(EXTERNAL_MCP_OUTPUT_NOTICE));
+    }
+
+    #[test]
+    fn falls_back_to_structured_content_or_empty_notice() {
+        let mut structured_only = CallToolResult::default();
+        structured_only.structured_content = Some(serde_json::json!({"count": 3}));
+        let out = render_call_tool_result(
+            "db",
+            "mcp__db__stats",
+            "stats",
+            structured_only,
+            &SecretRedactor::default(),
+        );
+        assert_eq!(out.text, "{\"count\":3}");
+
+        let empty = CallToolResult::default();
+        let out = render_call_tool_result(
+            "db",
+            "mcp__db__noop",
+            "noop",
+            empty,
+            &SecretRedactor::default(),
+        );
+        assert_eq!(out.text, "(noop returned no model-visible content)");
+    }
+
+    #[test]
+    fn error_result_redacts_secrets_and_marks_envelope_status_error() {
+        let redactor = SecretRedactor::from_secrets(&["Bearer top-secret-99"], &BTreeMap::new());
+
+        let result = CallToolResult::error(vec![ContentBlock::text(
+            "upstream rejected token top-secret-99",
+        )]);
+        let output = render_call_tool_result("api", "mcp__api__query", "query", result, &redactor);
+        assert!(output.is_error);
+        assert!(!output.text.contains("top-secret-99"));
+        assert!(output.text.contains("[REDACTED]"));
+
+        let envelope = output.into_untrusted_envelope();
+        assert_eq!(envelope["status"], "error");
+        assert_eq!(envelope["trust"], "untrusted_external");
+        assert!(envelope["result"]
+            .as_str()
+            .unwrap()
+            .starts_with(EXTERNAL_MCP_ERROR_NOTICE));
+    }
 }

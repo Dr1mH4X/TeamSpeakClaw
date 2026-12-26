@@ -660,3 +660,495 @@ pub(crate) fn parse_www_authenticate_challenge(header: &str) -> OAuthChallenge {
 
     challenge
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<(String, String, String)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let request_line = lines.next()?.to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < header_end + content_length {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body =
+            String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string();
+        Some((request_line, header_str, body))
+    }
+
+    #[test]
+    fn parses_www_authenticate_bearer_params_without_basic_shadowing() {
+        let c1 = parse_www_authenticate_challenge(
+            r#"Bearer realm="mcp", error_description="ignore scope=fake", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource", scope="mcp:read mcp:write""#,
+        );
+        assert_eq!(
+            c1.resource_metadata.as_deref(),
+            Some("https://mcp.example.com/.well-known/oauth-protected-resource")
+        );
+        assert_eq!(c1.scope.as_deref(), Some("mcp:read mcp:write"));
+
+        // Basic before or after Bearer must never shadow or overwrite Bearer parameters
+        let c2 = parse_www_authenticate_challenge(
+            r#"Basic realm="admin", scope="wrong", Bearer resource_metadata="http://127.0.0.1:9000/prm", scope="tools:call", Basic realm="tail", scope="also-wrong""#,
+        );
+        assert_eq!(
+            c2.resource_metadata.as_deref(),
+            Some("http://127.0.0.1:9000/prm")
+        );
+        assert_eq!(c2.scope.as_deref(), Some("tools:call"));
+
+        // Multiple WWW-Authenticate header lines preserve Bearer even when Basic is last
+        let merged = parse_www_authenticate_headers([
+            r#"Basic realm="first", scope="bad1""#,
+            r#"Bearer resource_metadata="https://mcp.example.com/prm", scope="mcp:tools""#,
+            r#"Basic realm="last", scope="bad2""#,
+        ]);
+        assert_eq!(
+            merged.resource_metadata.as_deref(),
+            Some("https://mcp.example.com/prm")
+        );
+        assert_eq!(merged.scope.as_deref(), Some("mcp:tools"));
+
+        // Basic-only header yields empty challenge
+        let basic_only = parse_www_authenticate_challenge(
+            r#"Basic realm="admin", scope="not-bearer", resource_metadata="https://evil.example""#,
+        );
+        assert_eq!(basic_only, OAuthChallenge::default());
+    }
+
+    #[test]
+    fn rfc6749_basic_encoding_handles_colons_and_reserved_chars() {
+        let encoded = encode_basic_client_credentials("org:app+1", "sec+ret/with=val%20");
+        let decoded = String::from_utf8(STANDARD.decode(&encoded).unwrap()).unwrap();
+        assert_eq!(decoded, "org%3Aapp%2B1:sec%2Bret%2Fwith%3Dval%2520");
+    }
+
+    #[test]
+    fn discovered_url_validation_blocks_https_downgrade_imds_and_public_to_private_ssrf() {
+        assert!(validate_discovered_url("http://auth.example.com/token", true, true).is_err());
+        assert!(validate_discovered_url("https://auth.example.com/token", true, true).is_ok());
+        assert!(
+            validate_discovered_url("http://169.254.169.254/latest/meta-data", false, false)
+                .is_err()
+        );
+        assert!(
+            validate_discovered_url("https://user:pass@auth.example.com/token", true, true)
+                .is_err()
+        );
+        assert!(validate_discovered_url("http://127.0.0.1:8080/token", false, false).is_ok());
+        // Public MCP server must reject discovered private/loopback/localhost OAuth endpoints
+        assert!(validate_discovered_url("https://127.0.0.1/token", true, true).is_err());
+        assert!(validate_discovered_url("https://10.0.0.1/token", true, true).is_err());
+        assert!(validate_discovered_url("https://[::1]/token", true, true).is_err());
+        assert!(validate_discovered_url("https://localhost/token", true, true).is_err());
+        assert!(validate_discovered_url("https://sub.localhost/token", true, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn oidc_fallback_and_client_secret_post_with_scope_persistence_and_dedup() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_srv = token_hits.clone();
+        let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bodies_srv = seen_bodies.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let token_hits_srv = token_hits_srv.clone();
+                let seen_bodies_srv = seen_bodies_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, headers, body)) = read_request(&mut sock).await else {
+                        return;
+                    };
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    match path {
+                        "/.well-known/oauth-protected-resource/mcp"
+                        | "/.well-known/oauth-protected-resource"
+                        | "/.well-known/oauth-authorization-server" => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                        "/.well-known/openid-configuration" => {
+                            let payload = serde_json::json!({
+                                "token_endpoint": format!("http://{addr}/oauth/token"),
+                                "token_endpoint_auth_methods_supported": ["client_secret_post"]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/oauth/token" => {
+                            assert!(
+                                !headers
+                                    .to_ascii_lowercase()
+                                    .contains("authorization: basic"),
+                                "client_secret_post must not send Basic header"
+                            );
+                            assert!(body.contains("grant_type=client_credentials"));
+                            assert!(body.contains("client_id=cid-post"));
+                            assert!(body.contains("client_secret=super%2Bsecret%2Fpost"));
+                            seen_bodies_srv.lock().unwrap().push(body);
+                            let hit = token_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                            // Issue short TTL on hit 2 so subsequent get_access_token refreshes immediately
+                            let ttl = if hit == 2 { 1 } else { 600 };
+                            let payload = serde_json::json!({
+                                "access_token": format!("live-post-token-{hit}"),
+                                "expires_in": ttl
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let redactor = SecretRedactor::default();
+        let mcp_url = Url::parse(&format!("http://{addr}/mcp")).unwrap();
+        let provider = OAuthTokenProvider::new(
+            mcp_url,
+            "cid-post".to_string(),
+            "super+secret/post".to_string(),
+            redactor.clone(),
+        )
+        .unwrap();
+
+        let tok1 = provider.get_access_token().await.unwrap();
+        let tok2 = provider.get_access_token().await.unwrap();
+        assert_eq!(tok1, "live-post-token-1");
+        assert_eq!(tok2, "live-post-token-1");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+        // SecretRedactor scrubs raw client_secret, form-encoded client_secret, and dynamic access_token
+        let redacted = redactor.redact(
+            "err with super+secret/post and super%2Bsecret%2Fpost and Bearer live-post-token-1",
+        );
+        assert!(!redacted.contains("super+secret/post"));
+        assert!(!redacted.contains("super%2Bsecret%2Fpost"));
+        assert!(!redacted.contains("live-post-token-1"));
+
+        // force_refresh learns scope="mcp:read" (hit 2 returns expires_in=1 -> inside 30s refresh margin)
+        let challenge = OAuthChallenge {
+            resource_metadata: None,
+            scope: Some("mcp:read".to_string()),
+        };
+        let tok3 = provider
+            .force_refresh(Some("live-post-token-1"), Some(&challenge))
+            .await
+            .unwrap();
+        assert_eq!(tok3, "live-post-token-2");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+
+        // Subsequent get_access_token refreshes expired tok3 AND preserves learned scope="mcp:read"
+        let tok4 = provider.get_access_token().await.unwrap();
+        assert_eq!(tok4, "live-post-token-3");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 3);
+        let bodies = seen_bodies.lock().unwrap().clone();
+        assert!(bodies[1].contains("scope=mcp%3Aread"));
+        assert!(bodies[2].contains("scope=mcp%3Aread"));
+
+        // Concurrent 401 on stale token "live-post-token-2" reuses fresh "live-post-token-3" without extra /token hit
+        let reused = provider
+            .force_refresh(Some("live-post-token-2"), Some(&challenge))
+            .await
+            .unwrap();
+        assert_eq!(reused, "live-post-token-3");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 3);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn path_inserted_oidc_discovery_and_invalid_access_token_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path_oidc_hits = Arc::new(AtomicUsize::new(0));
+        let path_oidc_hits_s = path_oidc_hits.clone();
+        let token_attempt = Arc::new(AtomicUsize::new(0));
+        let token_attempt_s = token_attempt.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let path_oidc_hits_s = path_oidc_hits_s.clone();
+                let token_attempt_s = token_attempt_s.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, headers, _body)) = read_request(&mut sock).await else {
+                        return;
+                    };
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    match path {
+                        "/.well-known/oauth-protected-resource/mcp" => {
+                            let payload = serde_json::json!({
+                                "authorization_servers": [format!("http://{addr}/tenant1")]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/.well-known/oauth-authorization-server/tenant1" => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                        "/.well-known/openid-configuration/tenant1" => {
+                            path_oidc_hits_s.fetch_add(1, Ordering::SeqCst);
+                            let payload = serde_json::json!({
+                                "token_endpoint": format!("http://{addr}/token")
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/token" => {
+                            let expected_basic =
+                                encode_basic_client_credentials("org:cid", "p+w/s=1");
+                            assert!(headers.contains(&format!("Basic {expected_basic}")));
+                            let n = token_attempt_s.fetch_add(1, Ordering::SeqCst);
+                            let bad_or_good = if n == 0 {
+                                "bad\r\nX-Injected: 1"
+                            } else {
+                                "clean-token-ok"
+                            };
+                            let payload = serde_json::json!({
+                                "access_token": bad_or_good,
+                                "expires_in": 300
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = OAuthTokenProvider::new(
+            Url::parse(&format!("http://{addr}/mcp")).unwrap(),
+            "org:cid".to_string(),
+            "p+w/s=1".to_string(),
+            SecretRedactor::default(),
+        )
+        .unwrap();
+
+        // First attempt returns CRLF access_token -> must be rejected and NOT cached
+        let err = provider.get_access_token().await.unwrap_err();
+        assert!(err.to_string().contains("invalid access_token"));
+        assert_eq!(path_oidc_hits.load(Ordering::SeqCst), 1);
+
+        // Second attempt gets clean token -> succeeds
+        let tok = provider.get_access_token().await.unwrap();
+        assert_eq!(tok, "clean-token-ok");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn force_refresh_failure_does_not_poison_learned_scope_and_rejects_non_bearer_type() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bodies_srv = seen_bodies.clone();
+        let token_step = Arc::new(AtomicUsize::new(0));
+        let token_step_srv = token_step.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_bodies_srv = seen_bodies_srv.clone();
+                let token_step_srv = token_step_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, _headers, body)) = read_request(&mut sock).await else {
+                        return;
+                    };
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    match path {
+                        "/.well-known/oauth-protected-resource/mcp"
+                        | "/.well-known/oauth-protected-resource" => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                        "/.well-known/oauth-authorization-server" => {
+                            let payload = serde_json::json!({
+                                "token_endpoint": format!("http://{addr}/oauth/token")
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/oauth/token" => {
+                            seen_bodies_srv.lock().unwrap().push(body.clone());
+                            let step = token_step_srv.fetch_add(1, Ordering::SeqCst);
+                            let resp = match step {
+                                0 => {
+                                    // Non-Bearer token_type must be rejected
+                                    let payload = serde_json::json!({
+                                        "access_token": "dpop-tok",
+                                        "token_type": "DPoP",
+                                        "expires_in": 300
+                                    })
+                                    .to_string();
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                        payload.len(),
+                                        payload
+                                    )
+                                }
+                                1 => {
+                                    let payload = serde_json::json!({
+                                        "access_token": "good-tok-1",
+                                        "token_type": "Bearer",
+                                        "expires_in": 1
+                                    })
+                                    .to_string();
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                        payload.len(),
+                                        payload
+                                    )
+                                }
+                                2 => "HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\n\r\ninvalid_scope".to_string(),
+                                _ => {
+                                    let payload = serde_json::json!({
+                                        "access_token": "good-tok-2",
+                                        "token_type": "bearer",
+                                        "expires_in": 300
+                                    })
+                                    .to_string();
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                        payload.len(),
+                                        payload
+                                    )
+                                }
+                            };
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = OAuthTokenProvider::new(
+            Url::parse(&format!("http://{addr}/mcp")).unwrap(),
+            "cid".to_string(),
+            "secret".to_string(),
+            SecretRedactor::default(),
+        )
+        .unwrap();
+
+        // Step 0: DPoP token_type rejected
+        let dpop_err = provider.get_access_token().await.unwrap_err();
+        assert!(dpop_err.to_string().contains("token_type"));
+
+        // Step 1: initial Bearer token succeeds
+        assert_eq!(provider.get_access_token().await.unwrap(), "good-tok-1");
+
+        // Step 2: force_refresh with bogus scope fails -> must NOT poison learned_scope
+        let bogus_challenge = OAuthChallenge {
+            resource_metadata: None,
+            scope: Some("bogus:scope".to_string()),
+        };
+        assert!(provider
+            .force_refresh(Some("good-tok-1"), Some(&bogus_challenge))
+            .await
+            .is_err());
+
+        // Also verify a failed rm_changed discovery does NOT poison prior discovered config
+        let blocked_rm_challenge = OAuthChallenge {
+            resource_metadata: Some("http://169.254.169.254/latest/meta-data".to_string()),
+            scope: Some("also-bogus:scope".to_string()),
+        };
+        assert!(provider
+            .force_refresh(Some("good-tok-1"), Some(&blocked_rm_challenge))
+            .await
+            .is_err());
+
+        // Step 3: next get_access_token succeeds without carrying the rejected bogus:scope
+        assert_eq!(provider.get_access_token().await.unwrap(), "good-tok-2");
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        assert!(!bodies[3].contains("bogus"));
+
+        server.abort();
+    }
+}
