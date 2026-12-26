@@ -14,7 +14,7 @@ pub use headless::HeadlessConfig;
 pub use im::{ChatKind, ConnectorPlatform, ImConnectorConfig};
 pub use llm::LlmConfig;
 pub use logging::LogConfig;
-pub use mcp::McpServerConfig;
+pub use mcp::{McpServerConfig, McpTransport};
 pub use music_backend::MusicBackendConfig;
 pub use voice_replay::VoiceReplayConfig;
 pub use web_search::WebSearchConfig;

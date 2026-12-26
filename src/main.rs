@@ -3,6 +3,7 @@ mod cli;
 mod config;
 mod llm;
 mod log;
+mod mcp;
 mod permission;
 mod prompt;
 mod router;
@@ -41,14 +42,37 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
     let config = Arc::new(cfg);
     let gate = Arc::new(PermissionGate::new(acl_config));
     let voice_audio = crate::tools::VoiceAudioHandles::default();
+    let shutdown = CancellationToken::new();
+    let mcp_manager =
+        Arc::new(crate::mcp::McpManager::start(&config.mcp_servers, shutdown.child_token()).await?);
+    if mcp_manager.has_enabled_servers() {
+        let statuses = mcp_manager.server_statuses();
+        let total = statuses.len();
+        let connected = statuses
+            .iter()
+            .filter(|s| s.state == crate::mcp::McpServerState::Connected)
+            .count();
+        let total_tools: usize = statuses.iter().map(|s| s.tool_count).sum();
+        ui.step_ok(
+            "mcp",
+            format!("{connected}/{total} connected ({total_tools} tools)"),
+        );
+    }
     let registry = Arc::new(ToolRegistry::with_defaults(
         config.clone(),
         voice_audio.clone(),
+        Some(mcp_manager.clone()),
     ));
     ui.step_ok("tools", format!("{} enabled", registry.list_tools().len()));
-    let llm = Arc::new(LlmEngine::new(config.clone())?);
+    let llm = match LlmEngine::new(config.clone()) {
+        Ok(llm) => Arc::new(llm),
+        Err(error) => {
+            shutdown.cancel();
+            mcp_manager.shutdown().await;
+            return Err(error);
+        }
+    };
 
-    let shutdown = CancellationToken::new();
     let run = crate::adapter::run(
         config,
         gate,
@@ -60,7 +84,7 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
     );
     tokio::pin!(run);
 
-    tokio::select! {
+    let outcome = tokio::select! {
         result = &mut run => result,
         signal_result = wait_for_shutdown_signal() => {
             shutdown.cancel();
@@ -75,7 +99,11 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
                 }
             }
         }
-    }
+    };
+
+    shutdown.cancel();
+    mcp_manager.shutdown().await;
+    outcome
 }
 
 #[cfg(unix)]

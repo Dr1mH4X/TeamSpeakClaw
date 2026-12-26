@@ -211,6 +211,7 @@ musicbot_name = "TSBot"
 | `web_search` | 搜索最新网络信息 |
 | `web_fetch` | 抓取指定公网 HTTP(S) URL 的正文并转为 Markdown |
 | `voice_replay` | 语音窗口回放：可对窗内说话人执行 `!replay [N] [@Name]`；单人回放更敏感 |
+| `mcp_tools` | 外部 MCP 工具目录与按需加载入口（拥有 `*` 或任一 `mcp:<server>:*` / `mcp:<server>:<raw_tool>` 权限时自动暴露） |
 
 ### IM 连接器与跨平台行为说明
 
@@ -225,3 +226,13 @@ musicbot_name = "TSBot"
 - `trusted_users` + `trusted_acl_groups`：当发送者 ID 命中 `trusted_users` 时额外叠加的 `server_group_ids`
 
 所有映射组 ID 与 `acl.toml` 的 `server_group_ids` 规则共用同一并集鉴权逻辑。
+
+### MCP 工具权限粒度（ACL）
+
+外部 MCP 工具默认拒绝，可在 `acl.toml` 的 `allowed_tools` 中按以下三种模式授权：
+
+- `*`：允许全部内置技能与全部已配置 MCP 服务器的工具
+- `mcp:<server>:*`：允许指定 MCP 服务器的全部工具（本地 MCP 的 `<server>` 为 `settings.toml` 中的 `name`，如 `mcp:filesystem:*`；云端 MCP 由 `url` 域名自动推导，如 `mcp.example.com` 对应 `mcp:mcp_example_com:*`）
+- `mcp:<server>:<raw_tool>`：仅允许指定 MCP 服务器的单个原始工具（`<raw_tool>` 为服务器声明的原始工具名）
+
+只要调用者命中上述任一模式，常驻入口 `mcp_tools` 即自动可见；模型在回合内先列出并按需加载已授权工具，再执行调用，每个阶段均独立复核 ACL。

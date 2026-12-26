@@ -1,5 +1,6 @@
 pub mod communication;
 pub mod information;
+pub mod mcp;
 pub mod moderation;
 pub mod music;
 pub mod voice_audio;
@@ -16,12 +17,14 @@ pub use crate::config::im::ImCallerOrigin;
 use crate::config::AppConfig;
 use crate::config::MusicBackendConfig;
 use crate::llm::ToolCall;
-use crate::permission::PermissionGate;
+use crate::mcp::{McpCallError, McpManager};
+use crate::permission::{has_any_mcp_permission, is_mcp_tool_allowed, PermissionGate};
 use anyhow::Result;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use serde_json::Value;
 use std::sync::{Arc, Mutex, PoisonError};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 pub use voice_audio::VoiceAudioHandles;
@@ -40,6 +43,9 @@ pub(crate) fn required_u32(args: &Value, name: &str) -> Result<u32> {
 }
 
 pub(crate) fn is_tool_allowed(name: &str, allowed_tools: &[String]) -> bool {
+    if name == "mcp_tools" {
+        return has_any_mcp_permission(allowed_tools);
+    }
     allowed_tools
         .iter()
         .any(|allowed| allowed == "*" || allowed == name)
@@ -175,6 +181,7 @@ impl UnifiedExecutionContext {
 pub struct ToolContext {
     pub config: Arc<AppConfig>,
     pub voice_audio: VoiceAudioHandles,
+    pub mcp: Option<Arc<McpManager>>,
 }
 
 impl ToolContext {
@@ -208,50 +215,148 @@ pub trait Tool: Send + Sync {
 // TurnToolState & ToolRegistry
 // ─────────────────────────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedMcpTool {
+    pub(crate) public_name: String,
+    pub(crate) server_name: String,
+    pub(crate) raw_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoadedTurnTool {
+    Music(music::MusicModule),
+    Mcp(LoadedMcpTool),
+}
+
 struct LoadedMusicModules {
     newly_loaded: Vec<music::MusicModule>,
     already_loaded: Vec<music::MusicModule>,
     active: Vec<music::MusicModule>,
 }
 
+pub(crate) struct LoadedMcpTools {
+    pub(crate) newly_loaded: Vec<String>,
+    pub(crate) already_loaded: Vec<String>,
+    pub(crate) active: Vec<String>,
+}
+
 /// 单回合内按需加载的子工具状态；随回合执行器结束自动释放，不跨回合残留。
 #[derive(Default)]
 pub struct TurnToolState {
-    loaded_music_modules: Mutex<Vec<music::MusicModule>>,
+    loaded_tools: Mutex<Vec<LoadedTurnTool>>,
 }
 
 impl TurnToolState {
     fn load_music_modules(&self, requested: &[music::MusicModule]) -> LoadedMusicModules {
         let mut loaded = self
-            .loaded_music_modules
+            .loaded_tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut newly_loaded = Vec::new();
         let mut already_loaded = Vec::new();
         for &module in requested {
-            if loaded.contains(&module) {
+            if loaded
+                .iter()
+                .any(|entry| matches!(entry, LoadedTurnTool::Music(m) if *m == module))
+            {
                 already_loaded.push(module);
             } else {
-                loaded.push(module);
+                loaded.push(LoadedTurnTool::Music(module));
                 newly_loaded.push(module);
             }
         }
+        let active = loaded
+            .iter()
+            .filter_map(|entry| match entry {
+                LoadedTurnTool::Music(m) => Some(*m),
+                LoadedTurnTool::Mcp(_) => None,
+            })
+            .collect();
         LoadedMusicModules {
             newly_loaded,
             already_loaded,
-            active: loaded.clone(),
+            active,
         }
     }
 
     fn is_music_module_loaded(&self, module: music::MusicModule) -> bool {
-        self.loaded_music_modules
+        self.loaded_tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&module)
+            .iter()
+            .any(|entry| matches!(entry, LoadedTurnTool::Music(m) if *m == module))
     }
 
+    #[cfg(test)]
     fn loaded_music_modules(&self) -> Vec<music::MusicModule> {
-        self.loaded_music_modules
+        self.loaded_tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|entry| match entry {
+                LoadedTurnTool::Music(m) => Some(*m),
+                LoadedTurnTool::Mcp(_) => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn load_mcp_tools(&self, requested: &[LoadedMcpTool]) -> LoadedMcpTools {
+        let mut loaded = self
+            .loaded_tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut newly_loaded = Vec::new();
+        let mut already_loaded = Vec::new();
+        for tool in requested {
+            if loaded
+                .iter()
+                .any(|entry| matches!(entry, LoadedTurnTool::Mcp(m) if m.public_name == tool.public_name))
+            {
+                already_loaded.push(tool.public_name.clone());
+            } else {
+                loaded.push(LoadedTurnTool::Mcp(tool.clone()));
+                newly_loaded.push(tool.public_name.clone());
+            }
+        }
+        let active = loaded
+            .iter()
+            .filter_map(|entry| match entry {
+                LoadedTurnTool::Mcp(m) => Some(m.public_name.clone()),
+                LoadedTurnTool::Music(_) => None,
+            })
+            .collect();
+        LoadedMcpTools {
+            newly_loaded,
+            already_loaded,
+            active,
+        }
+    }
+
+    fn get_loaded_mcp_tool(&self, public_name: &str) -> Option<LoadedMcpTool> {
+        self.loaded_tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find_map(|entry| match entry {
+                LoadedTurnTool::Mcp(m) if m.public_name == public_name => Some(m.clone()),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn loaded_mcp_tool_names(&self) -> Vec<String> {
+        self.loaded_tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|entry| match entry {
+                LoadedTurnTool::Mcp(m) => Some(m.public_name.clone()),
+                LoadedTurnTool::Music(_) => None,
+            })
+            .collect()
+    }
+
+    fn loaded_tools_snapshot(&self) -> Vec<LoadedTurnTool> {
+        self.loaded_tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -261,15 +366,24 @@ impl TurnToolState {
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: DashMap<String, Box<dyn Tool>>,
+    mcp: Option<Arc<McpManager>>,
 }
 
 impl ToolRegistry {
-    pub fn with_defaults(config: Arc<AppConfig>, voice_audio: VoiceAudioHandles) -> Self {
+    pub fn with_defaults(
+        config: Arc<AppConfig>,
+        voice_audio: VoiceAudioHandles,
+        mcp: Option<Arc<McpManager>>,
+    ) -> Self {
         let ctx = ToolContext {
             config,
             voice_audio,
+            mcp: mcp.clone(),
         };
-        let reg = Self::default();
+        let reg = Self {
+            tools: DashMap::new(),
+            mcp,
+        };
         for (_, factory) in DEFAULT_TOOLS.iter() {
             reg.register(factory(&ctx));
         }
@@ -303,17 +417,24 @@ impl ToolRegistry {
         ctx: UnifiedExecutionContext,
         allowed_tools: &[String],
     ) -> String {
-        self.execute_tool_in_turn(call, ctx, allowed_tools, &TurnToolState::default())
-            .await
+        self.execute_tool_in_turn(
+            call,
+            ctx,
+            allowed_tools,
+            &TurnToolState::default(),
+            &CancellationToken::new(),
+        )
+        .await
     }
 
-    /// 回合内工具执行入口：维护本回合按需加载的进阶音乐子工具，并实施 ACL 与输出字符预算门禁。
+    /// 回合内工具执行入口：维护本回合按需加载的进阶音乐子工具与外部 MCP 工具，并实施 ACL、取消传播与输出字符预算门禁。
     pub async fn execute_tool_in_turn(
         &self,
         call: &ToolCall,
         ctx: UnifiedExecutionContext,
         allowed_tools: &[String],
         state: &TurnToolState,
+        cancel: &CancellationToken,
     ) -> String {
         if let Some(module) = music::MusicModule::from_tool_name(&call.name) {
             if !is_tool_allowed("music_control", allowed_tools) {
@@ -345,9 +466,28 @@ impl ToolRegistry {
             return finish_tool_result(&call.name, ctx.platform, &ctx.caller_name, outcome);
         }
 
+        if call.name.starts_with("mcp__") {
+            return self
+                .execute_mcp_tool_in_turn(call, &ctx, allowed_tools, state, cancel)
+                .await;
+        }
+
         if !is_tool_allowed(&call.name, allowed_tools) {
             warn!(tool = %call.name, platform = ?ctx.platform, "Tool execution denied by ACL");
             return "Tool execution denied".to_string();
+        }
+
+        if call.name == "mcp_tools" {
+            if !self.tools.contains_key("mcp_tools") {
+                warn!(tool = %call.name, platform = ?ctx.platform, "Tool not found");
+                return "Tool not found".to_string();
+            }
+            let Some(mcp) = self.mcp.as_ref().filter(|m| m.has_enabled_servers()) else {
+                warn!(tool = %call.name, platform = ?ctx.platform, "Tool not found");
+                return "Tool not found".to_string();
+            };
+            let outcome = mcp::execute_in_turn(mcp, &call.arguments, allowed_tools, state);
+            return finish_tool_result(&call.name, ctx.platform, &ctx.caller_name, outcome);
         }
 
         if call.name == "music_control"
@@ -402,6 +542,104 @@ impl ToolRegistry {
         }
     }
 
+    async fn execute_mcp_tool_in_turn(
+        &self,
+        call: &ToolCall,
+        ctx: &UnifiedExecutionContext,
+        allowed_tools: &[String],
+        state: &TurnToolState,
+        cancel: &CancellationToken,
+    ) -> String {
+        if let Some(loaded) = state.get_loaded_mcp_tool(&call.name) {
+            if !is_mcp_tool_allowed(&loaded.server_name, &loaded.raw_name, allowed_tools) {
+                warn!(
+                    tool = %call.name,
+                    platform = ?ctx.platform,
+                    "MCP tool execution denied by ACL"
+                );
+                return "Tool execution denied".to_string();
+            }
+            let Some(mcp) = self.mcp.as_ref().filter(|m| m.has_enabled_servers()) else {
+                warn!(tool = %call.name, platform = ?ctx.platform, "Tool not found");
+                return "Tool not found".to_string();
+            };
+            if let Some(current) = mcp.get_tool(&call.name) {
+                if !is_mcp_tool_allowed(&current.server_name, &current.raw_name, allowed_tools) {
+                    warn!(
+                        tool = %call.name,
+                        platform = ?ctx.platform,
+                        "MCP tool execution denied by ACL after catalog update"
+                    );
+                    return "Tool execution denied".to_string();
+                }
+            }
+            return match mcp
+                .call_tool(&call.name, call.arguments.clone(), cancel)
+                .await
+            {
+                Ok(output) => finish_tool_result(
+                    &call.name,
+                    ctx.platform,
+                    &ctx.caller_name,
+                    Ok(output.into_untrusted_envelope()),
+                ),
+                Err(McpCallError::Cancelled { .. }) => {
+                    info!(
+                        tool = %call.name,
+                        platform = ?ctx.platform,
+                        caller = %ctx.caller_name,
+                        "MCP tool execution cancelled"
+                    );
+                    "Tool execution cancelled".to_string()
+                }
+                Err(err) => {
+                    finish_tool_result(&call.name, ctx.platform, &ctx.caller_name, Err(err.into()))
+                }
+            };
+        }
+
+        let Some(mcp) = self.mcp.as_ref().filter(|m| m.has_enabled_servers()) else {
+            warn!(tool = %call.name, platform = ?ctx.platform, "Tool not found");
+            return "Tool not found".to_string();
+        };
+        if let Some(info) = mcp.get_tool(&call.name) {
+            if !is_mcp_tool_allowed(&info.server_name, &info.raw_name, allowed_tools) {
+                warn!(
+                    tool = %call.name,
+                    platform = ?ctx.platform,
+                    "MCP tool execution denied by ACL"
+                );
+                return "Tool execution denied".to_string();
+            }
+            warn!(
+                tool = %call.name,
+                platform = ?ctx.platform,
+                "MCP tool called before mcp_tools load"
+            );
+            format!(
+                "Tool '{}' is not loaded in this turn. Call mcp_tools with {{\"action\":\"load\",\"tools\":[\"{}\"]}} first.",
+                call.name, call.name
+            )
+        } else if !has_any_mcp_permission(allowed_tools) {
+            warn!(
+                tool = %call.name,
+                platform = ?ctx.platform,
+                "MCP tool execution denied by ACL"
+            );
+            "Tool execution denied".to_string()
+        } else {
+            warn!(
+                tool = %call.name,
+                platform = ?ctx.platform,
+                "Unknown or unavailable MCP tool called before load"
+            );
+            format!(
+                "Tool '{}' is not loaded or unavailable in this turn. Call mcp_tools with {{\"action\":\"list\"}} to see available tools.",
+                call.name
+            )
+        }
+    }
+
     pub fn to_tool_schemas(&self, allowed_tools: &[String]) -> Vec<Value> {
         let mut schemas: Vec<_> = self
             .tools
@@ -433,11 +671,29 @@ impl ToolRegistry {
         state: &TurnToolState,
     ) -> Vec<Value> {
         let mut schemas = self.to_tool_schemas(allowed_tools);
-        if is_tool_allowed("music_control", allowed_tools)
-            && self.tools.contains_key("music_control")
-        {
-            for module in state.loaded_music_modules() {
-                schemas.push(module.schema());
+        let music_ready = is_tool_allowed("music_control", allowed_tools)
+            && self.tools.contains_key("music_control");
+        for entry in state.loaded_tools_snapshot() {
+            match entry {
+                LoadedTurnTool::Music(module) => {
+                    if music_ready {
+                        schemas.push(module.schema());
+                    }
+                }
+                LoadedTurnTool::Mcp(loaded) => {
+                    if let Some(info) = self
+                        .mcp
+                        .as_ref()
+                        .and_then(|mcp| mcp.get_tool(&loaded.public_name))
+                    {
+                        if info.server_name == loaded.server_name
+                            && info.raw_name == loaded.raw_name
+                            && is_mcp_tool_allowed(&info.server_name, &info.raw_name, allowed_tools)
+                        {
+                            schemas.push(info.to_openai_schema());
+                        }
+                    }
+                }
             }
         }
         schemas
@@ -488,9 +744,9 @@ fn truncate_tool_text(text: &str, max_chars: usize) -> String {
     truncate_with_suffix(text, max_chars, TOOL_OUTPUT_TRUNCATION_NOTICE)
 }
 
-/// 对 `web_fetch` / `web_search` 的 `untrusted_external` JSON 信封，在超出总字符预算时优先收缩
+/// 对 `web_fetch` / `web_search` 与外部 MCP 工具的 `untrusted_external` JSON 信封，在超出总字符预算时优先收缩
 /// `result` 字段，保持外层 JSON 合法：`web_fetch` 保留其显式声明的 `TRUNCATION_FOOTER`，
-/// `web_search` 剥离可能因二次截断而失真的来源条数尾注并改挂统一截断提示。
+/// 其余信封剥离可能因二次截断而失真的来源条数尾注并改挂统一截断提示。
 fn fit_truncated_result_envelope(
     mut obj: serde_json::Map<String, Value>,
     max_chars: usize,
@@ -580,6 +836,9 @@ static DEFAULT_TOOLS: &[(&str, ToolFactory)] = &[
             ctx.config.clone(),
             ctx.voice_audio.clone(),
         )) as Box<dyn Tool>
+    }),
+    ("mcp_tools", |ctx| {
+        Box::new(mcp::McpTools::new(ctx.mcp.clone())) as Box<dyn Tool>
     }),
 ];
 
@@ -689,6 +948,7 @@ mod tests {
                 ..AppConfig::default()
             }),
             voice_audio: VoiceAudioHandles::default(),
+            mcp: None,
         };
         let acl_example = include_str!("../examples/config/acl.toml");
         let zh_config_doc = include_str!("../website/docs/configuration.md");
@@ -774,7 +1034,7 @@ mod tests {
             }),
             ..AppConfig::default()
         });
-        ToolRegistry::with_defaults(config, VoiceAudioHandles::default())
+        ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), None)
     }
 
     #[tokio::test]
@@ -782,6 +1042,7 @@ mod tests {
         let registry = registry_with_music_backend("tsbot_backend", "http://127.0.0.1:1");
         let state = TurnToolState::default();
         let allow_music = vec!["music_control".to_string()];
+        let cancel = CancellationToken::new();
 
         // 未加载前直接调用子工具被拒绝
         let before_load = registry
@@ -794,6 +1055,7 @@ mod tests {
                 tsbot_context("http://127.0.0.1:1"),
                 &allow_music,
                 &state,
+                &cancel,
             )
             .await;
         assert!(
@@ -813,6 +1075,7 @@ mod tests {
                 tsbot_context("http://127.0.0.1:1"),
                 &no_music_acl,
                 &state,
+                &cancel,
             )
             .await;
         assert_eq!(denied_load, "Tool execution denied");
@@ -826,6 +1089,7 @@ mod tests {
                 tsbot_context("http://127.0.0.1:1"),
                 &no_music_acl,
                 &state,
+                &cancel,
             )
             .await;
         assert_eq!(denied_subtool, "Tool execution denied");
@@ -851,6 +1115,7 @@ mod tests {
                 tsbot_context("http://127.0.0.1:1"),
                 &["*".to_string()],
                 &state,
+                &cancel,
             )
             .await;
         let parsed: Value = serde_json::from_str(&load_res).unwrap();
@@ -882,6 +1147,7 @@ mod tests {
                 tsbot_context("http://127.0.0.1:1"),
                 &["*".to_string()],
                 &state,
+                &cancel,
             )
             .await;
         let parsed: Value = serde_json::from_str(&second_load).unwrap();
@@ -926,6 +1192,7 @@ mod tests {
                 make_legacy_ctx(),
                 &allow_music,
                 &legacy_state,
+                &cancel,
             )
             .await;
         assert!(
@@ -950,6 +1217,7 @@ mod tests {
                 make_legacy_ctx(),
                 &allow_music,
                 &legacy_state,
+                &cancel,
             )
             .await;
         assert_eq!(legacy_sub, "Tool not found");
@@ -1201,9 +1469,9 @@ mod tests {
                         ..AppConfig::default()
                     });
                     let registry =
-                        ToolRegistry::with_defaults(config, VoiceAudioHandles::default());
+                        ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), None);
                     let schemas = registry.to_tool_schemas(&["*".to_string()]);
-                    assert_eq!(schemas.len(), DEFAULT_TOOLS.len());
+                    assert_eq!(schemas.len(), DEFAULT_TOOLS.len() - 1);
 
                     let mut prev_name: Option<&str> = None;
                     for schema in &schemas {

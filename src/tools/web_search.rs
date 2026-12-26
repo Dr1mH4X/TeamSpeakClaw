@@ -388,6 +388,7 @@ mod tests {
                 SearchProvider::Parallel => "parallel",
             })),
             VoiceAudioHandles::default(),
+            None,
         );
         let mut tool = WebSearch::new(provider);
         tool.endpoint = endpoint;
@@ -406,6 +407,7 @@ mod tests {
             let registry = ToolRegistry::with_defaults(
                 Arc::new(configured(provider)),
                 VoiceAudioHandles::default(),
+                None,
             );
             let schemas = registry.to_tool_schemas(&["web_search".to_string()]);
             assert_eq!(schemas.len(), 1);
@@ -668,8 +670,11 @@ mod tests {
     #[ignore]
     async fn exa_live_registry_search() {
         let config = configured("exa");
-        let registry =
-            ToolRegistry::with_defaults(Arc::new(config.clone()), VoiceAudioHandles::default());
+        let registry = ToolRegistry::with_defaults(
+            Arc::new(config.clone()),
+            VoiceAudioHandles::default(),
+            None,
+        );
         let result = registry
             .execute_tool(
                 &call(json!({"query":"Rust latest stable release site:rust-lang.org"})),
@@ -689,8 +694,11 @@ mod tests {
     #[ignore]
     async fn parallel_live_registry_search() {
         let config = configured("parallel");
-        let registry =
-            ToolRegistry::with_defaults(Arc::new(config.clone()), VoiceAudioHandles::default());
+        let registry = ToolRegistry::with_defaults(
+            Arc::new(config.clone()),
+            VoiceAudioHandles::default(),
+            None,
+        );
         let result = registry
             .execute_tool(
                 &call(json!({"query":"Rust latest stable release site:rust-lang.org"})),

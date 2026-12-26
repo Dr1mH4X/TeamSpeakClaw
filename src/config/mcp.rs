@@ -6,6 +6,9 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
 
+pub const TOOL_CALL_TIMEOUT_SECS: u64 = 30;
+pub const STARTUP_TIMEOUT_SECS: u64 = 15;
+
 const MAX_SERVER_NAME_LEN: usize = 32;
 const DERIVED_NAME_HASH_HEX_LEN: usize = 8;
 const DERIVED_NAME_PREFIX_LEN: usize = MAX_SERVER_NAME_LEN - 1 - DERIVED_NAME_HASH_HEX_LEN;
@@ -78,6 +81,20 @@ impl McpServerConfig {
             }
             (false, false) => {
                 anyhow::bail!("mcp_servers entry must specify either 'command' or 'url'")
+            }
+        }
+    }
+
+    /// 返回该条目的最终服务器名称：本地 MCP 使用 `name`，云端 MCP 从归一化 URL 推导。
+    pub fn resolved_name(&self) -> Result<String> {
+        match self.transport()? {
+            McpTransport::Stdio => {
+                validate_server_name(&self.name)?;
+                Ok(self.name.clone())
+            }
+            McpTransport::StreamableHttp => {
+                let url = normalize_mcp_http_url(&self.url)?;
+                Ok(derive_cloud_server_name(&url))
             }
         }
     }
@@ -613,10 +630,12 @@ client_secret = "csec-1"
         assert_eq!(local.transport().unwrap(), McpTransport::Stdio);
         assert_eq!(local.transport().unwrap().as_str(), "stdio");
         assert_eq!(local.transport().unwrap().to_string(), "stdio");
+        assert_eq!(local.resolved_name().unwrap(), "filesystem");
 
         assert_eq!(cloud.transport().unwrap(), McpTransport::StreamableHttp);
         assert_eq!(cloud.transport().unwrap().as_str(), "streamable-http");
         assert_eq!(cloud.transport().unwrap().to_string(), "streamable-http");
+        assert_eq!(cloud.resolved_name().unwrap(), "mcp_example_com");
         assert_eq!(
             normalize_mcp_http_url(&cloud.url).unwrap().as_str(),
             "https://mcp.example.com/mcp"

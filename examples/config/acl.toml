@@ -17,6 +17,13 @@
 #   - 在 settings.toml 中为每个连接器显式配置 acl_groups（基础组）与 trusted_users / trusted_acl_groups（受信任用户附加组）
 #   - 这些组 ID 直接匹配本文件的 server_group_ids 规则（例如设 acl_groups = [8] 复用 Guest 规则，或自定专用组 ID 如 100）
 #
+# 外部 MCP 工具（[[mcp_servers]]）授权模式：
+#   - 默认拒绝，可在 allowed_tools 中按以下粒度授权：
+#     - "*": 允许全部内置技能与全部已配置 MCP 服务器的工具
+#     - "mcp:<server>:*": 允许指定 MCP 服务器的全部工具（本地 MCP 为 name，如 "mcp:filesystem:*"；云端 MCP 为域名推导名，如 "mcp:mcp_example_com:*"）
+#     - "mcp:<server>:<raw_tool>": 仅允许指定 MCP 服务器的单个原始工具（<raw_tool> 为服务器声明的原始工具名）
+#   - 只要调用者拥有 "*" 或任一 "mcp:<server>:*" / "mcp:<server>:<raw_tool>" 权限，入口技能 mcp_tools 即自动暴露
+#
 # 可用技能名称：
 #   - poke_client: 戳一戳用户
 #   - send_message: 发送消息（支持 TeamSpeak 与已开启 writable 的 IM 连接器）
@@ -28,6 +35,7 @@
 #   - web_search: 搜索最新网络信息
 #   - web_fetch: 抓取指定公网 HTTP(S) URL 的正文
 #   - voice_replay: 回放最近语音窗口
+#   - mcp_tools: 外部 MCP 工具目录与按需加载入口（拥有 "*" 或任一 mcp:<server>:* / mcp:<server>:<raw_tool> 权限时自动暴露）
 
 # 6 Server Admin：全部技能，并可对受保护组的成员执行踢出/封禁
 [[rules]]

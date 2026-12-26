@@ -270,6 +270,9 @@ pub async fn run_tool_loop(
             }
 
             let result = executor.execute(call).await;
+            if cancel.is_cancelled() {
+                return Err(ToolLoopError::Cancelled);
+            }
 
             info!(
                 event = "tool_loop.result",
