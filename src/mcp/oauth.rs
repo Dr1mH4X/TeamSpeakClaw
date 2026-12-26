@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -8,9 +9,9 @@ use http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use url::{form_urlencoded, Url};
+use url::{form_urlencoded, Host, Url};
 
-use crate::config::mcp::validate_explicit_mcp_http_url;
+use crate::config::mcp::{is_public_ip, validate_explicit_mcp_http_url};
 use crate::mcp::http_transport::build_mcp_http_client;
 use crate::mcp::redact::SecretRedactor;
 
@@ -71,6 +72,8 @@ struct AuthorizationServerMetadata {
 struct TokenResponse {
     access_token: String,
     #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
     expires_in: Option<u64>,
 }
 
@@ -80,6 +83,7 @@ struct TokenResponse {
 /// - 缓存访问令牌、持久化 401 学到的 `scope` 并提前 30s 刷新；静态凭据永久注册、动态 `access_token` 按 FIFO 注册到共享 `SecretRedactor`。
 pub(crate) struct OAuthTokenProvider {
     mcp_url: Url,
+    require_public_oauth: bool,
     client_id: String,
     client_secret: String,
     basic_auth_encoded: String,
@@ -112,11 +116,13 @@ impl OAuthTokenProvider {
         redactor.add_static_secret(&raw_basic);
         redactor.add_static_secret(&format!("Basic {raw_basic}"));
 
-        let client = build_mcp_http_client(Some(OAUTH_REQUEST_TIMEOUT))
+        let require_public_oauth = mcp_url_requires_public_oauth(&mcp_url);
+        let client = build_mcp_http_client(Some(OAUTH_REQUEST_TIMEOUT), require_public_oauth)
             .context("failed to build MCP OAuth HTTP client")?;
 
         Ok(Self {
             mcp_url,
+            require_public_oauth,
             client_id,
             client_secret,
             basic_auth_encoded,
@@ -135,19 +141,15 @@ impl OAuthTokenProvider {
             }
         }
 
-        if guard.discovered.is_none() {
-            let discovered = self.discover(None).await?;
-            guard.discovered = Some(discovered);
-        }
-        let discovered = guard
-            .discovered
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("OAuth discovery state missing"))?
-            .clone();
+        let discovered = match guard.discovered.clone() {
+            Some(existing) => existing,
+            None => self.discover(None).await?,
+        };
         let scope = guard.learned_scope.clone();
 
         let (token, ttl) = self.fetch_token(&discovered, scope.as_deref()).await?;
         let expires_at = Instant::now() + ttl;
+        guard.discovered = Some(discovered);
         guard.cached_token = Some(CachedAccessToken {
             access_token: token.clone(),
             expires_at,
@@ -157,7 +159,7 @@ impl OAuthTokenProvider {
 
     /// 收到 401 挑战后处理刷新：
     /// - 若并发请求已用不同新令牌刷新成功且无新的 `resource_metadata` / `scope`，直接复用新缓存令牌避免重复撞击 `/token`；
-    /// - 否则清空旧缓存、按需重新发现并持久化新 `scope` 后换取新令牌。
+    /// - 否则在局部变量上完成发现与换票，仅在两步均成功后提交 `discovered`、`learned_scope` 与 `cached_token`，防止失败或取消污染状态。
     pub(crate) async fn force_refresh(
         &self,
         failed_token: Option<&str>,
@@ -194,24 +196,30 @@ impl OAuthTokenProvider {
             }
         }
 
-        guard.cached_token = None;
-        if let Some(scope) = challenge_scope {
-            guard.learned_scope = Some(scope.to_string());
+        if let Some(failed) = failed_token {
+            if guard
+                .cached_token
+                .as_ref()
+                .is_some_and(|cached| cached.access_token == failed)
+            {
+                guard.cached_token = None;
+            }
         }
 
-        if guard.discovered.is_none() || rm_changed {
-            let discovered = self.discover(challenge_rm).await?;
-            guard.discovered = Some(discovered);
-        }
+        let target_scope = challenge_scope
+            .map(str::to_string)
+            .or_else(|| guard.learned_scope.clone());
+        let discovered = match (&guard.discovered, rm_changed) {
+            (Some(existing), false) => existing.clone(),
+            _ => self.discover(challenge_rm).await?,
+        };
 
-        let discovered = guard
-            .discovered
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("OAuth discovery state missing"))?
-            .clone();
-        let scope = guard.learned_scope.clone();
-        let (token, ttl) = self.fetch_token(&discovered, scope.as_deref()).await?;
+        let (token, ttl) = self
+            .fetch_token(&discovered, target_scope.as_deref())
+            .await?;
         let expires_at = Instant::now() + ttl;
+        guard.discovered = Some(discovered);
+        guard.learned_scope = target_scope;
         guard.cached_token = Some(CachedAccessToken {
             access_token: token.clone(),
             expires_at,
@@ -250,8 +258,9 @@ impl OAuthTokenProvider {
 
         let mut as_metadata: Option<AuthorizationServerMetadata> = None;
         for candidate in as_candidates {
-            let validated = validate_discovered_url(&candidate, require_https)
-                .with_context(|| format!("invalid OAuth metadata URL '{candidate}'"))?;
+            let validated =
+                validate_discovered_url(&candidate, require_https, self.require_public_oauth)
+                    .with_context(|| format!("invalid OAuth metadata URL '{candidate}'"))?;
             if let Some(meta) = self
                 .fetch_optional_json_metadata::<AuthorizationServerMetadata>(&validated)
                 .await?
@@ -267,8 +276,12 @@ impl OAuthTokenProvider {
             )
         })?;
 
-        let token_endpoint = validate_discovered_url(&as_metadata.token_endpoint, require_https)
-            .context("discovered OAuth token_endpoint failed security validation")?;
+        let token_endpoint = validate_discovered_url(
+            &as_metadata.token_endpoint,
+            require_https,
+            self.require_public_oauth,
+        )
+        .context("discovered OAuth token_endpoint failed security validation")?;
 
         let auth_method = match as_metadata.token_endpoint_auth_methods_supported.as_deref() {
             Some(methods)
@@ -296,7 +309,7 @@ impl OAuthTokenProvider {
         let mut prm_candidates = Vec::new();
         if let Some(raw_rm) = challenge_resource_metadata {
             prm_candidates.push(
-                validate_discovered_url(raw_rm, require_https)
+                validate_discovered_url(raw_rm, require_https, self.require_public_oauth)
                     .context("401 WWW-Authenticate resource_metadata URL failed validation")?,
             );
         } else {
@@ -305,11 +318,13 @@ impl OAuthTokenProvider {
                 prm_candidates.push(validate_discovered_url(
                     &format!("{origin}/.well-known/oauth-protected-resource{mcp_path}"),
                     require_https,
+                    self.require_public_oauth,
                 )?);
             }
             prm_candidates.push(validate_discovered_url(
                 &format!("{origin}/.well-known/oauth-protected-resource"),
                 require_https,
+                self.require_public_oauth,
             )?);
         }
 
@@ -325,14 +340,18 @@ impl OAuthTokenProvider {
                     .map(str::trim)
                     .find(|s| !s.is_empty())
                 {
-                    return validate_discovered_url(first_server, require_https)
-                        .context("discovered OAuth authorization_servers URL failed validation");
+                    return validate_discovered_url(
+                        first_server,
+                        require_https,
+                        self.require_public_oauth,
+                    )
+                    .context("discovered OAuth authorization_servers URL failed validation");
                 }
                 break;
             }
         }
 
-        validate_discovered_url(&origin, require_https)
+        validate_discovered_url(&origin, require_https, self.require_public_oauth)
     }
 
     async fn fetch_optional_json_metadata<T: DeserializeOwned>(
@@ -382,7 +401,11 @@ impl OAuthTokenProvider {
         scope: Option<&str>,
     ) -> Result<(String, Duration)> {
         let require_https = self.mcp_url.scheme() == "https";
-        validate_discovered_url(discovered.token_endpoint.as_str(), require_https)?;
+        validate_discovered_url(
+            discovered.token_endpoint.as_str(),
+            require_https,
+            self.require_public_oauth,
+        )?;
 
         let form_body = {
             let mut serializer = form_urlencoded::Serializer::new(String::new());
@@ -430,6 +453,13 @@ impl OAuthTokenProvider {
                 self.redactor.redact(&err.to_string())
             )
         })?;
+        if let Some(ref token_type) = parsed.token_type {
+            if !token_type.trim().eq_ignore_ascii_case("bearer") {
+                anyhow::bail!(
+                    "OAuth token response returned unsupported token_type '{token_type}'"
+                );
+            }
+        }
         if parsed.access_token.is_empty()
             || parsed.access_token.chars().any(char::is_whitespace)
             || HeaderValue::from_str(&format!("Bearer {}", parsed.access_token)).is_err()
@@ -456,10 +486,43 @@ fn encode_basic_client_credentials(client_id: &str, client_secret: &str) -> Stri
     STANDARD.encode(format!("{encoded_id}:{encoded_secret}"))
 }
 
-fn validate_discovered_url(raw: &str, require_https: bool) -> Result<Url> {
+fn mcp_url_requires_public_oauth(mcp_url: &Url) -> bool {
+    match mcp_url.host() {
+        Some(Host::Ipv4(ip)) => is_public_ip(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => is_public_ip(IpAddr::V6(ip)),
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower != "localhost" && !lower.ends_with(".localhost")
+        }
+        None => true,
+    }
+}
+
+fn validate_discovered_url(raw: &str, require_https: bool, require_public: bool) -> Result<Url> {
     let url = validate_explicit_mcp_http_url(raw)?;
     if require_https && url.scheme() != "https" {
         anyhow::bail!("OAuth URL must use https when MCP endpoint uses https");
+    }
+    if require_public {
+        match url.host() {
+            Some(Host::Ipv4(ip)) if !is_public_ip(IpAddr::V4(ip)) => {
+                anyhow::bail!(
+                    "OAuth URL cannot target private or loopback IP '{ip}' for a public MCP server"
+                );
+            }
+            Some(Host::Ipv6(ip)) if !is_public_ip(IpAddr::V6(ip)) => {
+                anyhow::bail!(
+                    "OAuth URL cannot target private or loopback IP '{ip}' for a public MCP server"
+                );
+            }
+            Some(Host::Domain(domain)) => {
+                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                if lower == "localhost" || lower.ends_with(".localhost") {
+                    anyhow::bail!("OAuth URL cannot target localhost for a public MCP server");
+                }
+            }
+            _ => {}
+        }
     }
     Ok(url)
 }

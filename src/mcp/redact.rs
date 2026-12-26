@@ -23,15 +23,17 @@ const MAX_RUNTIME_SECRETS: usize = 64;
 #[derive(Debug, Default)]
 struct RedactorState {
     static_needles: BTreeSet<String>,
-    runtime_fifo: VecDeque<String>,
+    runtime_fifo: VecDeque<BTreeSet<String>>,
     sorted_needles: Vec<String>,
 }
 
 impl RedactorState {
     fn rebuild_sorted(&mut self) {
         let mut unique = self.static_needles.clone();
-        for item in &self.runtime_fifo {
-            unique.insert(item.clone());
+        for group in &self.runtime_fifo {
+            for item in group {
+                unique.insert(item.clone());
+            }
         }
         let mut needles: Vec<String> = unique.into_iter().collect();
         needles.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
@@ -104,20 +106,22 @@ impl SecretRedactor {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let mut changed = false;
         for variant in variants {
-            if let Some(pos) = guard.runtime_fifo.iter().position(|item| item == &variant) {
-                guard.runtime_fifo.remove(pos);
-                changed = true;
+            for group in &mut guard.runtime_fifo {
+                if group.remove(&variant) {
+                    changed = true;
+                }
             }
             if guard.static_needles.insert(variant) {
                 changed = true;
             }
         }
+        guard.runtime_fifo.retain(|group| !group.is_empty());
         if changed {
             guard.rebuild_sorted();
         }
     }
 
-    /// 动态注册运行期凭据（如 OAuth `access_token`），所有共享克隆即时生效；超出上限时按 FIFO 淘汰旧动态令牌。
+    /// 动态注册运行期凭据（如 OAuth `access_token`），所有共享克隆即时生效；按完整令牌原子入队与 FIFO 淘汰。
     pub(crate) fn add_runtime_secret(&self, secret: &str) {
         let mut variants = BTreeSet::new();
         collect_secret_variants(&mut variants, secret);
@@ -130,23 +134,22 @@ impl SecretRedactor {
         }
 
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let mut changed = false;
-        for variant in variants {
-            if guard.static_needles.contains(&variant) {
-                continue;
-            }
-            if let Some(pos) = guard.runtime_fifo.iter().position(|item| item == &variant) {
-                guard.runtime_fifo.remove(pos);
-            }
-            guard.runtime_fifo.push_back(variant);
-            while guard.runtime_fifo.len() > MAX_RUNTIME_SECRETS {
-                guard.runtime_fifo.pop_front();
-            }
-            changed = true;
+        variants.retain(|variant| !guard.static_needles.contains(variant));
+        if variants.is_empty() {
+            return;
         }
-        if changed {
-            guard.rebuild_sorted();
+        if let Some(pos) = guard
+            .runtime_fifo
+            .iter()
+            .position(|group| group == &variants)
+        {
+            guard.runtime_fifo.remove(pos);
         }
+        guard.runtime_fifo.push_back(variants);
+        while guard.runtime_fifo.len() > MAX_RUNTIME_SECRETS {
+            guard.runtime_fifo.pop_front();
+        }
+        guard.rebuild_sorted();
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {

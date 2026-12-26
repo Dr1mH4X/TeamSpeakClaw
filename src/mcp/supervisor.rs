@@ -952,8 +952,9 @@ async fn connect_and_sync(
         ResolvedServerTransport::StreamableHttp { url, oauth } => {
             let http_client = McpHttpClient::new(oauth.clone(), slot.redactor.clone())
                 .map_err(|err| slot.redactor.redact(&err.to_string()))?;
-            let transport_cfg =
+            let mut transport_cfg =
                 StreamableHttpClientTransportConfig::with_uri(url.as_str().to_string());
+            transport_cfg.retry_config = http_client.sse_retry_policy();
             let transport = StreamableHttpClientTransport::with_client(http_client, transport_cfg);
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());

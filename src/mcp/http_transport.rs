@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,13 +14,14 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rmcp::model::{
     ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, ServerJsonRpcMessage,
 };
+use rmcp::transport::common::client_side_sse::{ExponentialBackoff, SseRetryPolicy};
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, HttpStatusError, InsufficientScopeError, SseError, StreamableHttpClient,
     StreamableHttpError, StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
 use sse_stream::{Sse, SseStream};
 
-use crate::config::mcp::{is_allowed_mcp_ip, validate_explicit_mcp_http_url};
+use crate::config::mcp::{is_allowed_mcp_ip, is_public_ip, validate_explicit_mcp_http_url};
 use crate::mcp::oauth::{parse_www_authenticate_headers, OAuthTokenProvider};
 use crate::mcp::redact::SecretRedactor;
 
@@ -30,6 +32,8 @@ const JSON_MIME_TYPE: &str = "application/json";
 
 const DNS_TIMEOUT_SECS: u64 = 5;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
+const SSE_MAX_RECONNECT_ATTEMPTS: usize = 5;
+const SSE_MAX_RECONNECT_DELAY_SECS: u64 = 30;
 const MAX_RETRY_AFTER_BYTES: usize = 128;
 const JSON_RPC_BODY_PREVIEW_LEN: usize = 256;
 const ERROR_REDACTION_READ_HEADROOM: usize = 4096;
@@ -37,7 +41,12 @@ const BODY_READ_FAILURE: &str = "<failed to read response body>";
 
 /// Reserved headers rejected when passed through `rmcp`'s `custom_headers` argument
 /// (`MCP-Protocol-Version` is allowed because rmcp's worker injects it post-init).
-const WORKER_RESERVED_HEADERS: &[&str] = &["accept", HEADER_SESSION_ID, HEADER_LAST_EVENT_ID];
+const WORKER_RESERVED_HEADERS: &[&str] = &[
+    "accept",
+    "authorization",
+    HEADER_SESSION_ID,
+    HEADER_LAST_EVENT_ID,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum McpHttpError {
@@ -56,12 +65,17 @@ enum BoundedSseStreamError {
 }
 
 /// DNS resolver that resolves hostnames with a bounded timeout and rejects any
-/// hostname resolving to an address disallowed by `is_allowed_mcp_ip` (fail-closed).
-pub(crate) struct McpDnsResolver;
+/// hostname resolving to an address disallowed by MCP network policy (or non-public
+/// addresses when `public_only` is enabled, e.g. OAuth discovery for a public MCP server).
+#[derive(Debug, Default)]
+pub(crate) struct McpDnsResolver {
+    public_only: bool,
+}
 
 impl Resolve for McpDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let public_only = self.public_only;
         Box::pin(async move {
             let resolved = tokio::time::timeout(
                 Duration::from_secs(DNS_TIMEOUT_SECS),
@@ -83,7 +97,12 @@ impl Resolve for McpDnsResolver {
 
             let mut addresses: Vec<SocketAddr> = Vec::new();
             for address in resolved {
-                if !is_allowed_mcp_ip(address.ip()) {
+                let allowed = if public_only {
+                    is_public_ip(address.ip())
+                } else {
+                    is_allowed_mcp_ip(address.ip())
+                };
+                if !allowed {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!(
@@ -113,18 +132,36 @@ impl Resolve for McpDnsResolver {
 }
 
 /// 构建 MCP 出站 `reqwest::Client`（供 Streamable HTTP 与 OAuth 2.0 发现/换票共用）。
-pub(crate) fn build_mcp_http_client(request_timeout: Option<Duration>) -> Result<reqwest::Client> {
+pub(crate) fn build_mcp_http_client(
+    request_timeout: Option<Duration>,
+    public_only: bool,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .dns_resolver(Arc::new(McpDnsResolver))
+        .dns_resolver(Arc::new(McpDnsResolver { public_only }))
         .user_agent(format!("TeamSpeakClaw/{}", env!("CARGO_PKG_VERSION")));
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
     }
     builder.build().context("failed to build MCP HTTP client")
+}
+
+#[derive(Debug)]
+struct McpSseRetryPolicy {
+    sse_event_too_large: Arc<AtomicBool>,
+    backoff: ExponentialBackoff,
+}
+
+impl SseRetryPolicy for McpSseRetryPolicy {
+    fn retry(&self, current_times: usize) -> Option<Duration> {
+        if self.sse_event_too_large.load(Ordering::Acquire) {
+            return None;
+        }
+        self.backoff.retry(current_times)
+    }
 }
 
 /// Custom `rmcp::transport::streamable_http_client::StreamableHttpClient` built on
@@ -136,6 +173,7 @@ pub(crate) struct McpHttpClient {
     client: reqwest::Client,
     oauth: Option<Arc<OAuthTokenProvider>>,
     redactor: SecretRedactor,
+    sse_event_too_large: Arc<AtomicBool>,
 }
 
 impl McpHttpClient {
@@ -143,11 +181,22 @@ impl McpHttpClient {
         oauth: Option<Arc<OAuthTokenProvider>>,
         redactor: SecretRedactor,
     ) -> Result<Self> {
-        let client = build_mcp_http_client(None)?;
+        let client = build_mcp_http_client(None, false)?;
         Ok(Self {
             client,
             oauth,
             redactor,
+            sse_event_too_large: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub(crate) fn sse_retry_policy(&self) -> Arc<dyn SseRetryPolicy> {
+        let mut backoff = ExponentialBackoff::default();
+        backoff.max_times = Some(SSE_MAX_RECONNECT_ATTEMPTS);
+        backoff.max_delay = Some(Duration::from_secs(SSE_MAX_RECONNECT_DELAY_SECS));
+        Arc::new(McpSseRetryPolicy {
+            sse_event_too_large: self.sse_event_too_large.clone(),
+            backoff,
         })
     }
 
@@ -195,11 +244,7 @@ impl McpHttpClient {
         let Some(ref oauth) = self.oauth else {
             return Ok(None);
         };
-        let raw_headers: Vec<&str> = headers
-            .get_all(WWW_AUTHENTICATE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect();
+        let raw_headers = collect_www_authenticate_headers(headers)?;
         let challenge =
             (!raw_headers.is_empty()).then(|| parse_www_authenticate_headers(raw_headers));
         let fresh_token = oauth
@@ -215,13 +260,13 @@ impl McpHttpClient {
         auth_token: Option<&str>,
         custom_headers: &HashMap<HeaderName, HeaderValue>,
     ) -> Result<reqwest::RequestBuilder, StreamableHttpError<McpHttpError>> {
-        if let Some(auth_header) = auth_token {
-            builder = builder.bearer_auth(auth_header);
-        }
         for (name, value) in custom_headers {
             validate_worker_custom_header(name)
                 .map_err(StreamableHttpError::ReservedHeaderConflict)?;
             builder = builder.header(name, value);
+        }
+        if let Some(auth_header) = auth_token {
+            builder = builder.bearer_auth(auth_header);
         }
         Ok(builder)
     }
@@ -356,6 +401,11 @@ impl StreamableHttpClient for McpHttpClient {
         if status == StatusCode::NOT_FOUND && session_was_attached {
             return Err(StreamableHttpError::SessionExpired);
         }
+        if status.is_redirection() {
+            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!("HTTP {status}"),
+            )));
+        }
         if let Some(auth_err) = check_auth_challenge(status, response.headers(), &self.redactor)? {
             return Err(auth_err);
         }
@@ -374,7 +424,8 @@ impl StreamableHttpClient for McpHttpClient {
                     && !media_type_is(ct.as_bytes(), JSON_MIME_TYPE)
                 {
                     return Err(StreamableHttpError::UnexpectedContentType(Some(
-                        String::from_utf8_lossy(ct.as_bytes()).to_string(),
+                        self.redactor
+                            .redact(&String::from_utf8_lossy(ct.as_bytes())),
                     )));
                 }
             }
@@ -385,6 +436,7 @@ impl StreamableHttpClient for McpHttpClient {
             response,
             max_sse_event_size,
             self.redactor.clone(),
+            self.sse_event_too_large.clone(),
         ))
     }
 
@@ -529,6 +581,11 @@ impl StreamableHttpClient for McpHttpClient {
         if status == StatusCode::NOT_FOUND && session_was_attached {
             return Err(StreamableHttpError::SessionExpired);
         }
+        if status.is_redirection() {
+            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!("HTTP {status}"),
+            )));
+        }
 
         let content_type = response
             .headers()
@@ -635,8 +692,12 @@ impl StreamableHttpClient for McpHttpClient {
 
         match content_type.as_deref() {
             Some(ct) if media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE) => {
-                let event_stream =
-                    bounded_sse_stream(response, limits.max_sse_event_size, self.redactor.clone());
+                let event_stream = bounded_sse_stream(
+                    response,
+                    limits.max_sse_event_size,
+                    self.redactor.clone(),
+                    self.sse_event_too_large.clone(),
+                );
                 Ok(StreamableHttpPostResponse::Sse(
                     event_stream,
                     response_session_id,
@@ -668,7 +729,9 @@ impl StreamableHttpClient for McpHttpClient {
                 }
             }
             _ if awaits_no_response => Ok(StreamableHttpPostResponse::Accepted),
-            _ => Err(StreamableHttpError::UnexpectedContentType(content_type)),
+            _ => Err(StreamableHttpError::UnexpectedContentType(
+                content_type.map(|ct| self.redactor.redact(&ct)),
+            )),
         }
     }
 }
@@ -919,29 +982,35 @@ fn bounded_sse_stream(
     response: reqwest::Response,
     max_event_size: usize,
     redactor: SecretRedactor,
+    sse_event_too_large: Arc<AtomicBool>,
 ) -> BoxStream<'static, Result<Sse, SseError>> {
     let chunk_stream = stream::unfold(
         (
             response,
             SseEventSizeLimiter::new(max_event_size),
             redactor,
+            sse_event_too_large,
             false,
         ),
-        |(mut resp, mut limiter, redactor, failed)| async move {
+        |(mut resp, mut limiter, redactor, sse_event_too_large, failed)| async move {
             if failed {
                 return None;
             }
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
                     if limiter.observe(&chunk).is_err() {
+                        sse_event_too_large.store(true, Ordering::Release);
                         Some((
                             Err(BoundedSseStreamError::EventTooLarge {
                                 max_size: limiter.max_size,
                             }),
-                            (resp, limiter, redactor, true),
+                            (resp, limiter, redactor, sse_event_too_large, true),
                         ))
                     } else {
-                        Some((Ok(chunk), (resp, limiter, redactor, false)))
+                        Some((
+                            Ok(chunk),
+                            (resp, limiter, redactor, sse_event_too_large, false),
+                        ))
                     }
                 }
                 Ok(None) => None,
@@ -949,7 +1018,7 @@ fn bounded_sse_stream(
                     let msg = redactor.redact(&err.to_string());
                     Some((
                         Err(BoundedSseStreamError::Source(msg)),
-                        (resp, limiter, redactor, true),
+                        (resp, limiter, redactor, sse_event_too_large, true),
                     ))
                 }
             }

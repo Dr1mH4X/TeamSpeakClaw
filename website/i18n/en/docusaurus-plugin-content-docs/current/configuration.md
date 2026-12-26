@@ -126,6 +126,7 @@ client_secret = ""
 
 **Security and Authentication Notes**:
 
+- Each entry must specify either `command` (local) or `url` (cloud), never both, and all resolved server names must be globally unique
 - When `client_id` and `client_secret` are set on a cloud MCP entry, headless OAuth 2.0 `client_credentials` runs automatically (RFC 9728 Protected Resource Metadata -> RFC 8414 / OIDC Authorization Server discovery), caching Bearer tokens and refreshing automatically on expiry or HTTP 401; `client_secret`, dynamic `access_token`, and sensitive local command environment variables are redacted from logs and errors
 - Cloud MCP allows public, loopback (`127.0.0.0/8`, `::1`), and private network addresses (RFC1918, IPv6 ULA) with fail-closed per-request DNS pinning and disabled redirects, while blocking unspecified (`0.0.0.0`, `::`), multicast, broadcast, and link-local addresses (including cloud metadata `169.254.169.254` and `fe80::/10`)
 - External MCP tool outputs are wrapped as untrusted external data within the unified character cap, with image, audio, and embedded resource blocks replaced by short placeholders instead of base64 payloads
