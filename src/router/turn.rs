@@ -953,6 +953,7 @@ mod tests {
                     caller_name: "test".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
+                    caller_im_role: None,
                     reply_target_mode: 2,
                     im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
@@ -1278,6 +1279,7 @@ mod tests {
                     caller_name: "test".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
+                    caller_im_role: None,
                     reply_target_mode: 2,
                     im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
@@ -1450,6 +1452,7 @@ mod tests {
                     caller_name: "tester".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
+                    caller_im_role: None,
                     reply_target_mode: 2,
                     im_origin: None,
                     gate: Arc::new(crate::permission::PermissionGate::new(
@@ -1658,6 +1661,7 @@ mod tests {
                 caller_name: "tester".to_string(),
                 caller_groups: Vec::new(),
                 caller_channel_group_id: 0,
+                caller_im_role: None,
                 reply_target_mode: 2,
                 im_origin: None,
                 gate: Arc::new(crate::permission::PermissionGate::new(
@@ -1697,6 +1701,7 @@ mod tests {
                 caller_name: "tester".to_string(),
                 caller_groups: Vec::new(),
                 caller_channel_group_id: 0,
+                caller_im_role: None,
                 reply_target_mode: 2,
                 im_origin: None,
                 gate: Arc::new(crate::permission::PermissionGate::new(

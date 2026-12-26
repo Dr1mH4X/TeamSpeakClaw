@@ -40,6 +40,7 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
 
     info!("Starting TeamSpeakClaw v{}", env!("CARGO_PKG_VERSION"));
     cfg.log_voice_input_conflicts();
+    acl_config.log_startup_summary();
 
     let config = Arc::new(cfg);
     let gate = Arc::new(PermissionGate::new(acl_config));

@@ -27,7 +27,7 @@ use crate::config::{reply_target_mode, AppConfig};
 use crate::llm::tool_loop::AsyncTokenCallback;
 use crate::llm::{LlmEngine, SessionSource, StreamCallbacks};
 use crate::memory::{MemoryStore, PlatformKey};
-use crate::permission::PermissionGate;
+use crate::permission::{CallerIdentity, PermissionGate};
 use crate::router::voice_feedback::{
     release_when_played, FeedbackGroup, FeedbackPlayer, ToolFeedback,
 };
@@ -1197,8 +1197,11 @@ impl VoiceRouter {
     ) -> Result<()> {
         if !crate::tools::voice_replay::direct_command_allowed(
             &self.gate,
-            &ctx.groups,
-            ctx.channel_group_id,
+            CallerIdentity::TeamSpeak {
+                uid: &ctx.caller_uid,
+                server_groups: &ctx.groups,
+                channel_group_id: ctx.channel_group_id,
+            },
         ) {
             self.send_reply(channel, ctx, "voice_replay denied by ACL")
                 .await?;
@@ -1996,9 +1999,11 @@ impl VoiceRouter {
             local_now.as_deref(),
             hot_memory.as_deref(),
         );
-        let allowed_tools = self
-            .gate
-            .get_allowed_tools(&ctx.groups, ctx.channel_group_id);
+        let allowed_tools = self.gate.get_allowed_tools(CallerIdentity::TeamSpeak {
+            uid: &ctx.caller_uid,
+            server_groups: &ctx.groups,
+            channel_group_id: ctx.channel_group_id,
+        });
         (user_ctx, allowed_tools)
     }
 

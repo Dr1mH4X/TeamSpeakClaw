@@ -178,9 +178,7 @@ impl Tool for ScheduleTool {
         reject_unknown_keys(obj, ALLOWED_ARGS)?;
 
         let action = required_non_empty_str(obj, "action")?;
-        let allowed = ctx
-            .gate
-            .get_allowed_tools(&ctx.caller_groups, ctx.caller_channel_group_id);
+        let allowed = ctx.gate.get_allowed_tools(ctx.caller_identity());
 
         match action {
             "add" => {
@@ -228,9 +226,7 @@ impl Tool for ScheduleTool {
             }
             "list" => {
                 let caller_key = caller_platform_key(ctx).map(|key| key.canonical_key());
-                let is_admin = ctx
-                    .gate
-                    .has_admin_override(&ctx.caller_groups, ctx.caller_channel_group_id);
+                let is_admin = ctx.gate.has_admin_override(ctx.caller_identity());
                 let schedules = store
                     .list_tasks_for(caller_key.as_deref(), is_admin, false)
                     .await;
@@ -244,9 +240,7 @@ impl Tool for ScheduleTool {
             }
             "cancel" => {
                 let id = required_non_empty_str(obj, "id")?;
-                let is_admin = ctx
-                    .gate
-                    .has_admin_override(&ctx.caller_groups, ctx.caller_channel_group_id);
+                let is_admin = ctx.gate.has_admin_override(ctx.caller_identity());
                 let caller_key = if is_admin {
                     caller_platform_key(ctx)
                         .map(|key| key.canonical_key())
@@ -459,9 +453,9 @@ fn optional_bool(obj: &Map<String, Value>, name: &str) -> Result<Option<bool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::acl::{AclRule, AclSettings};
+    use crate::config::acl::{AclRoleConfig, GroupMatcher};
     use crate::config::{AclConfig, AppConfig, ChatKind, ConnectorPlatform};
-    use crate::permission::PermissionGate;
+    use crate::permission::{PermissionGate, TsGroupCatalog, TsGroupEntry};
     use crate::tools::ImCallerOrigin;
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -500,15 +494,31 @@ mod tests {
     }
 
     fn gate_for(tools: &[&str], admin: bool) -> Arc<PermissionGate> {
-        Arc::new(PermissionGate::new(AclConfig {
-            rules: vec![AclRule {
-                server_group_ids: vec![7],
-                channel_group_ids: vec![],
-                allowed_tools: tools.iter().map(|s| (*s).to_string()).collect(),
-                can_target_admins: admin,
+        let mut cfg = AclConfig::default();
+        if admin {
+            cfg.admin.server_groups = vec![GroupMatcher::Id(7)];
+        } else {
+            cfg.admin.server_groups.clear();
+            cfg.roles.push(AclRoleConfig {
+                name: "tester".to_string(),
+                server_groups: vec![GroupMatcher::Id(7)],
+                channel_groups: Vec::new(),
+                uids: Vec::new(),
+                allow_tools: tools.iter().map(|s| (*s).to_string()).collect(),
+                can_target_admins: false,
+            });
+        }
+        let gate = PermissionGate::new(cfg);
+        gate.sync_ts_groups(TsGroupCatalog {
+            server_groups: vec![TsGroupEntry {
+                id: 7,
+                name: "Normal".to_string(),
+                group_type: tsclient_rs::GroupType::Regular as i32,
             }],
-            acl: AclSettings::default(),
-        }))
+            channel_groups: Vec::new(),
+            default_channel_admin_group_id: None,
+        });
+        Arc::new(gate)
     }
 
     fn ts_ctx(
@@ -533,6 +543,7 @@ mod tests {
             caller_name: "Alice".to_string(),
             caller_groups: vec![7],
             caller_channel_group_id: 0,
+            caller_im_role: None,
             reply_target_mode,
             im_origin: None,
             gate: gate_for(tools, admin),
@@ -560,8 +571,9 @@ mod tests {
             caller_id: 0,
             caller_uid: String::new(),
             caller_name: "AliceTG".to_string(),
-            caller_groups: vec![7],
+            caller_groups: vec![],
             caller_channel_group_id: 0,
+            caller_im_role: Some("tester".to_string()),
             reply_target_mode: 0,
             im_origin: Some(ImCallerOrigin {
                 connector_id: connector_id.to_string(),

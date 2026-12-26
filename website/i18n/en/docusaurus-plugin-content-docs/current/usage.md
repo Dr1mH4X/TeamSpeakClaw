@@ -6,7 +6,7 @@ sidebar_position: 4
 
 ## Starting the Bot
 
-After configuring `settings.toml` and `acl.toml`, run the program directly:
+After configuring `settings.toml` (and optionally `acl.toml`), run the program directly:
 
 ```bash
 ./teamspeakclaw
@@ -47,7 +47,7 @@ You can interact with the bot in the following ways:
 4.  **Voice Replay** (Enabled by default; set `enabled = false` in config to turn it off, **restart** after changes):
 
     **Prerequisites**
-    - Grant voice replay for the needed groups in `acl.toml`.
+    - Grant `voice_replay` to the needed groups or roles in `acl.toml` (`[admin]` has it automatically; other users are denied by default).
     - Replay **after humans have spoken** in the channel; an empty recording window has nothing useful to play.
 
     | Direct command | Meaning |
@@ -163,7 +163,7 @@ Controls [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot) via HTTP AP
 ### Communication
 
 - **Poke Client**: "Poke UserA"
-- **Send Message**: "Send a private message to UserA saying hello"
+- **Send Message**: "Send a private message to UserA saying hello" (non-admins are limited to current-session replies; proactive cross-session or cross-platform sending requires `[admin]`)
 
 ### Information Query
 
@@ -172,19 +172,19 @@ Controls [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot) via HTTP AP
 
 ### Persistent Memory
 
-Available after enabling `[memory]` in `settings.toml` and granting `memory` in `acl.toml`:
+Available to everyone by default after enabling `[memory]` in `settings.toml` (unless restricted via `[default].deny_tools`):
 
 - **Save preferences or facts**: "Remember that I raid every Friday at 9 PM", "Save channel note: check mic before gaming"
 - **Search history**: "Search notes from the last server migration"
-- **Bind cross-platform identities** (requires `memory:bind` or `*`): "Link my TeamSpeak account and Telegram account as the same person"
+- **Bind cross-platform identities** (requires `memory:bind` or `[admin]`): "Link my TeamSpeak account and Telegram account as the same person"
 
 ### Scheduled Reminders
 
-Available after enabling `[schedule]` in `settings.toml` and granting `schedule` in `acl.toml`:
+Available to everyone by default after enabling `[schedule]` in `settings.toml` (unless restricted via `[default].deny_tools`):
 
 - **One-shot or recurring reminders**: "Remind everyone about the meeting in 10 minutes", "Remind the channel about the raid every day at 9 PM"
 - **List and cancel**: "List active reminders", "Cancel that reminder"
-- **Voice TTS reminders** (TeamSpeak channel reminders only; requires `[headless.tts]` enabled and `schedule:tts` or `*`): "Announce by voice to drink water in 30 minutes"
+- **Voice TTS reminders** (TeamSpeak channel reminders only; requires `[headless.tts]` enabled and `schedule:tts` or `[admin]`): "Announce by voice to drink water in 30 minutes"
 
 ## FAQ
 
@@ -194,7 +194,7 @@ Available after enabling `[schedule]` in `settings.toml` and granting `schedule`
     - Verify that your LLM API Key is correct and has sufficient balance.
 
 - **Message: "Permission Denied"?**
-    - Check the configuration in `acl.toml` to ensure your User Group ID is included in an allowed rule.
+    - Check `config/acl.toml` (or built-in defaults) to ensure the tool is not listed in `[default].deny_tools` and that your TeamSpeak group name/ID or UID matches `[admin]` or a `[[roles]]` entry (for external IM, check `trusted_users` and `trusted_role`). If logs report duplicate or unmatched group names, switch to the numeric group ID listed in the log.
 
 - **Music features aren't working?**
 -   ts3audiobot mode: Ensure TS3AudioBot is online and its nickname contains the `musicbot_name` value from `settings.toml` (default `TS3AudioBot`).

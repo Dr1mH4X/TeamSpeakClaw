@@ -16,7 +16,7 @@ use crate::config::{AppConfig, ImConnectorConfig};
 use crate::llm::context::SessionSource;
 use crate::llm::LlmEngine;
 use crate::memory::{MemoryStore, PlatformKey};
-use crate::permission::PermissionGate;
+use crate::permission::{CallerIdentity, PermissionGate};
 use crate::router::{
     strip_trigger_prefix, TurnError, TurnInput, TurnPermit, TurnRequest, TurnSession, TurnSink,
 };
@@ -193,7 +193,9 @@ impl ImRouter {
         stripped: String,
         session: TurnSession,
     ) {
-        let caller_groups = connector_cfg.resolve_acl_groups(&event.sender_id);
+        let caller_role = connector_cfg
+            .resolve_role(&event.sender_id)
+            .map(str::to_string);
         let online = match self.ts_adapter {
             Some(ref adapter) => adapter.list_clients_json(0).await.0,
             None => String::new(),
@@ -219,10 +221,12 @@ impl ImRouter {
             local_now.as_deref(),
             hot_memory.as_deref(),
         );
-        let allowed_tools = self.gate.get_allowed_tools(&caller_groups, 0);
+        let allowed_tools = self.gate.get_allowed_tools(CallerIdentity::Im {
+            role: caller_role.as_deref(),
+        });
         debug!(
             connector_id = %event.connector_id,
-            caller_groups = ?caller_groups,
+            caller_role = ?caller_role,
             allowed_tools = ?allowed_tools,
             "IM caller ACL resolved"
         );
@@ -251,7 +255,7 @@ impl ImRouter {
                             connectors: self.connectors.clone(),
                             origin: origin.clone(),
                             caller_name: event.sender_name.clone(),
-                            caller_groups: caller_groups.clone(),
+                            caller_role: caller_role.clone(),
                             ts_adapter: self.ts_adapter.clone(),
                         },
                         self.gate.clone(),

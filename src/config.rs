@@ -24,19 +24,11 @@ pub use voice_replay::VoiceReplayConfig;
 pub use web_search::WebSearchConfig;
 
 use anyhow::{Context, Result};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::config::music_backend::VALID_BACKENDS;
 use tracing::warn;
-
-/// 读取并解析 TOML 配置文件；`hint` 为文件缺失/不可读时的提示文案。
-pub(crate) fn load_toml<T: DeserializeOwned>(path: &Path, hint: &str) -> Result<T> {
-    let content = std::fs::read_to_string(path).context(hint.to_string())?;
-    let config: T = toml::from_str(&content)?;
-    Ok(config)
-}
 
 /// bot.default_reply_mode 字符串 → TS target_mode 数字（private=1/channel=2/server=3）
 pub(crate) fn reply_target_mode(mode: &str) -> i32 {
@@ -88,10 +80,10 @@ pub struct AppConfig {
 impl AppConfig {
     pub fn load_all() -> Result<(Self, AclConfig)> {
         let dir = config_dir();
-        Ok((
-            Self::load(dir.join("settings.toml"))?,
-            AclConfig::load(dir.join("acl.toml"))?,
-        ))
+        let app = Self::load(dir.join("settings.toml"))?;
+        let acl = AclConfig::load_optional(dir.join("acl.toml"))?;
+        app.validate_with_acl(&acl)?;
+        Ok((app, acl))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -163,17 +155,30 @@ impl AppConfig {
         )
     }
 
-    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
-        let config: AppConfig = load_toml(
-            path,
-            &format!(
-                "Config file not found: {}. Please copy examples/config/settings.toml to config/",
-                path.display()
-            ),
-        )?;
+    pub fn validate_with_acl(&self, acl: &AclConfig) -> Result<()> {
+        im::validate_connector_roles(&self.im_connectors, acl)?;
+        Ok(())
+    }
+
+    pub fn parse_str(content: &str) -> Result<Self> {
+        let raw: toml::Value =
+            toml::from_str(content).context("Invalid TOML syntax in settings.toml")?;
+        im::reject_legacy_im_connector_keys(&raw)?;
+        let config: AppConfig = toml::from_str(content)?;
         config.validate()?;
         Ok(config)
+    }
+
+    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "Config file not found: {}. Please copy examples/config/settings.toml to config/",
+                path.display()
+            )
+        })?;
+        Self::parse_str(&content)
+            .with_context(|| format!("Invalid config file: {}", path.display()))
     }
 
     /// 判断客户端名称是否命中音乐 bot（忽略大小写子串匹配；未配置或名称为空时恒 false）
@@ -447,16 +452,26 @@ window_secs = 15
         );
 
         let raw_acl = include_str!("../examples/config/acl.toml");
+        let parsed_acl = AclConfig::parse_str(raw_acl)
+            .expect("examples/config/acl.toml must parse and validate");
+        parsed_settings
+            .validate_with_acl(&parsed_acl)
+            .expect("examples/config/settings.toml must validate against examples/config/acl.toml");
+
         let example_acl_val: toml::Value =
             toml::from_str(raw_acl).expect("examples/config/acl.toml must parse");
         let acl_schema = AclConfig {
-            rules: vec![acl::AclRule {
-                server_group_ids: vec![6],
-                channel_group_ids: vec![],
-                allowed_tools: vec!["*".to_string()],
-                can_target_admins: true,
+            default: acl::DefaultAclConfig::default(),
+            admin: acl::AdminAclConfig::default(),
+            roles: vec![acl::AclRoleConfig {
+                name: "channel_admin".to_string(),
+                server_groups: Vec::new(),
+                channel_groups: vec![acl::GroupMatcher::DefaultChannelAdmin],
+                uids: Vec::new(),
+                allow_tools: vec!["kick_client".to_string()],
+                can_target_admins: false,
             }],
-            acl: acl::AclSettings::default(),
+            default_fallback: false,
         };
         let acl_schema_val =
             toml::Value::try_from(acl_schema).expect("AclConfig must serialize to TOML");

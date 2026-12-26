@@ -23,7 +23,7 @@ use crate::mcp::{McpCallError, McpManager};
 use crate::memory::MemoryStore;
 use crate::permission::{
     has_any_mcp_permission, is_mcp_tool_allowed, is_memory_allowed, is_schedule_allowed,
-    PermissionGate,
+    CallerIdentity, PermissionGate,
 };
 use crate::schedule::ScheduleStore;
 use anyhow::Result;
@@ -54,9 +54,7 @@ pub(crate) fn is_tool_allowed(name: &str, allowed_tools: &[String]) -> bool {
         "mcp_tools" => has_any_mcp_permission(allowed_tools),
         "memory" => is_memory_allowed(allowed_tools),
         "schedule" => is_schedule_allowed(allowed_tools),
-        _ => allowed_tools
-            .iter()
-            .any(|allowed| allowed == "*" || allowed == name),
+        _ => allowed_tools.iter().any(|allowed| allowed == name),
     }
 }
 
@@ -128,6 +126,7 @@ pub struct UnifiedExecutionContext {
     pub caller_name: String,
     pub caller_groups: Vec<u32>,
     pub caller_channel_group_id: u32,
+    pub caller_im_role: Option<String>,
     pub reply_target_mode: u8,
     pub im_origin: Option<ImCallerOrigin>,
     pub gate: Arc<PermissionGate>,
@@ -151,7 +150,7 @@ pub struct ImCaller {
     pub connectors: Arc<ConnectorRegistry>,
     pub origin: ImCallerOrigin,
     pub caller_name: String,
-    pub caller_groups: Vec<u32>,
+    pub caller_role: Option<String>,
     pub ts_adapter: Option<Arc<TsAdapter>>,
 }
 
@@ -166,6 +165,7 @@ impl UnifiedExecutionContext {
             caller_name: caller.caller_name,
             caller_groups: caller.caller_groups,
             caller_channel_group_id: caller.caller_channel_group_id,
+            caller_im_role: None,
             reply_target_mode: caller.reply_target_mode,
             im_origin: None,
             gate,
@@ -181,12 +181,27 @@ impl UnifiedExecutionContext {
             caller_id: 0,
             caller_uid: String::new(),
             caller_name: caller.caller_name,
-            caller_groups: caller.caller_groups,
+            caller_groups: Vec::new(),
             caller_channel_group_id: 0,
+            caller_im_role: caller.caller_role,
             reply_target_mode: 0,
             im_origin: Some(caller.origin),
             gate,
             config,
+        }
+    }
+
+    /// 构造供 `PermissionGate` 评估使用的统一调用者身份。
+    pub fn caller_identity(&self) -> CallerIdentity<'_> {
+        match self.platform {
+            Platform::TeamSpeak => CallerIdentity::TeamSpeak {
+                uid: &self.caller_uid,
+                server_groups: &self.caller_groups,
+                channel_group_id: self.caller_channel_group_id,
+            },
+            Platform::Im(_) => CallerIdentity::Im {
+                role: self.caller_im_role.as_deref(),
+            },
         }
     }
 }
@@ -902,6 +917,16 @@ mod tests {
         }
     }
 
+    fn all_tools_with_mcp() -> Vec<String> {
+        let mut tools: Vec<String> = crate::permission::DEFAULT_REGULAR_TOOLS
+            .iter()
+            .chain(crate::permission::DEFAULT_RESTRICTED_TOOLS.iter())
+            .map(|s| (*s).to_string())
+            .collect();
+        tools.push("mcp:*".to_string());
+        tools
+    }
+
     fn unified_context(platform: Platform) -> UnifiedExecutionContext {
         UnifiedExecutionContext {
             platform,
@@ -912,6 +937,7 @@ mod tests {
             caller_name: "test".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            caller_im_role: None,
             reply_target_mode: 2,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
@@ -931,12 +957,15 @@ mod tests {
         registry.register(Box::new(TestTool("zeta")));
         registry.register(Box::new(TestTool("alpha")));
 
-        let schemas = registry.to_tool_schemas(&["*".to_string()]);
+        let schemas = registry.to_tool_schemas(&["zeta".to_string(), "alpha".to_string()]);
         let names: Vec<_> = schemas
             .iter()
             .map(|schema| schema["function"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["alpha", "zeta"]);
+
+        // Bare "*" does not grant tools
+        assert!(registry.to_tool_schemas(&["*".to_string()]).is_empty());
 
         let schemas = registry.to_tool_schemas(&["zeta".to_string()]);
         assert_eq!(schemas.len(), 1);
@@ -1050,6 +1079,7 @@ mod tests {
             caller_name: "tester".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            caller_im_role: None,
             reply_target_mode: 2,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
@@ -1134,8 +1164,9 @@ mod tests {
         assert_eq!(denied_subtool, "Tool execution denied");
 
         // 正常按需加载后，子工具按确定性顺序追加在初始工具之后，保护既有前缀顺序
+        let all_acl = all_tools_with_mcp();
         let base_names: Vec<String> = registry
-            .to_tool_schemas(&["*".to_string()])
+            .to_tool_schemas(&all_acl)
             .iter()
             .map(|s| s["function"]["name"].as_str().unwrap().to_string())
             .collect();
@@ -1152,7 +1183,7 @@ mod tests {
                     }),
                 },
                 tsbot_context("http://127.0.0.1:1"),
-                &["*".to_string()],
+                &all_acl,
                 &state,
                 &cancel,
             )
@@ -1162,7 +1193,7 @@ mod tests {
         assert_eq!(parsed["loaded"], json!(["music_queue", "music_extras"]));
 
         let after_first_load: Vec<String> = registry
-            .to_tool_schemas_for_turn(&["*".to_string()], &state)
+            .to_tool_schemas_for_turn(&all_acl, &state)
             .iter()
             .map(|s| s["function"]["name"].as_str().unwrap().to_string())
             .collect();
@@ -1184,7 +1215,7 @@ mod tests {
                     }),
                 },
                 tsbot_context("http://127.0.0.1:1"),
-                &["*".to_string()],
+                &all_acl,
                 &state,
                 &cancel,
             )
@@ -1194,7 +1225,7 @@ mod tests {
         assert_eq!(parsed["already_loaded"], json!(["music_queue"]));
 
         let after_second_load: Vec<String> = registry
-            .to_tool_schemas_for_turn(&["*".to_string()], &state)
+            .to_tool_schemas_for_turn(&all_acl, &state)
             .iter()
             .map(|s| s["function"]["name"].as_str().unwrap().to_string())
             .collect();
@@ -1311,7 +1342,11 @@ mod tests {
             })),
         }));
 
-        let allowed = vec!["*".to_string()];
+        let allowed = vec![
+            "big_json".to_string(),
+            "big_err".to_string(),
+            "web_like_truncated".to_string(),
+        ];
 
         // 超长多字节 JSON 输出安全截断并附带缩小范围提示
         let json_out = registry
@@ -1555,7 +1590,7 @@ mod tests {
                         Some(memory_store.clone()),
                         Some(schedule_store.clone()),
                     );
-                    let schemas = registry.to_tool_schemas(&["*".to_string()]);
+                    let schemas = registry.to_tool_schemas(&all_tools_with_mcp());
                     assert_eq!(schemas.len(), DEFAULT_TOOLS.len());
                     assert_eq!(schemas.len(), 13);
 
@@ -1707,7 +1742,7 @@ mod tests {
         );
         assert!(!reg_none.list_tools().contains(&"mcp_tools".to_string()));
         assert!(reg_none
-            .to_tool_schemas(&["*".to_string()])
+            .to_tool_schemas(&all_tools_with_mcp())
             .iter()
             .all(|s| s["function"]["name"] != "mcp_tools"));
 
@@ -1741,7 +1776,7 @@ mod tests {
                     arguments: json!({"action": "list"}),
                 },
                 unified_context(Platform::TeamSpeak),
-                &["*".to_string()],
+                &["mcp:*".to_string()],
             )
             .await;
         assert_eq!(not_found_entry, "Tool not found");
@@ -1753,7 +1788,7 @@ mod tests {
                     arguments: json!({}),
                 },
                 unified_context(Platform::TeamSpeak),
-                &["*".to_string()],
+                &["mcp:*".to_string()],
             )
             .await;
         assert_eq!(not_found_tool, "Tool not found");
@@ -1901,8 +1936,8 @@ mod tests {
         );
         assert!(entry.starts_with("mcp__docs__a_search [docs]: Search docs with details"));
 
-        // 3. 通配授权 "*" 下，list 暴露 reconnecting 服务器状态与 last_error，且 server/query 过滤生效
-        let all_acl = vec!["*".to_string()];
+        // 3. 通配授权 "mcp:*" 下，list 暴露 reconnecting 服务器状态与 last_error，且 server/query 过滤生效
+        let all_acl = vec!["mcp:*".to_string()];
         let full_list: Value = serde_json::from_str(
             &registry
                 .execute_tool_in_turn(
@@ -2151,7 +2186,7 @@ mod tests {
             None,
         );
         let state = TurnToolState::default();
-        let all_acl = vec!["*".to_string()];
+        let all_acl = all_tools_with_mcp();
         let cancel = CancellationToken::new();
 
         let base_names: Vec<String> = registry
@@ -2309,7 +2344,7 @@ mod tests {
             None,
         );
         let state = TurnToolState::default();
-        let all_acl = vec!["*".to_string()];
+        let all_acl = all_tools_with_mcp();
         let cancel = CancellationToken::new();
 
         let _ = registry
@@ -2449,7 +2484,7 @@ mod tests {
                     arguments: json!({"action": "list"}),
                 },
                 unified_context(Platform::TeamSpeak),
-                &["*".to_string()],
+                &["mcp:*".to_string()],
             )
             .await;
         let parsed: Value = serde_json::from_str(&raw).unwrap();

@@ -447,10 +447,9 @@ pub fn execute_direct_command(
 /// 直呼与工具共用的 ACL：同一 `voice_replay` 白名单
 pub fn direct_command_allowed(
     gate: &crate::permission::PermissionGate,
-    groups: &[u32],
-    channel_group_id: u32,
+    caller: crate::permission::CallerIdentity<'_>,
 ) -> bool {
-    let allowed = gate.get_allowed_tools(groups, channel_group_id);
+    let allowed = gate.get_allowed_tools(caller);
     crate::tools::is_tool_allowed("voice_replay", &allowed)
 }
 
@@ -490,6 +489,7 @@ mod tests {
             caller_name: "tester".into(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            caller_im_role: None,
             reply_target_mode: 2,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
@@ -799,28 +799,42 @@ mod tests {
     }
 
     #[test]
-    fn direct_command_acl_denies_without_tool() {
-        let mut acl = AclConfig::default();
-        acl.rules.push(crate::config::acl::AclRule {
-            server_group_ids: vec![8],
-            channel_group_ids: vec![],
-            allowed_tools: vec!["poke_client".into()],
-            can_target_admins: false,
-        });
-        let gate = PermissionGate::new(acl);
-        assert!(!direct_command_allowed(&gate, &[8], 0));
-        let allow_acl = AclConfig::default();
-        let gate = PermissionGate::new(crate::config::AclConfig {
-            rules: vec![crate::config::acl::AclRule {
-                server_group_ids: vec![8],
-                channel_group_ids: vec![],
-                allowed_tools: vec!["voice_replay".into()],
-                can_target_admins: false,
+    fn direct_command_acl_denies_by_default_and_allows_when_granted() {
+        use crate::permission::{CallerIdentity, TsGroupCatalog, TsGroupEntry};
+
+        let catalog = TsGroupCatalog {
+            server_groups: vec![TsGroupEntry {
+                id: 8,
+                name: "Guest".to_string(),
+                group_type: tsclient_rs::GroupType::Regular as i32,
             }],
-            acl: Default::default(),
-        });
-        assert!(direct_command_allowed(&gate, &[8], 0));
-        let _ = allow_acl;
+            channel_groups: Vec::new(),
+            default_channel_admin_group_id: None,
+        };
+        let caller = CallerIdentity::TeamSpeak {
+            uid: "guest-uid",
+            server_groups: &[8],
+            channel_group_id: 0,
+        };
+
+        // voice_replay is restricted by default
+        let default_gate = PermissionGate::new(AclConfig::default());
+        default_gate.sync_ts_groups(catalog.clone());
+        assert!(!direct_command_allowed(&default_gate, caller));
+
+        // Granted via [[roles]]
+        let granted_acl = AclConfig::parse_str(
+            r#"
+[[roles]]
+name = "dj"
+server_groups = ["Guest"]
+allow_tools = ["voice_replay"]
+"#,
+        )
+        .unwrap();
+        let granted_gate = PermissionGate::new(granted_acl);
+        granted_gate.sync_ts_groups(catalog);
+        assert!(direct_command_allowed(&granted_gate, caller));
     }
 
     #[tokio::test]

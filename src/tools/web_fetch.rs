@@ -242,6 +242,7 @@ mod tests {
             caller_name: "test".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            caller_im_role: None,
             reply_target_mode: 0,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),

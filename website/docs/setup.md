@@ -22,9 +22,9 @@ TeamSpeakClaw 是一个独立的二进制应用程序，无需复杂的安装过
 解压后内含 `config/` 目录，包含以下配置文件：
 
 - `settings.toml` — 核心设置（连接、LLM、机器人行为、Headless 语音服务）
-- `acl.toml` — 权限控制规则
+- `acl.toml` — 权限控制规则（可选；省略时使用内置安全默认权限）
 
-修改 `config/settings.toml`，填入您的 TeamSpeak 服务器连接信息以及 LLM API Key 等配置。
+修改 `config/settings.toml`，填入您的 TeamSpeak 服务器连接信息以及 LLM API Key 等配置；如需自定义角色、收紧默认功能或授予外部 MCP 权限，再编辑 `config/acl.toml`。
 
 详细配置说明请参考 [配置指南](/docs/configuration)。
 
@@ -57,7 +57,7 @@ mkdir teamspeakclaw && cd teamspeakclaw
 curl -O https://raw.githubusercontent.com/Dr1mH4X/TeamSpeakClaw/main/examples/docker-compose.yml
 ```
 
-2. 从 `examples/config/` 目录复制配置文件到 `config/` 目录并修改。
+2. 从 `examples/config/` 目录复制 `settings.toml`（以及按需复制 `acl.toml`）到 `config/` 目录并修改。
 
 3. 选择 STT 方案：
 
@@ -144,4 +144,4 @@ docker run -d \
 
 ## 7. 授予权限
 
-机器人连接服务器后，请在 TeamSpeak 客户端中 **右键点击机器人 → 编辑服务器组**，为其添加 **Serveradmin** 服务器组权限，否则机器人无法执行管理操作（如踢人、封禁、移动用户等）。
+机器人连接服务器后，请在 TeamSpeak 客户端中 **右键点击机器人 → 编辑服务器组**，为其添加 **Server Admin** 服务器组权限，否则机器人无法执行管理操作（如踢人、封禁、移动用户等）。
