@@ -741,15 +741,13 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
             "{rel_path}: {label} block must include at least one change category"
         );
 
-        if let Some(after_upgrade) = block
-            .split(upgrade_heading)
-            .nth(1)
-            .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
-        {
-            let body_before_next_h2 = after_upgrade.split("\n## ").next().unwrap_or("");
-            let section_body = body_before_next_h2
-                .lines()
+        let lines: Vec<&str> = block.lines().collect();
+        if let Some(idx) = lines.iter().position(|line| *line == upgrade_heading) {
+            let section_body = lines[idx + 1..]
+                .iter()
+                .take_while(|line| !line.starts_with("## "))
                 .filter(|line| !line.trim_start().starts_with("**Full Changelog**:"))
+                .copied()
                 .collect::<Vec<_>>()
                 .join("\n")
                 .trim()
@@ -799,59 +797,37 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
         if !tail.is_empty() {
             blocks.push(tail);
         }
-        assert!(
-            matches!(blocks.len(), 1 | 2),
-            "{rel_path}: release note must contain 1 legacy block or 2 bilingual blocks separated by `---`, found {}",
+        assert_eq!(
+            blocks.len(),
+            2,
+            "{rel_path}: release note must contain 2 bilingual blocks (English and Chinese) separated by `---`, found {}",
             blocks.len()
         );
 
-        if blocks.len() == 1 {
-            let uses_en = blocks[0].lines().any(|l| EN_H2.contains(&l.trim()));
-            if uses_en {
-                validate_block(
-                    &rel_path,
-                    version,
-                    &blocks[0],
-                    EN_H2,
-                    "## Upgrade Notes",
-                    "English",
-                );
-            } else {
-                validate_block(
-                    &rel_path,
-                    version,
-                    &blocks[0],
-                    ZH_H2,
-                    "## 升级注意",
-                    "Chinese",
-                );
-            }
-        } else {
-            let (en_date, en_pos) = validate_block(
-                &rel_path,
-                version,
-                &blocks[0],
-                EN_H2,
-                "## Upgrade Notes",
-                "English",
-            );
-            let (zh_date, zh_pos) = validate_block(
-                &rel_path,
-                version,
-                &blocks[1],
-                ZH_H2,
-                "## 升级注意",
-                "Chinese",
-            );
-            assert_eq!(
-                en_date, zh_date,
-                "{rel_path}: English and Chinese block dates must match"
-            );
-            assert_eq!(
-                en_pos, zh_pos,
-                "{rel_path}: English and Chinese blocks must contain matching sections in order"
-            );
-        }
+        let (en_date, en_pos) = validate_block(
+            &rel_path,
+            version,
+            &blocks[0],
+            EN_H2,
+            "## Upgrade Notes",
+            "English",
+        );
+        let (zh_date, zh_pos) = validate_block(
+            &rel_path,
+            version,
+            &blocks[1],
+            ZH_H2,
+            "## 升级注意",
+            "Chinese",
+        );
+        assert_eq!(
+            en_date, zh_date,
+            "{rel_path}: English and Chinese block dates must match"
+        );
+        assert_eq!(
+            en_pos, zh_pos,
+            "{rel_path}: English and Chinese blocks must contain matching sections in order"
+        );
 
         for banned in BANNED_DEIXIS_AND_FILLER {
             assert!(
