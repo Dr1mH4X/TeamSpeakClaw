@@ -22,9 +22,10 @@
 }
 
 .hero__title {
-    font-size: 5rem;
+    font-size: clamp(2.5rem, 6vw, 4.5rem);
     font-weight: 900;
-    letter-spacing: -0.05em;
+    line-height: 1.08;
+    letter-spacing: -0.03em;
     margin-bottom: 1rem;
     color: #fff;
     text-transform: uppercase;
@@ -32,12 +33,20 @@
 
 .hero__subtitle {
     font-size: 1.2rem;
-    font-weight: 300;
-    letter-spacing: 0.1em;
-    color: #888;
+    font-weight: 400;
+    line-height: 1.5;
+    color: #a3a3a3;
     max-width: 600px;
-    margin: 0 auto 3.5rem;
-    text-transform: uppercase;
+    margin: 0 0 2.5rem;
+    text-wrap: balance;
+}
+
+.buttons {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 1rem;
+    flex-wrap: wrap;
 }
 
 .getStartedButton {
@@ -52,6 +61,22 @@
 
 .getStartedButton:hover {
     background-color: transparent;
+    color: #fff !important;
+    text-decoration: none;
+}
+
+.secondaryButton {
+    background-color: transparent;
+    color: #fff !important;
+    border: 1px solid #555;
+    border-radius: 0;
+    padding: 1rem 3rem;
+    font-weight: 600;
+    transition: all 0.3s ease;
+}
+
+.secondaryButton:hover {
+    border-color: #fff;
     color: #fff !important;
     text-decoration: none;
 }
@@ -83,14 +108,25 @@
 .featureCardTitle {
     font-size: 1.25rem;
     font-weight: 600;
-    margin-bottom: 1rem;
-    letter-spacing: 0.05em;
+    margin-bottom: 0.5rem;
+    letter-spacing: 0;
+}
+
+:lang(en) .featureCardTitle {
+    letter-spacing: 0.04em;
 }
 
 .featureCardDesc {
-    color: #666;
+    color: #a3a3a3;
     font-size: 0.95rem;
-    line-height: 1.8;
+    line-height: 1.6;
+    margin-bottom: 0;
+    text-wrap: pretty;
+    font-variant-numeric: tabular-nums;
+}
+
+:lang(en) .featureCardDesc {
+    line-height: 1.5;
 }
 
 [data-theme='light'] .heroBanner {
@@ -121,6 +157,17 @@
 
 [data-theme='light'] .getStartedButton:hover {
     background-color: transparent;
+    color: #1a1a2e !important;
+}
+
+[data-theme='light'] .secondaryButton {
+    background-color: transparent;
+    color: #1a1a2e !important;
+    border: 1px solid #b8bec4;
+}
+
+[data-theme='light'] .secondaryButton:hover {
+    border-color: #1a1a2e;
     color: #1a1a2e !important;
 }
 

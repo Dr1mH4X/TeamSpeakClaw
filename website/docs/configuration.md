@@ -8,9 +8,11 @@ sidebar_position: 3
 
 请根据您的需求修改配置文件。
 
-## 1. 主配置 (settings.toml)
+也可直接使用 [可视化配置生成器](/config) 在线编辑、校验并导出 `settings.toml` 与 `acl.toml`。
 
-文件路径: `config/settings.toml`
+## 1. 主配置（settings.toml）
+
+文件路径：`config/settings.toml`
 
 包含连接 TeamSpeak 服务器、LLM 提供商设置和机器人行为的基本配置。
 
@@ -59,7 +61,7 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 
 `web_fetch` 抓取指定 HTTP(S) URL 的正文，并把 HTML 转成 Markdown，默认对所有用户开放（可通过 `[default].deny_tools` 禁用）。抓取只接受公网地址：DNS 答案包含回环、私网、链路本地、保留或转换地址时整次抓取失败；只自动跟随同源重定向，最多 5 跳。
 
-单次抓取最多读取 5 MiB 响应体、解码 100000 字符，模型可见输出最多 20000 字符，超限会追加截断提示。脚本、样式、隐藏节点和嵌入对象在转 Markdown 前移除，无法安全转换的 HTML 会以固定省略标记代替。抓取结果以固定提示开头，标明页面内容是外部不可信数据。
+单次抓取最多读取 5&nbsp;MiB 响应体、解码 100,000 字符，模型可见输出最多 20,000 字符，超限会追加截断提示。脚本、样式、隐藏节点和嵌入对象在转 Markdown 前移除，无法安全转换的 HTML 会以固定省略标记代替。抓取结果以固定提示开头，标明页面内容是外部不可信数据。
 
 ### 多平台 IM 连接器配置
 
@@ -92,7 +94,7 @@ Parallel 匿名搜索采用 Fast 模式，搜索设置由服务端管理，工�
 
 ### 外部 MCP 服务器配置
 
-`[[mcp_servers]]` 数组用于接入外部 MCP（Model Context Protocol）服务器，支持同时配置多个实例，在对话回合内按需发现并加载外部工具。在配置文件中写出条目即自动启用，程序按 `command` 与 `url` 自动区分本地（`stdio`）与云端（`streamable-http`）传输，内置 15 秒启动握手超时、30 秒单次调用超时与后台故障隔离重连。
+`[[mcp_servers]]` 数组用于接入外部 MCP（Model Context Protocol）服务器，支持同时配置多个实例，在对话回合内按需发现并加载外部工具。在配置文件中写出条目即自动启用，程序按 `command` 与 `url` 自动区分本地（`stdio`）与云端（`streamable-http`）传输，内置 15&nbsp;秒启动握手超时、30&nbsp;秒单次调用超时与后台故障隔离重连。
 
 **本地 MCP（`stdio`）字段**：
 
@@ -177,7 +179,7 @@ musicbot_name = "TSBot"
 | `direct_commands` | 数组 | `["!replay", "!回放"]` | 频道直呼前缀 |
 
 - 语音回放技能与直呼（`!replay [N] [@Name]`）**共用同一 ACL**。
-- **缺省** `!replay`：按 `window_secs`（默认 30s）混音回放窗内**已录制到的**说话人（不含机器人自己；音乐机器人见上方 `musicbot_name` 说明）。
+- **缺省** `!replay`：按 `window_secs`（默认 30&nbsp;s）混音回放窗内**已录制到的**说话人（不含机器人自己；音乐机器人见上方 `musicbot_name` 说明）。
 - **空窗**：窗内没有可回放的说话人时提示 empty，不会播放空白音频。
 - 昵称支持 `<@clid|Name>` / `@clid|Name` / `@Name` / 裸昵称。
 - 单人回放比频道混音更敏感，默认仅 `[admin]` 可用；如需向普通成员开放，请按组或角色在 `acl.toml` 授予 `voice_replay`。
@@ -218,7 +220,7 @@ enabled = true
 
 系统提示词与 TTS 风格提示内置于程序，不作为配置项提供。
 
-## 2. 权限配置 (acl.toml)
+## 2. 权限配置（acl.toml）
 
 文件路径：`config/acl.toml`（**可选**）
 

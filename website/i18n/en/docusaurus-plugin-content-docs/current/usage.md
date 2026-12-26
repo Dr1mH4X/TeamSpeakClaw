@@ -39,7 +39,7 @@ You can interact with the bot in the following ways:
     -   Example: `How long has the person named User123 been online on the server`
 
 3.  **Headless Voice Mode**: After enabling Headless service, you can interact with the bot directly via voice.
-    -   If a wake word is configured, say the wake word first, then your command; within `window_secs` (default 10s) after waking you can keep talking without waking again; saying the wake word again while the bot is speaking interrupts the current reply and handles that sentence instead, while extra speech without the wake word is dropped during playback
+    -   If a wake word is configured, say the wake word first, then your command; within `window_secs` (default 10&nbsp;s) after waking you can keep talking without waking again; saying the wake word again while the bot is speaking interrupts the current reply and handles that sentence instead, while extra speech without the wake word is dropped during playback
     -   The bot will reply via voice (requires TTS configuration)
     -   Example: (Say) `Hey Claw, play Nocturne by Jay Chou`
     -   **Without STT and omni**: spoken natural-language triggers are unavailable; text chat and direct commands still work
@@ -52,9 +52,9 @@ You can interact with the bot in the following ways:
 
     | Direct command | Meaning |
     |---|---|
-    | `!replay` | Mix-replay recorded speakers over `window_secs` (default 30s) |
-    | `!replay 30` | Explicit 30s (still clamped to `window_secs`) |
-    | `!replay 10` | Replay about 10s |
+    | `!replay` | Mix-replay recorded speakers over `window_secs` (default 30&nbsp;s) |
+    | `!replay 30` | Explicit 30&nbsp;s (still clamped to `window_secs`) |
+    | `!replay 10` | Replay about 10&nbsp;s |
     | `!replay @Alice` | Replay one speaker (exact first, then longest match) |
     | `!replay @Alice Smith 10` | Nickname with spaces + seconds (N before or after the name) |
     | `!replay 10 @Alice` | **Valid**: seconds first + `@Name` |
@@ -124,7 +124,7 @@ The bot controls [TSMusicBot](https://github.com/ZHANGTIANYAO1/teamspeak-music-b
 | `next` / `skip` | Next track |
 | `previous` / `prev` | Previous track |
 | `stop` | Stop |
-| `vol` / `volume` | Volume (0-100) |
+| `vol` / `volume` | Volume (0–100) |
 | `mode` | Playback mode (seq/loop/random/rloop) |
 | `queue` | View queue |
 | `now` | Current track info |
@@ -150,7 +150,7 @@ Controls [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot) via HTTP AP
 | `saved_queues` / `save_queue` / `load_saved_queue` / `delete_saved_queue` | List, save, load, and delete saved queue snapshots |
 | `history` / `history_stats` / `replay_history` / `lyrics` | Playback history, listening stats, history replay, and lyrics lookup |
 | `repeat` / `shuffle` | Repeat mode (`none`/`once`/`all`/`one`) and shuffle toggle |
-| `volume` | Volume percentage (0-200) |
+| `volume` | Volume percentage (0–200) |
 | `fx` | Inspect or set audio effects (`pan`/`width`/`swap`/`bass`/`reverb` and `fx_preset`) |
 | `sleep_timer` | Inspect, set, or cancel the sleep timer (`off`/`after_track`/`minutes`) |
 

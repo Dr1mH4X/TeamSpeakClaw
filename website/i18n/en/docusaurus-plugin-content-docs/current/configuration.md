@@ -8,6 +8,8 @@ After downloading the Release, extract the zip file. It contains a `config/` dir
 
 Please modify the configuration files according to your needs.
 
+You can also use the [Config Builder](/config) to edit, validate, and export `settings.toml` and `acl.toml` online.
+
 ## 1. Main Configuration (settings.toml)
 
 File path: `config/settings.toml`
@@ -59,7 +61,7 @@ Anonymous Parallel search uses Fast mode with server-managed search settings, so
 
 `web_fetch` retrieves the body of a specific HTTP(S) URL and converts HTML to Markdown, and is open to all users by default (can be restricted via `[default].deny_tools`). Fetching accepts public destinations only: if any DNS answer is loopback, private, link-local, reserved, or a translation address, the whole fetch fails. Only same-origin redirects are followed automatically, up to five hops.
 
-One fetch reads at most 5 MiB of response bytes, decodes at most 100000 characters, and returns at most 20000 model-visible characters; truncation adds a notice. Scripts, styles, hidden nodes, and embedded objects are removed before Markdown conversion; HTML that cannot be converted safely becomes a fixed omission marker. Every result begins with a notice identifying the page content as external, untrusted data.
+One fetch reads at most 5&nbsp;MiB of response bytes, decodes at most 100,000 characters, and returns at most 20,000 model-visible characters; truncation adds a notice. Scripts, styles, hidden nodes, and embedded objects are removed before Markdown conversion; HTML that cannot be converted safely becomes a fixed omission marker. Every result begins with a notice identifying the page content as external, untrusted data.
 
 ### Multi-Platform IM Connector Configuration
 
@@ -92,7 +94,7 @@ The `[[im_connectors]]` array connects external chat platforms and supports mult
 
 ### External MCP Server Configuration
 
-The `[[mcp_servers]]` array connects external MCP (Model Context Protocol) servers and supports multiple instances, discovering and loading external tools on demand within each conversation turn. Presence in the config enables an entry automatically; transport is inferred from `command` (local `stdio`) vs `url` (cloud `streamable-http`), with built-in 15s startup handshake timeout, 30s per-call timeout, and fault-isolated background reconnection.
+The `[[mcp_servers]]` array connects external MCP (Model Context Protocol) servers and supports multiple instances, discovering and loading external tools on demand within each conversation turn. Presence in the config enables an entry automatically; transport is inferred from `command` (local `stdio`) vs `url` (cloud `streamable-http`), with built-in 15&nbsp;s startup handshake timeout, 30&nbsp;s per-call timeout, and fault-isolated background reconnection.
 
 **Local MCP (`stdio`) Fields**:
 
@@ -177,7 +179,7 @@ The `[voice_replay]` config section controls TeamSpeak recording-window replay. 
 | `direct_commands` | array | `["!replay", "!回放"]` | Channel direct-command prefixes |
 
 - The voice replay skill and direct commands (`!replay [N] [@Name]`) share the **same ACL**.
-- **Default** `!replay`: mix-replay speakers **already recorded** over `window_secs` (default 30s); the bot itself is excluded. Music bots: see `musicbot_name` above.
+- **Default** `!replay`: mix-replay speakers **already recorded** over `window_secs` (default 30&nbsp;s); the bot itself is excluded. Music bots: see `musicbot_name` above.
 - **Empty window**: if nobody is available to replay, the bot says so and does not play blank audio.
 - Nicknames accept `<@clid|Name>` / `@clid|Name` / `@Name` / bare nick.
 - Per-speaker replay is more sensitive than channel mix and is limited to `[admin]` by default; grant `voice_replay` by group or role in `acl.toml` only when needed.

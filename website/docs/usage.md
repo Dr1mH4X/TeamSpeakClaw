@@ -23,25 +23,25 @@ INFO Bot ready. Listening for TeamSpeak + 1 IM connector(s) events.
 
 ## 命令行选项
 
-- `--log-level <LEVEL>`: 设置控制台日志级别（error, warn, info, debug, trace），默认为 info。
-- `--ui <MODE>`: 设置终端界面模式。`auto` 或 `plain`
+- `--log-level <LEVEL>`：设置控制台日志级别（error、warn、info、debug、trace），默认为 info。
+- `--ui <MODE>`：设置终端界面模式。`auto` 或 `plain`
 
 ## 交互方式
 
 您可以通过以下方式与机器人交互：
 
-1.  **频道聊天**: 在频道发送消息，带上触发前缀。
-    -   默认前缀: `!tsclaw`, `!bot`, `@TSClaw`
-    -   例如: `!bot 播放周杰伦的夜曲`
+1.  **频道聊天**：在频道发送消息，带上触发前缀。
+    -   默认前缀：`!tsclaw`、`!bot`、`@TSClaw`
+    -   例如：`!bot 播放周杰伦的夜曲`
 
-2.  **私聊**: 双击机器人进行私聊。
+2.  **私聊**：双击机器人进行私聊。
     -   私聊通常不需要前缀（取决于 `respond_to_private` 设置）。
-    -   例如: `那个叫 User123 的人在服务器在线多久了`
+    -   例如：`那个叫 User123 的人在服务器在线多久了`
 
 3.  **Headless 语音模式**：启用 Headless 服务后，可直接通过语音与机器人交互。
-    -   若配置了Wakeword，需要先说唤醒词再下指令；唤醒后 `window_secs`（默认 10s）内可连续对话，机器人在播报时再说一次唤醒词会打断当前回复并接着处理这一句；播报期间不含唤醒词的补充语音会被丢弃；
+    -   若配置了 Wakeword，需要先说唤醒词再下指令；唤醒后 `window_secs`（默认 10&nbsp;s）内可连续对话，机器人在播报时再说一次唤醒词会打断当前回复并接着处理这一句；播报期间不含唤醒词的补充语音会被丢弃；
     -   机器人会通过语音回复（需配置 TTS）
-    -   例如: （说）`Hey Claw, 播放周杰伦的夜曲`
+    -   例如：（说）`Hey Claw, 播放周杰伦的夜曲`
     -   **未开 STT 且未启用 omni 时**：语音自然语言触发不可用；文本聊天/直呼命令仍可用
 
 4.  **语音回放**（默认开启；如需关闭，在配置里设 `enabled = false`，改配置后**重启**生效）：
@@ -52,9 +52,9 @@ INFO Bot ready. Listening for TeamSpeak + 1 IM connector(s) events.
 
     | 直呼 | 含义 |
     |---|---|
-    | `!replay` | 按 `window_secs`（默认 30s）混音回放窗内**已录制到的**说话人 |
-    | `!replay 30` | 显式 30s（仍 clamp 到 `window_secs`） |
-    | `!replay 10` | 回放约 10s |
+    | `!replay` | 按 `window_secs`（默认 30&nbsp;s）混音回放窗内**已录制到的**说话人 |
+    | `!replay 30` | 显式 30&nbsp;s（仍 clamp 到 `window_secs`） |
+    | `!replay 10` | 回放约 10&nbsp;s |
     | `!replay @Alice` | 按人回放（精确优先，其次最长匹配） |
     | `!replay @Alice Smith 10` | 空格昵称 + 秒数（N 可在名前或名后） |
     | `!replay 10 @Alice` | **合法**：秒数在前 + @昵称 |
@@ -73,7 +73,7 @@ INFO Bot ready. Listening for TeamSpeak + 1 IM connector(s) events.
 
 5.  **多平台 IM 连接器**（可选）：在 `settings.toml` 中配置 `[[im_connectors]]`（Telegram 或 Satori 协议桥）后，可通过对应平台的私聊或群聊交互。
 
-## 可用技能 (Skills)
+## 可用技能（Skills）
 
 机器人目前支持以下技能（取决于您的权限配置）：
 
@@ -107,7 +107,7 @@ TeamSpeakClaw 支持三种音乐后端：
 | `ts_playid` / `ts_addid` | 按 ID 播放 / 添加 |
 | `next` | 下一首 |
 | `stop` | 停止/暂停 |
-| `ts_mode` | 播放模式（0=顺序, 1=顺序循环, 2=随机, 3=随机循环） |
+| `ts_mode` | 播放模式（0=顺序，1=顺序循环，2=随机，3=随机循环） |
 | `ts_login` | 登录（扫描二维码播放 VIP 音乐） |
 
 **模式二：tsmusicbot**
@@ -124,7 +124,7 @@ TeamSpeakClaw 支持三种音乐后端：
 | `next` / `skip` | 下一首 |
 | `previous` / `prev` | 上一首 |
 | `stop` | 停止 |
-| `vol` / `volume` | 音量（0-100） |
+| `vol` / `volume` | 音量（0–100） |
 | `mode` | 播放模式（seq/loop/random/rloop） |
 | `queue` | 查看队列 |
 | `now` | 当前播放信息 |
@@ -150,15 +150,15 @@ TeamSpeakClaw 支持三种音乐后端：
 | `saved_queues` / `save_queue` / `load_saved_queue` / `delete_saved_queue` | 已存队列清单的查询、保存、加载与删除 |
 | `history` / `history_stats` / `replay_history` / `lyrics` | 播放历史、听歌统计、历史重播与歌词查询 |
 | `repeat` / `shuffle` | 循环模式（`none`/`once`/`all`/`one`）与随机播放开关 |
-| `volume` | 音量百分比（0-200） |
+| `volume` | 音量百分比（0–200） |
 | `fx` | 查询或设置输出音效（`pan`/`width`/`swap`/`bass`/`reverb` 与一键预设 `fx_preset`） |
 | `sleep_timer` | 查询、设置或取消睡眠定时器（`off`/`after_track`/`minutes`） |
 
 ### 管理功能
 
-- **踢出用户**: "把 UserA 踢出服务器"
-- **封禁用户**: "封禁 UserB 10 分钟"
-- **移动用户**: "把 UserA 移动到频道 12"
+- **踢出用户**：「把 UserA 踢出服务器」
+- **封禁用户**：「封禁 UserB 10 分钟」
+- **移动用户**：「把 UserA 移动到频道 12」
 
 ### 通讯功能
 
@@ -167,8 +167,8 @@ TeamSpeakClaw 支持三种音乐后端：
 
 ### 信息查询
 
-- **查询用户信息**: "UserA 的详细信息"
-- **搜索网络**: "搜索今天的最新新闻"
+- **查询用户信息**：「UserA 的详细信息」
+- **搜索网络**：「搜索今天的最新新闻」
 
 ### 持久化记忆
 

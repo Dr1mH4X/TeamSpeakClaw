@@ -3,7 +3,10 @@
     "message": "Next-Gen LLM TeamSpeak Integration"
   },
   "homepage.getStarted": {
-    "message": "GET STARTED"
+    "message": "Get Started"
+  },
+  "homepage.configBuilder": {
+    "message": "Config Builder"
   },
   "homepage.title": {
     "message": "Home"
@@ -33,7 +36,7 @@
     "message": "ULTRA LIGHTWEIGHT"
   },
   "homepage.features.lightweight.description": {
-    "message": "Docker memory usage as low as 6MB, while comparable projects typically need 100MB+."
+    "message": "Docker memory usage as low as 6\u00A0MB, while comparable projects typically need 100\u00A0MB+."
   },
   "theme.ErrorPageContent.title": {
     "message": "This page crashed.",
