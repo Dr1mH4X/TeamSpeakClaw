@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-每个版本的 GitHub Release 正文作为受管文件 `docs/release/<tag>.md` 随发版改动一并提交（规则见 [docs/release/AGENTS.md](../../../../docs/release/AGENTS.md)）。`.github/workflows/release.yml` 在推送 `v*` tag 时读取该文件并校验首行，缺失或格式不符即终止发布；面向用户的禁词（「这一版」「接线」「落盘」等）、禁内部路径及分类顺序由 `tests/repo_rules.rs` 在日常测试与 CI 中自动拦截。tag 发布后文件冻结。
+每个版本的 GitHub Release 正文作为受管文件 `docs/release/<tag>.md` 随发版改动一并提交。`.github/workflows/release.yml` 在推送 `v*` tag 时读取该文件并校验首行，缺失或格式不符即终止发布；面向用户的禁词（「这一版」「接线」「落盘」等）、禁内部路径及分类顺序由 `tests/repo_rules.rs` 在日常测试与 CI 中自动拦截。tag 发布后文件冻结。
 
 ## Alternatives considered
 

@@ -12,7 +12,7 @@
 | `docs/development.md` | 日常开发命令、最小测试选择与提交约定 |
 | `docs/defensive-patterns.md` | 编译器无法自动拦截的编码取舍准则 |
 | `docs/ci-cd.md` | GitHub Actions 触发职责与制品边界 |
-| `docs/release/*.md` | 面向终端用户的版本发布说明（见 [release/AGENTS.md](release/AGENTS.md)） |
+| `docs/release/*.md` | 面向终端用户的版本发布说明 |
 | `.agents/notes/` | 代码与注释承载不了的架构取舍与被否决方案（见 [.agents/notes/AGENTS.md](../.agents/notes/AGENTS.md)） |
 | `.agents/skills/` | agent 可复用操作工作流（见 [.agents/skills/AGENTS.md](../.agents/skills/AGENTS.md)） |
 | `website/` | 面向终端用户的安装、配置与使用文档（见 [website/AGENTS.md](../website/AGENTS.md)） |

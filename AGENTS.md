@@ -14,6 +14,5 @@ TeamSpeakClaw 是单二进制 Rust 聊天机器人，集成 TeamSpeak 无头客�
 - [docs/architecture.md](docs/architecture.md)：分层拓扑、数据流与子系统索引。
 - [docs/development.md](docs/development.md)：日常命令、最小测试选择与提交规范。
 - [docs/ci-cd.md](docs/ci-cd.md)：GitHub Actions 门禁、构建与发版拓扑。
-- [docs/release/AGENTS.md](docs/release/AGENTS.md)：面向终端用户的发版说明规范。
 - [.agents/notes/AGENTS.md](.agents/notes/AGENTS.md)：架构与行为取舍记录（Agent Note）判据。
 - [.agents/skills/AGENTS.md](.agents/skills/AGENTS.md)：可复用 agent 工作流规范。

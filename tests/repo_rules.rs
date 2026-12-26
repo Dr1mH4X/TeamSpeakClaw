@@ -659,14 +659,14 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
     let mut release_files = Vec::new();
     collect_files_with_ext(&root.join("docs/release"), "md", &mut release_files);
 
-    const ALLOWED_H2: &[&[&str]] = &[
-        &["## 新增", "## 新增 / Added"],
-        &["## 修复", "## 修复 / Fixed"],
-        &["## 优化", "## 优化 / Improved"],
-        &["## 其他", "## 其他 / Other"],
-        &["## 升级注意", "## 升级注意 / Upgrade Notes"],
-        &["## 贡献者", "## 贡献者 / Contributors"],
+    const EN_H2: &[&str] = &[
+        "## Added",
+        "## Fixed",
+        "## Improved",
+        "## Other",
+        "## Upgrade Notes",
     ];
+    const ZH_H2: &[&str] = &["## 新增", "## 修复", "## 优化", "## 其他", "## 升级注意"];
     const BANNED_DEIXIS_AND_FILLER: &[&str] = &[
         "这一版",
         "本版本",
@@ -684,6 +684,87 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
     const BANNED_INTERNAL_CODE_TOKENS: &[&str] =
         &["src/", ".rs", ".agents/", "docs/release/", "::"];
 
+    fn validate_block(
+        rel_path: &str,
+        version: &str,
+        block: &str,
+        allowed_h2: &[&str],
+        upgrade_heading: &str,
+        label: &str,
+    ) -> (String, Vec<usize>) {
+        let first_line = block.lines().next().unwrap_or("");
+        let expected_prefix = format!("# {version} (");
+        assert!(
+            first_line.starts_with(&expected_prefix),
+            "{rel_path}: {label} line 1 must start with `{expected_prefix}YYYY-MM-DD): <summary>`, got `{first_line}`"
+        );
+        let after_prefix = &first_line[expected_prefix.len()..];
+        assert!(
+            after_prefix.len() > 13
+                && parse_yyyy_mm_dd(&after_prefix[..10])
+                && after_prefix[10..].starts_with("): ")
+                && !after_prefix[13..].trim().is_empty(),
+            "{rel_path}: invalid {label} heading date/summary in `{first_line}`"
+        );
+        let date = after_prefix[..10].to_string();
+
+        let h2s: Vec<&str> = block
+            .lines()
+            .filter(|line| line.starts_with("## "))
+            .collect();
+        assert!(
+            !h2s.is_empty(),
+            "{rel_path}: {label} block must have at least one category section"
+        );
+        let mut prev_pos = None;
+        let mut has_change_category = false;
+        let mut positions = Vec::new();
+        for h2 in &h2s {
+            let pos = allowed_h2
+                .iter()
+                .position(|allowed| allowed == h2)
+                .unwrap_or_else(|| panic!("{rel_path}: disallowed {label} heading `{h2}`"));
+            if pos < 4 {
+                has_change_category = true;
+            }
+            if let Some(prev) = prev_pos {
+                assert!(
+                    pos > prev,
+                    "{rel_path}: {label} section `{h2}` is duplicated or out of order ({h2s:?})"
+                );
+            }
+            prev_pos = Some(pos);
+            positions.push(pos);
+        }
+        assert!(
+            has_change_category,
+            "{rel_path}: {label} block must include at least one change category"
+        );
+
+        let lines: Vec<&str> = block.lines().collect();
+        if let Some(idx) = lines.iter().position(|line| *line == upgrade_heading) {
+            let section_body = lines[idx + 1..]
+                .iter()
+                .take_while(|line| !line.starts_with("## "))
+                .filter(|line| !line.trim_start().starts_with("**Full Changelog**:"))
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string();
+            assert!(
+                !section_body.is_empty()
+                    && section_body != "无"
+                    && section_body != "- 无"
+                    && !section_body.eq_ignore_ascii_case("none")
+                    && !section_body.eq_ignore_ascii_case("- none"),
+                "{rel_path}: omit `{upgrade_heading}` entirely when no user action is required"
+            );
+        }
+
+        (date, positions)
+    }
+
     for file in &release_files {
         let filename = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if filename == "AGENTS.md" {
@@ -698,64 +779,55 @@ fn release_notes_are_user_facing_and_obey_format_and_banned_terms() {
             .unwrap_or_else(|| panic!("{rel_path}: release file must be named `v<semver>.md`"));
 
         let content = read_text(file);
-        let first_line = content.lines().next().unwrap_or("");
-        let expected_prefix = format!("# {version} (");
-        assert!(
-            first_line.starts_with(&expected_prefix),
-            "{rel_path}: line 1 must start with `{expected_prefix}YYYY-MM-DD): <简述>`, got `{first_line}`"
-        );
-        let after_prefix = &first_line[expected_prefix.len()..];
-        assert!(
-            after_prefix.len() > 13
-                && parse_yyyy_mm_dd(&after_prefix[..10])
-                && after_prefix[10..].starts_with("): ")
-                && !after_prefix[13..].trim().is_empty(),
-            "{rel_path}: invalid heading date/summary in `{first_line}`"
-        );
-
         let stripped = strip_fenced_code_blocks(&content);
-        let h2s: Vec<&str> = stripped
-            .lines()
-            .filter(|line| line.starts_with("## "))
-            .collect();
-        assert!(
-            !h2s.is_empty(),
-            "{rel_path}: release note must have at least one category section"
-        );
-        let mut prev_pos = None;
-        let mut has_change_category = false;
-        for h2 in &h2s {
-            let pos = ALLOWED_H2
-                .iter()
-                .position(|variants| variants.contains(h2))
-                .unwrap_or_else(|| panic!("{rel_path}: disallowed section heading `{h2}`"));
-            if pos < 4 {
-                has_change_category = true;
+        let mut blocks = Vec::new();
+        let mut current = Vec::new();
+        for line in stripped.lines() {
+            if line.trim() == "---" {
+                let chunk = current.join("\n").trim().to_string();
+                if !chunk.is_empty() {
+                    blocks.push(chunk);
+                }
+                current.clear();
+            } else {
+                current.push(line);
             }
-            if let Some(prev) = prev_pos {
-                assert!(
-                    pos > prev,
-                    "{rel_path}: section `{h2}` is duplicated or out of order ({h2s:?})"
-                );
-            }
-            prev_pos = Some(pos);
         }
-        assert!(
-            has_change_category,
-            "{rel_path}: release note must include at least one of 新增/修复/优化/其他"
+        let tail = current.join("\n").trim().to_string();
+        if !tail.is_empty() {
+            blocks.push(tail);
+        }
+        assert_eq!(
+            blocks.len(),
+            2,
+            "{rel_path}: release note must contain 2 bilingual blocks (English and Chinese) separated by `---`, found {}",
+            blocks.len()
         );
 
-        if let Some(after_upgrade) = stripped
-            .split("## 升级注意")
-            .nth(1)
-            .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
-        {
-            let section_body = after_upgrade.split("\n## ").next().unwrap_or("").trim();
-            assert!(
-                !section_body.is_empty() && section_body != "无" && section_body != "- 无",
-                "{rel_path}: omit `## 升级注意` entirely when no user action is required"
-            );
-        }
+        let (en_date, en_pos) = validate_block(
+            &rel_path,
+            version,
+            &blocks[0],
+            EN_H2,
+            "## Upgrade Notes",
+            "English",
+        );
+        let (zh_date, zh_pos) = validate_block(
+            &rel_path,
+            version,
+            &blocks[1],
+            ZH_H2,
+            "## 升级注意",
+            "Chinese",
+        );
+        assert_eq!(
+            en_date, zh_date,
+            "{rel_path}: English and Chinese block dates must match"
+        );
+        assert_eq!(
+            en_pos, zh_pos,
+            "{rel_path}: English and Chinese blocks must contain matching sections in order"
+        );
 
         for banned in BANNED_DEIXIS_AND_FILLER {
             assert!(

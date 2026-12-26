@@ -79,12 +79,12 @@ jobs:
           version="${tag#v}"
           path="docs/release/$tag.md"
           if [ ! -f "$path" ]; then
-            echo "::error::missing release log $path; write it in the release PR per docs/release/AGENTS.md"
+            echo "::error::missing release log $path; write it in the release PR"
             exit 1
           fi
           heading="$(head -n 1 "$path")"
           if ! printf '%s\n' "$heading" | grep -Eq "^# ${version} \([0-9]{4}-[0-9]{2}-[0-9]{2}\): [^[:space:]].*$"; then
-            echo "::error::$path must open with '# $version (<date>): <summary>'; see docs/release/AGENTS.md"
+            echo "::error::$path must open with '# $version (<date>): <summary>'"
             exit 1
           fi
           echo "path=$path" >> "$GITHUB_OUTPUT"
