@@ -1,0 +1,959 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use futures_util::stream::{self, BoxStream};
+use futures_util::StreamExt;
+use http::header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
+use http::{HeaderMap, StatusCode};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, ServerJsonRpcMessage,
+};
+use rmcp::transport::streamable_http_client::{
+    AuthRequiredError, HttpStatusError, InsufficientScopeError, SseError, StreamableHttpClient,
+    StreamableHttpError, StreamableHttpPostResponse, StreamableHttpResponseLimits,
+};
+use sse_stream::{Sse, SseStream};
+
+use crate::config::mcp::{is_allowed_mcp_ip, validate_explicit_mcp_http_url};
+use crate::mcp::oauth::{parse_www_authenticate_headers, OAuthTokenProvider};
+use crate::mcp::redact::SecretRedactor;
+
+const HEADER_SESSION_ID: &str = "Mcp-Session-Id";
+const HEADER_LAST_EVENT_ID: &str = "Last-Event-Id";
+const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
+const JSON_MIME_TYPE: &str = "application/json";
+
+const DNS_TIMEOUT_SECS: u64 = 5;
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+const MAX_RETRY_AFTER_BYTES: usize = 128;
+const JSON_RPC_BODY_PREVIEW_LEN: usize = 256;
+const ERROR_REDACTION_READ_HEADROOM: usize = 4096;
+const BODY_READ_FAILURE: &str = "<failed to read response body>";
+
+/// Reserved headers rejected when passed through `rmcp`'s `custom_headers` argument
+/// (`MCP-Protocol-Version` is allowed because rmcp's worker injects it post-init).
+const WORKER_RESERVED_HEADERS: &[&str] = &["accept", HEADER_SESSION_ID, HEADER_LAST_EVENT_ID];
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum McpHttpError {
+    #[error("{0}")]
+    Request(String),
+    #[error("SSRF policy blocked MCP endpoint: {0}")]
+    BlockedEndpoint(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum BoundedSseStreamError {
+    #[error("{0}")]
+    Source(String),
+    #[error("SSE event exceeded the maximum size of {max_size} bytes")]
+    EventTooLarge { max_size: usize },
+}
+
+/// DNS resolver that resolves hostnames with a bounded timeout and rejects any
+/// hostname resolving to an address disallowed by `is_allowed_mcp_ip` (fail-closed).
+pub(crate) struct McpDnsResolver;
+
+impl Resolve for McpDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(DNS_TIMEOUT_SECS),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("DNS lookup timed out for MCP host '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?
+            .map_err(|err| {
+                Box::new(std::io::Error::new(
+                    err.kind(),
+                    format!("DNS lookup failed for MCP host '{host}': {err}"),
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+
+            let mut addresses: Vec<SocketAddr> = Vec::new();
+            for address in resolved {
+                if !is_allowed_mcp_ip(address.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "MCP host '{host}' resolved to disallowed IP address {}",
+                            address.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+
+            if addresses.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("MCP host '{host}' resolved to no addresses"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            let iter: Addrs = Box::new(addresses.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// 构建 MCP 出站 `reqwest::Client`（供 Streamable HTTP 与 OAuth 2.0 发现/换票共用）。
+pub(crate) fn build_mcp_http_client(request_timeout: Option<Duration>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .dns_resolver(Arc::new(McpDnsResolver))
+        .user_agent(format!("TeamSpeakClaw/{}", env!("CARGO_PKG_VERSION")));
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder.build().context("failed to build MCP HTTP client")
+}
+
+/// Custom `rmcp::transport::streamable_http_client::StreamableHttpClient` built on
+/// TeamSpeakClaw's existing `reqwest 0.12` (`rustls-tls` + `ring`), enforcing fail-closed
+/// IP/DNS pinning, no redirects, no proxy, optional headless OAuth 2.0 Bearer auth with
+/// automatic 401 refresh + 1x retry, secret redaction, and bounded JSON/SSE/error limits.
+#[derive(Clone)]
+pub(crate) struct McpHttpClient {
+    client: reqwest::Client,
+    oauth: Option<Arc<OAuthTokenProvider>>,
+    redactor: SecretRedactor,
+}
+
+impl McpHttpClient {
+    pub(crate) fn new(
+        oauth: Option<Arc<OAuthTokenProvider>>,
+        redactor: SecretRedactor,
+    ) -> Result<Self> {
+        let client = build_mcp_http_client(None)?;
+        Ok(Self {
+            client,
+            oauth,
+            redactor,
+        })
+    }
+
+    fn validate_uri(&self, uri: &str) -> Result<(), StreamableHttpError<McpHttpError>> {
+        validate_explicit_mcp_http_url(uri).map_err(|err| {
+            StreamableHttpError::Client(McpHttpError::BlockedEndpoint(
+                self.redactor.redact(&err.to_string()),
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn map_reqwest_err(&self, err: reqwest::Error) -> StreamableHttpError<McpHttpError> {
+        StreamableHttpError::Client(McpHttpError::Request(
+            self.redactor.redact(&err.to_string()),
+        ))
+    }
+
+    fn map_oauth_err(&self, err: anyhow::Error) -> StreamableHttpError<McpHttpError> {
+        StreamableHttpError::Client(McpHttpError::Request(
+            self.redactor.redact(&err.to_string()),
+        ))
+    }
+
+    async fn resolve_bearer_token(
+        &self,
+        auth_header: Option<String>,
+    ) -> Result<Option<String>, StreamableHttpError<McpHttpError>> {
+        if let Some(ref oauth) = self.oauth {
+            let token = oauth
+                .get_access_token()
+                .await
+                .map_err(|err| self.map_oauth_err(err))?;
+            Ok(Some(token))
+        } else {
+            Ok(auth_header)
+        }
+    }
+
+    async fn refresh_after_unauthorized(
+        &self,
+        failed_token: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<Option<String>, StreamableHttpError<McpHttpError>> {
+        let Some(ref oauth) = self.oauth else {
+            return Ok(None);
+        };
+        let raw_headers: Vec<&str> = headers
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        let challenge =
+            (!raw_headers.is_empty()).then(|| parse_www_authenticate_headers(raw_headers));
+        let fresh_token = oauth
+            .force_refresh(failed_token, challenge.as_ref())
+            .await
+            .map_err(|err| self.map_oauth_err(err))?;
+        Ok(Some(fresh_token))
+    }
+
+    fn apply_headers(
+        &self,
+        mut builder: reqwest::RequestBuilder,
+        auth_token: Option<&str>,
+        custom_headers: &HashMap<HeaderName, HeaderValue>,
+    ) -> Result<reqwest::RequestBuilder, StreamableHttpError<McpHttpError>> {
+        if let Some(auth_header) = auth_token {
+            builder = builder.bearer_auth(auth_header);
+        }
+        for (name, value) in custom_headers {
+            validate_worker_custom_header(name)
+                .map_err(StreamableHttpError::ReservedHeaderConflict)?;
+            builder = builder.header(name, value);
+        }
+        Ok(builder)
+    }
+
+    async fn send_get_stream_request(
+        &self,
+        uri: &str,
+        session_id: Option<&str>,
+        last_event_id: Option<&str>,
+        bearer_token: Option<&str>,
+        custom_headers: &HashMap<HeaderName, HeaderValue>,
+    ) -> Result<reqwest::Response, StreamableHttpError<McpHttpError>> {
+        let mut request = self.client.get(uri);
+        request = self.apply_headers(request, bearer_token, custom_headers)?;
+        request = request.header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+        if let Some(session_id) = session_id {
+            request = request.header(HEADER_SESSION_ID, session_id);
+        }
+        if let Some(last_event_id) = last_event_id {
+            request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
+        }
+        request
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_err(err))
+    }
+
+    async fn send_delete_session_request(
+        &self,
+        uri: &str,
+        session_id: &str,
+        bearer_token: Option<&str>,
+        custom_headers: &HashMap<HeaderName, HeaderValue>,
+    ) -> Result<reqwest::Response, StreamableHttpError<McpHttpError>> {
+        let mut request = self.client.delete(uri);
+        request = self.apply_headers(request, bearer_token, custom_headers)?;
+        request = request.header(HEADER_SESSION_ID, session_id);
+        request
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_err(err))
+    }
+
+    async fn send_post_message_request(
+        &self,
+        uri: &str,
+        message: &ClientJsonRpcMessage,
+        session_id: Option<&str>,
+        bearer_token: Option<&str>,
+        custom_headers: &HashMap<HeaderName, HeaderValue>,
+    ) -> Result<reqwest::Response, StreamableHttpError<McpHttpError>> {
+        let mut request = self.client.post(uri);
+        request = self.apply_headers(request, bearer_token, custom_headers)?;
+        request = request.header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+        if let Some(session_id) = session_id {
+            request = request.header(HEADER_SESSION_ID, session_id);
+        }
+        request
+            .json(message)
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_err(err))
+    }
+}
+
+impl StreamableHttpClient for McpHttpClient {
+    type Error = McpHttpError;
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        self.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+            StreamableHttpResponseLimits::default().max_sse_event_size,
+        )
+        .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        self.validate_uri(&uri)?;
+
+        let token = self.resolve_bearer_token(auth_header).await?;
+        let session_was_attached = session_id.is_some();
+        let mut response = self
+            .send_get_stream_request(
+                uri.as_ref(),
+                session_id.as_deref(),
+                last_event_id.as_deref(),
+                token.as_deref(),
+                &custom_headers,
+            )
+            .await?;
+
+        if response.status() == StatusCode::UNAUTHORIZED {
+            if let Some(fresh_token) = self
+                .refresh_after_unauthorized(token.as_deref(), response.headers())
+                .await?
+            {
+                response = self
+                    .send_get_stream_request(
+                        uri.as_ref(),
+                        session_id.as_deref(),
+                        last_event_id.as_deref(),
+                        Some(fresh_token.as_str()),
+                        &custom_headers,
+                    )
+                    .await?;
+            }
+        }
+
+        let status = response.status();
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            return Err(StreamableHttpError::ServerDoesNotSupportSse);
+        }
+        if status == StatusCode::NOT_FOUND && session_was_attached {
+            return Err(StreamableHttpError::SessionExpired);
+        }
+        if let Some(auth_err) = check_auth_challenge(status, response.headers(), &self.redactor)? {
+            return Err(auth_err);
+        }
+        if let Some(http_err) = http_status_error(status, response.headers()) {
+            return Err(http_err.into());
+        }
+        if !status.is_success() {
+            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!("HTTP {status}"),
+            )));
+        }
+
+        match response.headers().get(CONTENT_TYPE) {
+            Some(ct) => {
+                if !media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE)
+                    && !media_type_is(ct.as_bytes(), JSON_MIME_TYPE)
+                {
+                    return Err(StreamableHttpError::UnexpectedContentType(Some(
+                        String::from_utf8_lossy(ct.as_bytes()).to_string(),
+                    )));
+                }
+            }
+            None => return Err(StreamableHttpError::UnexpectedContentType(None)),
+        }
+
+        Ok(bounded_sse_stream(
+            response,
+            max_sse_event_size,
+            self.redactor.clone(),
+        ))
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.validate_uri(&uri)?;
+
+        let token = self.resolve_bearer_token(auth_header).await?;
+        let mut response = self
+            .send_delete_session_request(
+                uri.as_ref(),
+                session_id.as_ref(),
+                token.as_deref(),
+                &custom_headers,
+            )
+            .await?;
+
+        if response.status() == StatusCode::UNAUTHORIZED {
+            if let Some(fresh_token) = self
+                .refresh_after_unauthorized(token.as_deref(), response.headers())
+                .await?
+            {
+                response = self
+                    .send_delete_session_request(
+                        uri.as_ref(),
+                        session_id.as_ref(),
+                        Some(fresh_token.as_str()),
+                        &custom_headers,
+                    )
+                    .await?;
+            }
+        }
+
+        let status = response.status();
+        if status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if let Some(auth_err) = check_auth_challenge(status, response.headers(), &self.redactor)? {
+            return Err(auth_err);
+        }
+        if !status.is_success() {
+            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!("HTTP {status}"),
+            )));
+        }
+        Ok(())
+    }
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            StreamableHttpResponseLimits::default(),
+        )
+        .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let mut limits = StreamableHttpResponseLimits::default();
+        limits.max_sse_event_size = max_sse_event_size;
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            limits,
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.validate_uri(&uri)?;
+
+        let token = self.resolve_bearer_token(auth_header).await?;
+        let session_was_attached = session_id.is_some();
+        let mut response = self
+            .send_post_message_request(
+                uri.as_ref(),
+                &message,
+                session_id.as_deref(),
+                token.as_deref(),
+                &custom_headers,
+            )
+            .await?;
+
+        if response.status() == StatusCode::UNAUTHORIZED {
+            if let Some(fresh_token) = self
+                .refresh_after_unauthorized(token.as_deref(), response.headers())
+                .await?
+            {
+                response = self
+                    .send_post_message_request(
+                        uri.as_ref(),
+                        &message,
+                        session_id.as_deref(),
+                        Some(fresh_token.as_str()),
+                        &custom_headers,
+                    )
+                    .await?;
+            }
+        }
+
+        let status = response.status();
+        if let Some(auth_err) = check_auth_challenge(status, response.headers(), &self.redactor)? {
+            return Err(auth_err);
+        }
+        if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+        if status == StatusCode::NOT_FOUND && session_was_attached {
+            return Err(StreamableHttpError::SessionExpired);
+        }
+
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .map(|ct| String::from_utf8_lossy(ct.as_bytes()).to_string());
+        let is_json_response = content_type
+            .as_deref()
+            .is_some_and(|ct| media_type_is(ct.as_bytes(), JSON_MIME_TYPE));
+
+        let status_error = match (
+            http_status_error(status, response.headers()),
+            is_json_response,
+        ) {
+            (Some(err), is_json) if !is_json || status == StatusCode::TOO_MANY_REQUESTS => {
+                return Err(err.into());
+            }
+            (err, _) => err,
+        };
+
+        let content_length = response.content_length();
+        let response_session_id = response
+            .headers()
+            .get(HEADER_SESSION_ID)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let awaits_no_response = matches!(
+            message,
+            ClientJsonRpcMessage::Notification(_)
+                | ClientJsonRpcMessage::Response(_)
+                | ClientJsonRpcMessage::Error(_)
+        );
+        if status.is_success() && content_length == Some(0) && awaits_no_response {
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+
+        if !status.is_success() {
+            let is_auth_failure =
+                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+            let body = if is_json_response && !is_auth_failure {
+                match read_bounded_response(
+                    response,
+                    content_length,
+                    limits.max_json_response_size,
+                    &self.redactor,
+                )
+                .await
+                {
+                    Ok(raw_body) => {
+                        let full_body = String::from_utf8_lossy(&raw_body).into_owned();
+                        if let Some(error_message) = parse_json_rpc_error(&full_body) {
+                            if let Some(resp) = legacy_discover_response(
+                                &message,
+                                session_was_attached,
+                                status,
+                                &full_body,
+                            ) {
+                                return Ok(resp);
+                            }
+                            return Ok(StreamableHttpPostResponse::Json(
+                                error_message,
+                                response_session_id,
+                            ));
+                        }
+                        self.redactor
+                            .redact_and_bound(&full_body, limits.max_error_response_size)
+                    }
+                    Err(err @ StreamableHttpError::ResponseBodyTooLarge { .. }) => {
+                        return Err(status_error.map(StreamableHttpError::from).unwrap_or(err));
+                    }
+                    Err(StreamableHttpError::Client(_)) => {
+                        truncated_read_failure(limits.max_error_response_size)
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                let read_cap = limits
+                    .max_error_response_size
+                    .saturating_add(ERROR_REDACTION_READ_HEADROOM);
+                match read_truncated_response(response, read_cap, &self.redactor).await {
+                    Ok(raw_prefix) => self.redactor.redact_and_bound(
+                        &String::from_utf8_lossy(&raw_prefix),
+                        limits.max_error_response_size,
+                    ),
+                    Err(StreamableHttpError::Client(_)) => {
+                        truncated_read_failure(limits.max_error_response_size)
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+
+            if let Some(resp) =
+                legacy_discover_response(&message, session_was_attached, status, &body)
+            {
+                return Ok(resp);
+            }
+            if let Some(err) = status_error {
+                return Err(err.into());
+            }
+            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!("HTTP {status}: {body}"),
+            )));
+        }
+
+        match content_type.as_deref() {
+            Some(ct) if media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE) => {
+                let event_stream =
+                    bounded_sse_stream(response, limits.max_sse_event_size, self.redactor.clone());
+                Ok(StreamableHttpPostResponse::Sse(
+                    event_stream,
+                    response_session_id,
+                ))
+            }
+            Some(ct) if media_type_is(ct.as_bytes(), JSON_MIME_TYPE) => {
+                let body = read_bounded_response(
+                    response,
+                    content_length,
+                    limits.max_json_response_size,
+                    &self.redactor,
+                )
+                .await?;
+                match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
+                    Ok(parsed) => Ok(StreamableHttpPostResponse::Json(
+                        parsed,
+                        response_session_id,
+                    )),
+                    Err(err) if awaits_no_response => {
+                        tracing::warn!(
+                            error = %err,
+                            "MCP HTTP notification response was non-JSON-RPC; treating as accepted"
+                        );
+                        Ok(StreamableHttpPostResponse::Accepted)
+                    }
+                    Err(err) => Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                        json_rpc_parse_error_message(&err, &body, &self.redactor),
+                    ))),
+                }
+            }
+            _ if awaits_no_response => Ok(StreamableHttpPostResponse::Accepted),
+            _ => Err(StreamableHttpError::UnexpectedContentType(content_type)),
+        }
+    }
+}
+
+fn validate_worker_custom_header(name: &HeaderName) -> Result<(), String> {
+    if WORKER_RESERVED_HEADERS
+        .iter()
+        .any(|reserved| name.as_str().eq_ignore_ascii_case(reserved))
+    {
+        return Err(name.to_string());
+    }
+    Ok(())
+}
+
+fn collect_www_authenticate_headers(
+    headers: &HeaderMap,
+) -> Result<Vec<&str>, StreamableHttpError<McpHttpError>> {
+    let mut values = Vec::new();
+    for header in headers.get_all(WWW_AUTHENTICATE) {
+        let value = header.to_str().map_err(|_| {
+            StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
+                "invalid www-authenticate header value",
+            ))
+        })?;
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn check_auth_challenge(
+    status: StatusCode,
+    headers: &HeaderMap,
+    redactor: &SecretRedactor,
+) -> Result<Option<StreamableHttpError<McpHttpError>>, StreamableHttpError<McpHttpError>> {
+    if status == StatusCode::UNAUTHORIZED {
+        let values = collect_www_authenticate_headers(headers)?;
+        if !values.is_empty() {
+            let combined = values.join(", ");
+            return Ok(Some(StreamableHttpError::AuthRequired(
+                AuthRequiredError::new(redactor.redact(&combined)),
+            )));
+        }
+    }
+    if status == StatusCode::FORBIDDEN {
+        let values = collect_www_authenticate_headers(headers)?;
+        if !values.is_empty() {
+            let redacted_values: Vec<String> =
+                values.iter().map(|value| redactor.redact(value)).collect();
+            let scope =
+                parse_www_authenticate_headers(redacted_values.iter().map(String::as_str)).scope;
+            return Ok(Some(StreamableHttpError::InsufficientScope(
+                InsufficientScopeError::new(redacted_values.join(", "), scope),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn http_status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
+    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+        return None;
+    }
+    let retry_after = headers
+        .get(RETRY_AFTER)
+        .filter(|value| value.as_bytes().len() <= MAX_RETRY_AFTER_BYTES)
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .map(str::to_owned);
+    Some(HttpStatusError::new(status.as_u16(), retry_after))
+}
+
+fn media_type_is(value: &[u8], expected: &str) -> bool {
+    value
+        .split(|byte| *byte == b';')
+        .next()
+        .and_then(|essence| std::str::from_utf8(essence).ok())
+        .is_some_and(|essence| {
+            essence
+                .trim_matches([' ', '\t'])
+                .eq_ignore_ascii_case(expected)
+        })
+}
+
+fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {
+    match serde_json::from_str::<ServerJsonRpcMessage>(body) {
+        Ok(message @ JsonRpcMessage::Error(_)) => Some(message),
+        _ => None,
+    }
+}
+
+fn legacy_discover_response(
+    message: &ClientJsonRpcMessage,
+    session_was_attached: bool,
+    status: StatusCode,
+    body: &str,
+) -> Option<StreamableHttpPostResponse> {
+    if session_was_attached
+        || !status.is_client_error()
+        || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+    {
+        return None;
+    }
+    let ClientJsonRpcMessage::Request(request) = message else {
+        return None;
+    };
+    if !matches!(request.request, ClientRequest::DiscoverRequest(_)) {
+        return None;
+    }
+    let error = match serde_json::from_str::<ServerJsonRpcMessage>(body) {
+        Ok(ServerJsonRpcMessage::Error(error)) => error.error,
+        _ => ErrorData::invalid_request(
+            format!("server/discover rejected with HTTP {status}: {body}"),
+            None,
+        ),
+    };
+    Some(StreamableHttpPostResponse::Json(
+        ServerJsonRpcMessage::error(error, Some(request.id.clone())),
+        None,
+    ))
+}
+
+fn truncated_read_failure(max_error_response_size: usize) -> String {
+    BODY_READ_FAILURE[..BODY_READ_FAILURE.len().min(max_error_response_size)].to_owned()
+}
+
+fn json_rpc_parse_error_message(
+    err: &serde_json::Error,
+    body: &[u8],
+    redactor: &SecretRedactor,
+) -> String {
+    let preview = if body.is_empty() {
+        "<empty>".to_string()
+    } else {
+        redactor.redact_and_bound(&String::from_utf8_lossy(body), JSON_RPC_BODY_PREVIEW_LEN)
+    };
+    format!("could not parse JSON response as ServerJsonRpcMessage: {err}: {preview}")
+}
+
+async fn read_bounded_response(
+    mut response: reqwest::Response,
+    content_length: Option<u64>,
+    max_size: usize,
+    redactor: &SecretRedactor,
+) -> Result<Vec<u8>, StreamableHttpError<McpHttpError>> {
+    if content_length.is_some_and(|len| len > max_size as u64) {
+        return Err(StreamableHttpError::ResponseBodyTooLarge { max_size });
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        StreamableHttpError::Client(McpHttpError::Request(redactor.redact(&err.to_string())))
+    })? {
+        if chunk.len() > max_size.saturating_sub(body.len()) {
+            return Err(StreamableHttpError::ResponseBodyTooLarge { max_size });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn read_truncated_response(
+    mut response: reqwest::Response,
+    max_size: usize,
+    redactor: &SecretRedactor,
+) -> Result<Vec<u8>, StreamableHttpError<McpHttpError>> {
+    let mut body = Vec::new();
+    while body.len() < max_size {
+        let Some(chunk) = response.chunk().await.map_err(|err| {
+            StreamableHttpError::Client(McpHttpError::Request(redactor.redact(&err.to_string())))
+        })?
+        else {
+            break;
+        };
+        let take = chunk.len().min(max_size - body.len());
+        body.extend_from_slice(&chunk[..take]);
+    }
+    Ok(body)
+}
+
+#[derive(Debug)]
+struct SseEventSizeLimiter {
+    max_size: usize,
+    retained_size: usize,
+    line_size: usize,
+    line_is_comment: bool,
+    previous_was_cr: bool,
+}
+
+impl SseEventSizeLimiter {
+    fn new(max_size: usize) -> Self {
+        Self {
+            max_size,
+            retained_size: 0,
+            line_size: 0,
+            line_is_comment: false,
+            previous_was_cr: false,
+        }
+    }
+
+    fn observe(&mut self, chunk: &[u8]) -> Result<(), ()> {
+        for &byte in chunk {
+            if self.previous_was_cr {
+                self.previous_was_cr = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' => {
+                    self.finish_line()?;
+                    self.previous_was_cr = true;
+                }
+                b'\n' => self.finish_line()?,
+                _ => {
+                    if self.line_size == 0 {
+                        self.line_is_comment = byte == b':';
+                    }
+                    self.line_size = self.line_size.saturating_add(1);
+                    self.check_limit()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_line(&mut self) -> Result<(), ()> {
+        if self.line_size == 0 {
+            self.retained_size = 0;
+        } else if !self.line_is_comment {
+            self.retained_size = self
+                .retained_size
+                .saturating_add(self.line_size)
+                .saturating_add(1);
+        }
+        self.line_size = 0;
+        self.line_is_comment = false;
+        self.check_limit()
+    }
+
+    fn check_limit(&self) -> Result<(), ()> {
+        if self.retained_size.saturating_add(self.line_size) > self.max_size {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn bounded_sse_stream(
+    response: reqwest::Response,
+    max_event_size: usize,
+    redactor: SecretRedactor,
+) -> BoxStream<'static, Result<Sse, SseError>> {
+    let chunk_stream = stream::unfold(
+        (
+            response,
+            SseEventSizeLimiter::new(max_event_size),
+            redactor,
+            false,
+        ),
+        |(mut resp, mut limiter, redactor, failed)| async move {
+            if failed {
+                return None;
+            }
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if limiter.observe(&chunk).is_err() {
+                        Some((
+                            Err(BoundedSseStreamError::EventTooLarge {
+                                max_size: limiter.max_size,
+                            }),
+                            (resp, limiter, redactor, true),
+                        ))
+                    } else {
+                        Some((Ok(chunk), (resp, limiter, redactor, false)))
+                    }
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    let msg = redactor.redact(&err.to_string());
+                    Some((
+                        Err(BoundedSseStreamError::Source(msg)),
+                        (resp, limiter, redactor, true),
+                    ))
+                }
+            }
+        },
+    );
+    SseStream::from_bytes_stream(chunk_stream).boxed()
+}

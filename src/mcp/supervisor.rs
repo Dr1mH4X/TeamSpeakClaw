@@ -9,6 +9,9 @@ use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, Tool as RmcpTool,
 };
 use rmcp::service::{NotificationContext, Peer, RoleClient, RunningService, ServiceError};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
 use rmcp::transport::TokioChildProcess;
 use rmcp::ClientHandler;
 use serde_json::Value;
@@ -26,7 +29,9 @@ use crate::config::mcp::{
 };
 use crate::config::{McpServerConfig, McpTransport};
 use crate::mcp::content::{render_call_tool_result, sanitize_external_text, McpCallOutput};
+use crate::mcp::http_transport::McpHttpClient;
 use crate::mcp::naming::public_tool_name;
+use crate::mcp::oauth::OAuthTokenProvider;
 use crate::mcp::redact::SecretRedactor;
 
 const CATALOG_SUMMARY_MAX_CHARS: usize = 160;
@@ -176,7 +181,10 @@ impl ClientHandler for McpClientHandler {
 
 enum ResolvedServerTransport {
     Stdio(ParsedStdioCommand),
-    StreamableHttp { url: Url },
+    StreamableHttp {
+        url: Url,
+        oauth: Option<Arc<OAuthTokenProvider>>,
+    },
 }
 
 struct ServerRuntimeSnapshot {
@@ -213,9 +221,21 @@ impl ServerSlot {
             }
             McpTransport::StreamableHttp => {
                 let url = normalize_mcp_http_url(&config.url)?;
+                let oauth = if !config.client_id.trim().is_empty()
+                    && !config.client_secret.trim().is_empty()
+                {
+                    Some(Arc::new(OAuthTokenProvider::new(
+                        url.clone(),
+                        config.client_id.clone(),
+                        config.client_secret.clone(),
+                        redactor.clone(),
+                    )?))
+                } else {
+                    None
+                };
                 (
                     String::new(),
-                    ResolvedServerTransport::StreamableHttp { url },
+                    ResolvedServerTransport::StreamableHttp { url, oauth },
                 )
             }
         };
@@ -929,11 +949,39 @@ async fn connect_and_sync(
                 }
             }
         }
-        ResolvedServerTransport::StreamableHttp { url } => {
-            return Err(format!(
-                "streamable-http MCP transport is not enabled yet for {}",
-                url.origin().ascii_serialization()
-            ));
+        ResolvedServerTransport::StreamableHttp { url, oauth } => {
+            let http_client = McpHttpClient::new(oauth.clone(), slot.redactor.clone())
+                .map_err(|err| slot.redactor.redact(&err.to_string()))?;
+            let transport_cfg =
+                StreamableHttpClientTransportConfig::with_uri(url.as_str().to_string());
+            let transport = StreamableHttpClientTransport::with_client(http_client, transport_cfg);
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let serve_result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    return Err("shutdown requested during MCP HTTP handshake".to_string());
+                }
+                res = tokio::time::timeout(
+                    remaining,
+                    rmcp::service::serve_client_with_ct(handler, transport, service_ct.clone()),
+                ) => res,
+            };
+
+            match serve_result {
+                Ok(Ok(service)) => (service, None),
+                Ok(Err(err)) => {
+                    service_ct.cancel();
+                    return Err(slot.redactor.redact(&format!("handshake failed: {err}")));
+                }
+                Err(_) => {
+                    service_ct.cancel();
+                    return Err(format!(
+                        "startup handshake timed out after {}s",
+                        timeout.as_secs().max(1)
+                    ));
+                }
+            }
         }
     };
 
