@@ -30,14 +30,14 @@ impl Tool for PokeClient {
         "poke_client"
     }
     fn description(&self) -> &'static str {
-        "Send a poke (notification) to a client."
+        "Poke a TS client."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "clid": { "type": "integer", "description": "The client ID to poke." },
-                "msg": { "type": "string", "description": "The message to send." }
+                "clid": { "type": "integer" },
+                "msg": { "type": "string" }
             },
             "required": ["clid", "msg"]
         })
@@ -91,9 +91,9 @@ impl Tool for SendMessage {
 
     fn description(&self) -> &'static str {
         if self.writable_connectors.is_empty() {
-            "Send a text message to TeamSpeak (private, channel, or server)."
+            "Send text to TeamSpeak."
         } else {
-            "Send a text message to TeamSpeak (using mode) or a writable IM connector (using connector and chat_id)."
+            "Send text to TS (mode) or writable IM (connector+chat_id)."
         }
     }
 
@@ -102,18 +102,14 @@ impl Tool for SendMessage {
             return json!({
                 "type": "object",
                 "properties": {
-                    "msg": {
-                        "type": "string",
-                        "description": "Non-empty message text to send."
-                    },
+                    "msg": { "type": "string" },
                     "mode": {
                         "type": "string",
-                        "enum": ["private", "channel", "server"],
-                        "description": "TeamSpeak target mode."
+                        "enum": ["private", "channel", "server"]
                     },
                     "clid": {
                         "type": "integer",
-                        "description": "TeamSpeak client ID; required when mode is 'private'."
+                        "description": "Required for private."
                     }
                 },
                 "required": ["msg", "mode"]
@@ -123,27 +119,24 @@ impl Tool for SendMessage {
         json!({
             "type": "object",
             "properties": {
-                "msg": {
-                    "type": "string",
-                    "description": "Non-empty message text to send."
-                },
+                "msg": { "type": "string" },
                 "mode": {
                     "type": "string",
                     "enum": ["private", "channel", "server"],
-                    "description": "TeamSpeak target mode. Mutually exclusive with connector."
+                    "description": "TS mode; not with connector."
                 },
                 "clid": {
                     "type": "integer",
-                    "description": "TeamSpeak client ID; required when mode is 'private'."
+                    "description": "Required for private."
                 },
                 "connector": {
                     "type": "string",
                     "enum": self.writable_connectors,
-                    "description": "Target writable IM connector ID. Mutually exclusive with mode."
+                    "description": "IM ID; not with mode."
                 },
                 "chat_id": {
                     "type": "string",
-                    "description": "Authorized target IM chat ID; required when connector is set."
+                    "description": "Required with connector."
                 }
             },
             "required": ["msg"]
@@ -260,6 +253,7 @@ mod tests {
             ts_adapter: None,
             connectors,
             caller_id: 1,
+            caller_uid: String::new(),
             caller_name: "Alice".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,

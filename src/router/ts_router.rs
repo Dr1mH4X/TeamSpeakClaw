@@ -8,6 +8,7 @@ use crate::adapter::reconnect::drain_managed_tasks;
 use crate::config::AppConfig;
 use crate::llm::context::SessionSource;
 use crate::llm::LlmEngine;
+use crate::memory::{MemoryStore, PlatformKey};
 use crate::permission::PermissionGate;
 use crate::router::{
     ts_caller_admission_uid, ts_caller_session_uid, ReplyPolicy, RouterContext, TurnError,
@@ -33,6 +34,7 @@ pub struct EventRouter {
     connectors: Option<Arc<ConnectorRegistry>>,
     voice_bridge_state: BridgeReadiness,
     voice_audio: crate::tools::VoiceAudioHandles,
+    memory: Option<Arc<MemoryStore>>,
     subscriptions: Arc<Mutex<Option<MainSubscriptions>>>,
     ui: Ui,
 }
@@ -52,6 +54,7 @@ impl EventRouter {
             llm,
             registry,
             voice_audio,
+            memory,
             ui,
         } = context;
 
@@ -64,6 +67,7 @@ impl EventRouter {
             connectors,
             voice_bridge_state,
             voice_audio,
+            memory,
             subscriptions: Arc::new(Mutex::new(Some(MainSubscriptions {
                 events: event_rx,
                 disconnected: disconnect_rx,
@@ -201,21 +205,25 @@ impl EventRouter {
         let groups = auth.server_groups;
         let channel_group_id = auth.channel_group_id;
         let resolved_uid = auth.uid;
-
+        let session_uid = ts_caller_session_uid(
+            &resolved_uid,
+            &ts_caller_admission_uid(&event.invoker_uid, event.invoker_id),
+        );
         let source = SessionSource::TeamSpeak {
-            uid: ts_caller_session_uid(
-                &resolved_uid,
-                &ts_caller_admission_uid(&event.invoker_uid, event.invoker_id),
-            ),
+            uid: session_uid.clone(),
         };
         let (online_clients, invoker_channel) =
             self.adapter.list_clients_json(event.invoker_id).await;
+        let caller_key = PlatformKey::for_ts(&session_uid);
+        let hot_memory =
+            crate::router::build_turn_extras(self.memory.as_ref(), caller_key.as_ref()).await;
 
-        let user_ctx = crate::prompt::context::ts_context(
+        let user_ctx = crate::prompt::context::ts_context_with_extras(
             &event.invoker_name,
             event.invoker_id,
             invoker_channel,
             &online_clients,
+            hot_memory.as_deref(),
         );
 
         let allowed_tools = self.gate.get_allowed_tools(&groups, channel_group_id);
@@ -266,6 +274,7 @@ impl EventRouter {
                         TsCaller {
                             adapter: self.adapter.clone(),
                             caller_id: event.invoker_id,
+                            caller_uid: session_uid.clone(),
                             caller_name: event.invoker_name.clone(),
                             caller_groups: groups.clone(),
                             caller_channel_group_id: channel_group_id,

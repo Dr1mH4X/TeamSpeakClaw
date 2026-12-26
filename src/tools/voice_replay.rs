@@ -186,8 +186,7 @@ impl Tool for VoiceReplay {
     }
 
     fn description(&self) -> &'static str {
-        "Replay recent TeamSpeak voice audio from the recording window. \
-         action=replay; optional seconds (0..=120) and speaker."
+        "Replay recent TS voice audio."
     }
 
     fn parameters(&self) -> Value {
@@ -196,16 +195,17 @@ impl Tool for VoiceReplay {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["replay"],
-                    "description": "replay"
+                    "enum": ["replay"]
                 },
                 "seconds": {
                     "type": "integer",
-                    "description": "Replay length in seconds; legal range 0..=120, then clamped to window_secs."
+                    "minimum": 0,
+                    "maximum": MAX_REPLAY_SECONDS,
+                    "description": "Clamped to window."
                 },
                 "speaker": {
                     "type": "string",
-                    "description": "Exact speaker nickname in the window; ambiguous/missing returns candidates."
+                    "description": "Exact nickname; unmatched lists candidates."
                 }
             },
             "required": ["action"]
@@ -486,6 +486,7 @@ mod tests {
             ts_adapter: None,
             connectors: None,
             caller_id: 1,
+            caller_uid: String::new(),
             caller_name: "tester".into(),
             caller_groups: vec![],
             caller_channel_group_id: 0,

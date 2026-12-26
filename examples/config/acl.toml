@@ -36,6 +36,8 @@
 #   - web_fetch: 抓取指定公网 HTTP(S) URL 的正文
 #   - voice_replay: 回放最近语音窗口
 #   - mcp_tools: 外部 MCP 工具目录与按需加载入口（拥有 "*" 或任一 mcp:<server>:* / mcp:<server>:<raw_tool> 权限时自动暴露）
+#   - memory: 读写持久化记忆（跨平台身份绑定与修改他人档案需另授 memory:bind 或 "*"）
+#   - memory:bind: 在 memory 基础上允许跨平台身份绑定与修改他人档案
 
 # 6 Server Admin：全部技能，并可对受保护组的成员执行踢出/封禁
 [[rules]]
@@ -53,7 +55,8 @@ allowed_tools = [
   "send_message",
   "get_client_info",
   "music_control",
-  "voice_replay"
+  "voice_replay",
+  "memory"
 ]
 can_target_admins = false
 
@@ -78,7 +81,8 @@ allowed_tools = [
   "get_client_info",
   "music_control",
   "kick_client",
-  "voice_replay"
+  "voice_replay",
+  "memory"
 ]
 can_target_admins = false
 

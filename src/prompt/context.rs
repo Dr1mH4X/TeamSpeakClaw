@@ -7,6 +7,11 @@ use crate::config::im::ImCallerOrigin;
 pub mod field_order {
     pub const CALLER: i32 = 100;
     pub const ONLINE: i32 = 200;
+    pub const MEMORY: i32 = 300;
+}
+
+fn optional_non_empty(text: Option<&str>) -> &str {
+    text.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("")
 }
 
 /// 有序命名字段集合：文本为空的字段被丢弃，其余按 `(order, name)` 升序以换行拼接
@@ -38,7 +43,19 @@ impl RuntimeContext {
 }
 
 /// TeamSpeak 调用者与在线名单快照；`online` 是 `list_clients_json` 的 JSON 数组文本
+#[cfg(test)]
 pub fn ts_context(invoker_name: &str, clid: u32, channel_id: u64, online: &str) -> String {
+    ts_context_with_extras(invoker_name, clid, channel_id, online, None)
+}
+
+/// TeamSpeak 运行期上下文快照，支持可选的记忆字段
+pub fn ts_context_with_extras(
+    invoker_name: &str,
+    clid: u32,
+    channel_id: u64,
+    online: &str,
+    memory: Option<&str>,
+) -> String {
     RuntimeContext::new()
         .field(
             "invoker",
@@ -48,11 +65,23 @@ pub fn ts_context(invoker_name: &str, clid: u32, channel_id: u64, online: &str) 
             ),
         )
         .field("online", field_order::ONLINE, format!("Online: {online}"))
+        .field("memory", field_order::MEMORY, optional_non_empty(memory))
         .render()
 }
 
 /// 外部 IM 连接器调用者与（可选的）TeamSpeak 在线名单快照
+#[cfg(test)]
 pub fn im_context(origin: &ImCallerOrigin, sender_name: &str, online: &str) -> String {
+    im_context_with_extras(origin, sender_name, online, None)
+}
+
+/// 外部 IM 连接器运行期上下文快照，支持可选的记忆字段
+pub fn im_context_with_extras(
+    origin: &ImCallerOrigin,
+    sender_name: &str,
+    online: &str,
+    memory: Option<&str>,
+) -> String {
     let caller = format!(
         "User: {sender_name} (platform: {}, connector: {}, sender_id: {}, chat_kind: {}, chat_id: {})",
         origin.platform.as_str(),
@@ -69,6 +98,7 @@ pub fn im_context(origin: &ImCallerOrigin, sender_name: &str, online: &str) -> S
     RuntimeContext::new()
         .field("caller", field_order::CALLER, caller)
         .field("online", field_order::ONLINE, online)
+        .field("memory", field_order::MEMORY, optional_non_empty(memory))
         .render()
 }
 
@@ -78,13 +108,25 @@ mod tests {
     use crate::config::{ChatKind, ConnectorPlatform};
 
     #[test]
+    fn field_order_constants_satisfy_caller_online_memory_order() {
+        assert_eq!(field_order::CALLER, 100);
+        assert_eq!(field_order::ONLINE, 200);
+        assert_eq!(field_order::MEMORY, 300);
+        const {
+            assert!(field_order::CALLER < field_order::ONLINE);
+            assert!(field_order::ONLINE < field_order::MEMORY);
+        }
+    }
+
+    #[test]
     fn fields_render_in_order_and_empty_fields_are_dropped() {
         let rendered = RuntimeContext::new()
+            .field("memory", field_order::MEMORY, "Memory: fact")
             .field("online", field_order::ONLINE, "Online: []")
             .field("invoker", field_order::CALLER, "invoker: {}")
             .field("note", 150, "")
             .render();
-        assert_eq!(rendered, "invoker: {}\nOnline: []");
+        assert_eq!(rendered, "invoker: {}\nOnline: []\nMemory: fact");
     }
 
     #[test]
@@ -93,6 +135,31 @@ mod tests {
         assert_eq!(
             rendered,
             "invoker: {\"name\":\"alice\",\"clid\":7,\"channel_id\":42}\nOnline: [{\"name\":\"alice\"}]"
+        );
+    }
+
+    #[test]
+    fn ts_context_with_extras_orders_fields_and_omits_empty_extras() {
+        let base = ts_context("alice", 7, 42, r#"[{"name":"alice"}]"#);
+        assert_eq!(
+            ts_context_with_extras("alice", 7, 42, r#"[{"name":"alice"}]"#, None),
+            base
+        );
+        assert_eq!(
+            ts_context_with_extras("alice", 7, 42, r#"[{"name":"alice"}]"#, Some("  \n\t ")),
+            base
+        );
+
+        let full = ts_context_with_extras(
+            "alice",
+            7,
+            42,
+            r#"[{"name":"alice"}]"#,
+            Some("Memory:\n[Channel]\n- note"),
+        );
+        assert_eq!(
+            full,
+            "invoker: {\"name\":\"alice\",\"clid\":7,\"channel_id\":42}\nOnline: [{\"name\":\"alice\"}]\nMemory:\n[Channel]\n- note"
         );
     }
 
@@ -120,6 +187,41 @@ mod tests {
         assert_eq!(
             im_context(&dm_origin, "bob", r#"[{"name":"alice"}]"#),
             "User: bob (platform: satori, connector: satori-qq, sender_id: u-1, chat_kind: private, chat_id: private:u-1)\nOnline: [{\"name\":\"alice\"}]"
+        );
+    }
+
+    #[test]
+    fn im_context_with_extras_orders_fields_and_omits_empty_or_whitespace_extras() {
+        let origin = ImCallerOrigin {
+            connector_id: "tg-main".to_string(),
+            platform: ConnectorPlatform::Telegram,
+            chat_kind: ChatKind::Group,
+            chat_id: "-10020002".to_string(),
+            sender_id: "10001".to_string(),
+        };
+        let base_no_online = im_context(&origin, "bob", "");
+        assert_eq!(
+            im_context_with_extras(&origin, "bob", "", None),
+            base_no_online
+        );
+        assert_eq!(
+            im_context_with_extras(&origin, "bob", "", Some("   ")),
+            base_no_online
+        );
+
+        assert_eq!(
+            im_context_with_extras(&origin, "bob", "", Some("Memory: prefers concise replies")),
+            "User: bob (platform: telegram, connector: tg-main, sender_id: 10001, chat_kind: group, chat_id: -10020002)\nMemory: prefers concise replies"
+        );
+
+        assert_eq!(
+            im_context_with_extras(
+                &origin,
+                "bob",
+                r#"[{"name":"alice"}]"#,
+                Some("Memory: prefers concise replies"),
+            ),
+            "User: bob (platform: telegram, connector: tg-main, sender_id: 10001, chat_kind: group, chat_id: -10020002)\nOnline: [{\"name\":\"alice\"}]\nMemory: prefers concise replies"
         );
     }
 }

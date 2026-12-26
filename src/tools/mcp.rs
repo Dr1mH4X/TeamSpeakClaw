@@ -57,7 +57,7 @@ impl Tool for McpTools {
     }
 
     fn description(&self) -> &'static str {
-        "Discover and load authorized external MCP tools for this turn. Call action='list' to browse tools and server status, then action='load' with public tool names before calling them."
+        "List/load authorized MCP tools for this turn: call 'list' first, then 'load' with public names before calling them."
     }
 
     fn parameters(&self) -> Value {
@@ -66,22 +66,21 @@ impl Tool for McpTools {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "load"],
-                    "description": "'list' browses authorized tools and server status; 'load' enables tools for this turn."
+                    "enum": ["list", "load"]
                 },
                 "server": {
                     "type": "string",
-                    "description": "Exact MCP server name filter for 'list'."
+                    "description": "Server filter (list)."
                 },
                 "query": {
                     "type": "string",
-                    "description": "Case-insensitive substring filter for 'list'."
+                    "description": "Substring filter (list)."
                 },
                 "tools": {
                     "type": "array",
                     "minItems": 1,
                     "items": { "type": "string" },
-                    "description": "Non-empty public tool names from 'list' (required for 'load')."
+                    "description": "Public names from list (load)."
                 }
             },
             "required": ["action"],

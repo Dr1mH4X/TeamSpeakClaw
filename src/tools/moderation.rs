@@ -62,14 +62,14 @@ impl Tool for KickClient {
         "kick_client"
     }
     fn description(&self) -> &'static str {
-        "Kick a client from the server."
+        "Kick a TS client."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "clid": { "type": "integer", "description": "The client ID to kick." },
-                "reason": { "type": "string", "description": "Kick reason." }
+                "clid": { "type": "integer" },
+                "reason": { "type": "string" }
             },
             "required": ["clid"]
         })
@@ -94,15 +94,15 @@ impl Tool for BanClient {
         "ban_client"
     }
     fn description(&self) -> &'static str {
-        "Ban a client from the server."
+        "Ban a TS client (destructive)."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "clid": { "type": "integer", "description": "The client ID to ban." },
-                "time": { "type": "integer", "description": "Ban duration in seconds (0 for permanent)." },
-                "reason": { "type": "string", "description": "Ban reason." }
+                "clid": { "type": "integer" },
+                "time": { "type": "integer", "description": "Seconds (0=permanent)." },
+                "reason": { "type": "string" }
             },
             "required": ["clid", "time"]
         })
@@ -131,15 +131,15 @@ impl Tool for MoveClient {
     }
 
     fn description(&self) -> &'static str {
-        "Move a client to another channel."
+        "Move a TS client to a channel."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "clid": { "type": "integer", "description": "The client ID to move." },
-                "channel_id": { "type": "integer", "description": "The target channel ID." }
+                "clid": { "type": "integer" },
+                "channel_id": { "type": "integer" }
             },
             "required": ["clid", "channel_id"]
         })
@@ -176,6 +176,7 @@ mod tests {
             ts_adapter: None,
             connectors: None,
             caller_id: 0,
+            caller_uid: String::new(),
             caller_name: "tg-user".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,

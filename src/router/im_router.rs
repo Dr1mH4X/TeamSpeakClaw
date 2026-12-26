@@ -15,6 +15,7 @@ use crate::adapter::reconnect::drain_managed_tasks;
 use crate::config::{AppConfig, ImConnectorConfig};
 use crate::llm::context::SessionSource;
 use crate::llm::LlmEngine;
+use crate::memory::{MemoryStore, PlatformKey};
 use crate::permission::PermissionGate;
 use crate::router::{
     strip_trigger_prefix, TurnError, TurnInput, TurnPermit, TurnRequest, TurnSession, TurnSink,
@@ -32,6 +33,7 @@ pub struct ImRouter {
     llm: Arc<LlmEngine>,
     registry: Arc<ToolRegistry>,
     ts_adapter: Option<Arc<TsAdapter>>,
+    memory: Option<Arc<MemoryStore>>,
     ui: Ui,
 }
 
@@ -52,8 +54,14 @@ impl ImRouter {
             llm,
             registry,
             ts_adapter,
+            memory: None,
             ui,
         }
+    }
+
+    pub fn with_memory(mut self, memory: Option<Arc<MemoryStore>>) -> Self {
+        self.memory = memory;
+        self
     }
 
     /// 并发消费所有已启用连接器的事件，直至 `shutdown` 取消；任何单个连接器的事件流关闭都不会向上传播错误。
@@ -197,7 +205,15 @@ impl ImRouter {
             chat_id: event.chat_id.clone(),
             sender_id: event.sender_id.clone(),
         };
-        let user_ctx = crate::prompt::context::im_context(&origin, &event.sender_name, &online);
+        let caller_key = PlatformKey::for_im(&origin.connector_id, &origin.sender_id);
+        let hot_memory =
+            crate::router::build_turn_extras(self.memory.as_ref(), caller_key.as_ref()).await;
+        let user_ctx = crate::prompt::context::im_context_with_extras(
+            &origin,
+            &event.sender_name,
+            &online,
+            hot_memory.as_deref(),
+        );
         let allowed_tools = self.gate.get_allowed_tools(&caller_groups, 0);
         debug!(
             connector_id = %event.connector_id,

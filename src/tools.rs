@@ -1,6 +1,7 @@
 pub mod communication;
 pub mod information;
 pub mod mcp;
+pub mod memory;
 pub mod moderation;
 pub mod music;
 pub mod voice_audio;
@@ -18,7 +19,10 @@ use crate::config::AppConfig;
 use crate::config::MusicBackendConfig;
 use crate::llm::ToolCall;
 use crate::mcp::{McpCallError, McpManager};
-use crate::permission::{has_any_mcp_permission, is_mcp_tool_allowed, PermissionGate};
+use crate::memory::MemoryStore;
+use crate::permission::{
+    has_any_mcp_permission, is_mcp_tool_allowed, is_memory_allowed, PermissionGate,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -43,12 +47,13 @@ pub(crate) fn required_u32(args: &Value, name: &str) -> Result<u32> {
 }
 
 pub(crate) fn is_tool_allowed(name: &str, allowed_tools: &[String]) -> bool {
-    if name == "mcp_tools" {
-        return has_any_mcp_permission(allowed_tools);
+    match name {
+        "mcp_tools" => has_any_mcp_permission(allowed_tools),
+        "memory" => is_memory_allowed(allowed_tools),
+        _ => allowed_tools
+            .iter()
+            .any(|allowed| allowed == "*" || allowed == name),
     }
-    allowed_tools
-        .iter()
-        .any(|allowed| allowed == "*" || allowed == name)
 }
 
 /// 按 UTF-8 字符边界截断文本；超过 `max_chars` 时取前 `max_chars` 个字符并追加省略号。
@@ -115,6 +120,7 @@ pub struct UnifiedExecutionContext {
     pub ts_adapter: Option<Arc<TsAdapter>>,
     pub connectors: Option<Arc<ConnectorRegistry>>,
     pub caller_id: u32,
+    pub caller_uid: String,
     pub caller_name: String,
     pub caller_groups: Vec<u32>,
     pub caller_channel_group_id: u32,
@@ -127,6 +133,7 @@ pub struct UnifiedExecutionContext {
 pub struct TsCaller {
     pub adapter: Arc<TsAdapter>,
     pub caller_id: u32,
+    pub caller_uid: String,
     pub caller_name: String,
     pub caller_groups: Vec<u32>,
     pub caller_channel_group_id: u32,
@@ -149,6 +156,7 @@ impl UnifiedExecutionContext {
             ts_adapter: Some(caller.adapter),
             connectors: caller.connectors,
             caller_id: caller.caller_id,
+            caller_uid: caller.caller_uid,
             caller_name: caller.caller_name,
             caller_groups: caller.caller_groups,
             caller_channel_group_id: caller.caller_channel_group_id,
@@ -164,6 +172,7 @@ impl UnifiedExecutionContext {
             ts_adapter: caller.ts_adapter,
             connectors: Some(caller.connectors),
             caller_id: 0,
+            caller_uid: String::new(),
             caller_name: caller.caller_name,
             caller_groups: caller.caller_groups,
             caller_channel_group_id: 0,
@@ -182,6 +191,7 @@ pub struct ToolContext {
     pub config: Arc<AppConfig>,
     pub voice_audio: VoiceAudioHandles,
     pub mcp: Option<Arc<McpManager>>,
+    pub memory: Option<Arc<MemoryStore>>,
 }
 
 impl ToolContext {
@@ -374,11 +384,13 @@ impl ToolRegistry {
         config: Arc<AppConfig>,
         voice_audio: VoiceAudioHandles,
         mcp: Option<Arc<McpManager>>,
+        memory: Option<Arc<MemoryStore>>,
     ) -> Self {
         let ctx = ToolContext {
             config,
             voice_audio,
             mcp: mcp.clone(),
+            memory,
         };
         let reg = Self {
             tools: DashMap::new(),
@@ -840,6 +852,9 @@ static DEFAULT_TOOLS: &[(&str, ToolFactory)] = &[
     ("mcp_tools", |ctx| {
         Box::new(mcp::McpTools::new(ctx.mcp.clone())) as Box<dyn Tool>
     }),
+    ("memory", |ctx| {
+        Box::new(memory::MemoryTool::new(ctx.memory.clone())) as Box<dyn Tool>
+    }),
 ];
 
 #[cfg(test)]
@@ -875,6 +890,7 @@ mod tests {
             ts_adapter: None,
             connectors: None,
             caller_id: 1,
+            caller_uid: String::new(),
             caller_name: "test".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
@@ -949,6 +965,7 @@ mod tests {
             }),
             voice_audio: VoiceAudioHandles::default(),
             mcp: None,
+            memory: None,
         };
         let acl_example = include_str!("../examples/config/acl.toml");
         let zh_config_doc = include_str!("../website/docs/configuration.md");
@@ -1009,6 +1026,7 @@ mod tests {
             ts_adapter: None,
             connectors: None,
             caller_id: 1,
+            caller_uid: String::new(),
             caller_name: "tester".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
@@ -1034,7 +1052,7 @@ mod tests {
             }),
             ..AppConfig::default()
         });
-        ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), None)
+        ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), None, None)
     }
 
     #[tokio::test]
@@ -1382,15 +1400,27 @@ mod tests {
         assert!(!fitted_non_web.contains("(ordinary note)"));
     }
 
-    #[test]
-    fn all_tool_schemas_obey_shape_order_and_size_budgets() {
+    #[tokio::test]
+    async fn all_tool_schemas_obey_shape_order_and_size_budgets() {
         use crate::config::web_search::{SearchProvider, WebSearchConfig};
-        use crate::config::{McpTransport, VoiceReplayConfig};
+        use crate::config::{McpTransport, MemoryConfig, VoiceReplayConfig};
         use crate::mcp::{McpCallOutput, McpServerState, McpServerStatus};
 
         const MAX_SINGLE_TOOL_SCHEMA_CHARS: usize = 2_500;
         const MAX_MCP_TOOLS_SCHEMA_CHARS: usize = 1_000;
+        const MAX_MEMORY_TOOL_SCHEMA_CHARS: usize = 950;
         const MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS: usize = 8_000;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = TempDir(
+            std::env::temp_dir().join(format!("tsc-schema-budget-{}", uuid::Uuid::new_v4())),
+        );
+        let memory_store = Arc::new(MemoryStore::open(temp_dir.0.clone()).await.unwrap());
 
         let mock_mcp = Arc::new(McpManager::for_mock_servers(
             vec![McpServerStatus {
@@ -1490,24 +1520,33 @@ mod tests {
                             ..VoiceReplayConfig::default()
                         },
                         web_search: WebSearchConfig { provider },
+                        memory: MemoryConfig { enabled: true },
                         ..AppConfig::default()
                     });
                     let registry = ToolRegistry::with_defaults(
                         config,
                         VoiceAudioHandles::default(),
                         Some(mock_mcp.clone()),
+                        Some(memory_store.clone()),
                     );
                     let schemas = registry.to_tool_schemas(&["*".to_string()]);
                     assert_eq!(schemas.len(), DEFAULT_TOOLS.len());
+                    assert_eq!(schemas.len(), 12);
 
                     let mut prev_name: Option<&str> = None;
                     for schema in &schemas {
                         let name = assert_valid_schema(schema);
+                        let chars = schema.to_string().chars().count();
                         if name == "mcp_tools" {
-                            let mcp_chars = schema.to_string().chars().count();
                             assert!(
-                                mcp_chars <= MAX_MCP_TOOLS_SCHEMA_CHARS,
-                                "mcp_tools compact schema is {mcp_chars} chars (budget <= {MAX_MCP_TOOLS_SCHEMA_CHARS})"
+                                chars <= MAX_MCP_TOOLS_SCHEMA_CHARS,
+                                "mcp_tools compact schema is {chars} chars (budget <= {MAX_MCP_TOOLS_SCHEMA_CHARS})"
+                            );
+                        }
+                        if name == "memory" {
+                            assert!(
+                                chars <= MAX_MEMORY_TOOL_SCHEMA_CHARS,
+                                "memory compact schema is {chars} chars (budget <= {MAX_MEMORY_TOOL_SCHEMA_CHARS})"
                             );
                         }
                         if let Some(prev) = prev_name {
@@ -1528,6 +1567,18 @@ mod tests {
                 }
             }
         }
+
+        // 校验 memory:bind 子权限自动暴露常驻工具，且停用时不注册
+        assert!(is_tool_allowed("memory", &["memory:bind".to_string()]));
+        assert!(!is_tool_allowed("memory", &["web_search".to_string()]));
+
+        let disabled_reg = ToolRegistry::with_defaults(
+            Arc::new(AppConfig::default()),
+            VoiceAudioHandles::default(),
+            None,
+            None,
+        );
+        assert!(!disabled_reg.list_tools().contains(&"memory".to_string()));
 
         for module in music::MusicModule::ALL {
             let schema = module.schema();
@@ -1611,7 +1662,7 @@ mod tests {
 
         let config = Arc::new(AppConfig::default());
         let reg_none =
-            ToolRegistry::with_defaults(config.clone(), VoiceAudioHandles::default(), None);
+            ToolRegistry::with_defaults(config.clone(), VoiceAudioHandles::default(), None, None);
         assert!(!reg_none.list_tools().contains(&"mcp_tools".to_string()));
         assert!(reg_none
             .to_tool_schemas(&["*".to_string()])
@@ -1636,6 +1687,7 @@ mod tests {
             config.clone(),
             VoiceAudioHandles::default(),
             Some(empty_mcp),
+            None,
         );
         assert!(!reg_empty.list_tools().contains(&"mcp_tools".to_string()));
         let not_found_entry = reg_empty
@@ -1673,8 +1725,12 @@ mod tests {
                 })
             })
         }));
-        let reg_active =
-            ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), Some(active_mcp));
+        let reg_active = ToolRegistry::with_defaults(
+            config,
+            VoiceAudioHandles::default(),
+            Some(active_mcp),
+            None,
+        );
         assert!(reg_active.list_tools().contains(&"mcp_tools".to_string()));
     }
 
@@ -1701,6 +1757,7 @@ mod tests {
             Arc::new(AppConfig::default()),
             VoiceAudioHandles::default(),
             Some(mcp),
+            None,
         );
         let cancel = CancellationToken::new();
 
@@ -2041,7 +2098,8 @@ mod tests {
                 })
             })
         }));
-        let registry = ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), Some(mcp));
+        let registry =
+            ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), Some(mcp), None);
         let state = TurnToolState::default();
         let all_acl = vec!["*".to_string()];
         let cancel = CancellationToken::new();
@@ -2197,6 +2255,7 @@ mod tests {
             Arc::new(AppConfig::default()),
             VoiceAudioHandles::default(),
             Some(mcp),
+            None,
         );
         let state = TurnToolState::default();
         let all_acl = vec!["*".to_string()];
@@ -2328,6 +2387,7 @@ mod tests {
             Arc::new(AppConfig::default()),
             VoiceAudioHandles::default(),
             Some(mcp),
+            None,
         );
         let raw = registry
             .execute_tool(
