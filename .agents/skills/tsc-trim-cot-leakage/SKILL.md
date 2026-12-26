@@ -9,7 +9,7 @@ description: 审计或清理文档、代码注释与决策记录中的会话思�
 
 ## 工作流步骤
 
-1. **划定范围**：覆盖 `src/` 注释、`docs/`（排除已冻结的 `.agents/notes/archived/`；`docs/release/` 按 [发版说明规则](../../../docs/release/AGENTS.md) 单独核对；`website/i18n/` 随中文源文同步）、活跃 `.agents/notes/`。
+1. **划定范围**：覆盖 `src/` 注释、`docs/`（排除已冻结的 `.agents/notes/archived/`；`docs/release/` 由 `tests/repo_rules.rs` 单独校验；`website/i18n/` 随中文源文同步）、活跃 `.agents/notes/`。
 2. **定位并改写八类泄漏**：
    - **会话代号**（`decision 7`、`audit C2`、`plan §1.4`）：改为仓库内文档/代码引用或直接陈述结论。
    - **PR/分支视角**（「本 PR 新增」「后续 PR」）：改为当前已交付机制，未做事项转 `TODO` 或 Issue 号。
