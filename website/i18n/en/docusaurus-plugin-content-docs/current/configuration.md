@@ -199,6 +199,21 @@ enabled = true
 
 When enabled, memory files live under `data/` next to the executable: `data/identities.json` (cross-platform identity bindings), `data/memory/channel.md` (channel memory, up to 500 chars), `data/memory/people/<person_id>.md` (per-person profile, up to 600 chars), and `data/memory/notes/YYYY-MM-DD.md` (daily notes by local date, up to 200 chars per line, pruned automatically after 90 days). Markdown files can be edited manually and reload automatically on file changes without restart. Each turn injects only bounded channel memory and the current speaker's profile as untrusted reference facts.
 
+### Scheduled Reminders
+
+The `[schedule]` section controls deterministic timed reminders; disabled by default, restart after changes.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Enable schedule storage, the background runner, and the `schedule` tool |
+
+```toml
+[schedule]
+enabled = true
+```
+
+When enabled, tasks are stored in `data/schedules.json` next to the executable (up to 64 active tasks, supporting `once`, `daily`, and `weekly`). Due reminders are delivered directly as text by the background runner without triggering an LLM turn. Delivery defaults to the origin chat (TeamSpeak channel/private message or the originating IM chat), while explicit cross-chat IM delivery requires `writable = true` and a chat ID in `allowed_chats`; TeamSpeak reminders may optionally speak via TTS (requires `[headless.tts]` enabled and `schedule:tts` permission). One-shot tasks overdue past the 10-minute grace window expire without sending, and recurring tasks advance to the next future occurrence without replaying missed bursts.
+
 ### System Prompt
 
 The system prompt and TTS style prompt are built into the program and are not exposed as configuration.
@@ -231,6 +246,7 @@ Controls which user groups can use which features. **All matching rules' allowed
 | `voice_replay` | Voice window replay via `!replay [N] [@Name]`; per-speaker is more sensitive |
 | `mcp_tools` | External MCP tool catalog and on-demand loader (exposed automatically with `*` or any `mcp:<server>:*` / `mcp:<server>:<raw_tool>` permission) |
 | `memory` | Read and write persistent memory (`memory:bind` or `*` required to bind cross-platform identities or edit another person's profile) |
+| `schedule` | Add, list, and cancel deterministic timed reminders (`schedule:tts` or `*` required for TeamSpeak voice TTS delivery) |
 
 ### IM Connector and Cross-platform Behavior Notes
 
@@ -256,11 +272,13 @@ External MCP tools are denied by default; grant access in `allowed_tools` in `ac
 
 Whenever a caller matches any of the patterns above, the resident `mcp_tools` entry is exposed automatically; within a turn, the model lists and loads authorized tools on demand before invoking them, with ACL re-checked at every stage.
 
-### Memory Permission Granularity (ACL)
+### Memory and Schedule Permission Granularity (ACL)
 
-The persistent memory tool is denied by default; grant access in `allowed_tools` in `acl.toml` using two patterns:
+Persistent memory and scheduled reminder tools are denied by default; grant access in `allowed_tools` in `acl.toml` using four patterns:
 
 - `memory`: allow searching and reading memory, updating channel memory, appending notes, and editing the caller's own profile
 - `memory:bind`: includes base `memory` access plus cross-platform identity binding (`bind_identity`) and editing another person's profile (`*` includes this automatically)
+- `schedule`: allow adding, listing, and canceling reminders (non-admins can cancel only their own reminders; admins matching `can_target_admins = true` or `*` can cancel any reminder)
+- `schedule:tts`: includes base `schedule` access plus TeamSpeak TTS playback on reminders when `[headless.tts]` is enabled (`*` includes this automatically)
 
-Granting `memory:bind` automatically exposes the `memory` tool without duplicating the base permission name.
+Granting `memory:bind` or `schedule:tts` automatically exposes the corresponding `memory` or `schedule` tool without duplicating the base permission name.

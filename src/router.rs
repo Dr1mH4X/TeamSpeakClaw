@@ -80,18 +80,24 @@ impl RouterContext {
     }
 }
 
-/// 组装回合可选运行期附加字段：启用记忆存储时渲染热记忆段落。
+/// 组装回合可选运行期附加字段：启用定时提醒时注入本地当前时间，启用记忆存储时渲染热记忆段落。
 pub(crate) async fn build_turn_extras(
+    config: &AppConfig,
     memory: Option<&Arc<MemoryStore>>,
     caller_key: Option<&PlatformKey>,
-) -> Option<String> {
-    match memory {
+) -> (Option<String>, Option<String>) {
+    let local_now = config
+        .schedule
+        .enabled
+        .then(crate::prompt::context::format_local_now);
+    let hot_memory = match memory {
         Some(store) => {
             let rendered = store.render_hot_context(caller_key).await;
             (!rendered.is_empty()).then_some(rendered)
         }
         None => None,
-    }
+    };
+    (local_now, hot_memory)
 }
 
 /// 启动阶段预订阅完成的 IM 路由输入句柄，保证连接器事件流在主路由就绪前不丢失且停机令牌归属当前会话。
@@ -395,22 +401,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_turn_extras_renders_hot_memory_only_when_populated() {
-        assert!(build_turn_extras(None, None).await.is_none());
+    async fn build_turn_extras_gates_time_and_hot_memory_on_feature_flags() {
+        let mut config = AppConfig::default();
+        let (now_off, mem_off) = build_turn_extras(&config, None, None).await;
+        assert!(now_off.is_none());
+        assert!(mem_off.is_none());
 
+        config.schedule.enabled = true;
         let dir = std::env::temp_dir().join(format!("tsc-router-extras-{}", uuid::Uuid::new_v4()));
         let store = Arc::new(MemoryStore::open(dir.clone()).await.unwrap());
-        assert!(build_turn_extras(Some(&store), None).await.is_none());
 
+        // Empty store still yields None for memory while schedule injects Now:
+        let (now_on, mem_empty) = build_turn_extras(&config, Some(&store), None).await;
+        assert!(now_on.as_deref().is_some_and(|s| s.starts_with("Now: ")));
+        assert!(mem_empty.is_none());
+
+        // Populated channel + speaker profile injects hot memory
         store.save_channel("- Friday raid").await.unwrap();
         let key = PlatformKey::for_ts("alice-uid").unwrap();
         store
             .save_profile(Some(&key), "Alice", None, "- Prefers Rust")
             .await
             .unwrap();
-        let hot = build_turn_extras(Some(&store), Some(&key))
-            .await
-            .expect("hot memory must render when populated");
+        let (now_on, mem_hot) = build_turn_extras(&config, Some(&store), Some(&key)).await;
+        assert!(now_on.as_deref().is_some_and(|s| s.starts_with("Now: ")));
+        let hot = mem_hot.expect("hot memory must render when populated");
         assert!(hot.contains("Friday raid"), "{hot}");
         assert!(hot.contains("Prefers Rust"), "{hot}");
 

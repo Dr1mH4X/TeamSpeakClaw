@@ -199,6 +199,21 @@ enabled = true
 
 启用后，记忆文件保存在可执行文件同级 `data/` 目录下：`data/identities.json`（跨平台身份绑定）、`data/memory/channel.md`（频道常驻记忆，最多 500 字符）、`data/memory/people/<person_id>.md`（个人档案，最多 600 字符）以及 `data/memory/notes/YYYY-MM-DD.md`（按本地日期切分的日志笔记，单条最多 200 字符，90 天自动清理）。Markdown 文件可直接人工编辑，程序按文件变更自动热重载，无需重启。每回合仅按字符预算向模型注入频道记忆与当前发言人档案，并标记为不可信参考事实。
 
+### 定时提醒
+
+`[schedule]` 区段控制确定性定时提醒，默认关闭；修改后重启进程生效。
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enabled` | bool | `false` | 是否启用定时提醒存储、后台调度器与 `schedule` 工具 |
+
+```toml
+[schedule]
+enabled = true
+```
+
+启用后，任务保存在可执行文件同级 `data/schedules.json`（最多 64 条活跃任务，支持 `once`、`daily`、`weekly`）。提醒到点由后台调度器直接发送文本，不触发 LLM 回合。默认投递至创建来源（TeamSpeak 频道/私聊或原 IM 会话），跨会话显式投递至 IM 需连接器开启 `writable = true` 且目标位于 `allowed_chats`；TeamSpeak 提醒可选开启语音 TTS 播报（需开启 `[headless.tts]` 并授予 `schedule:tts` 权限）。停机或离线超过 10 分钟宽限窗口的一次性任务自动过期，周期任务直接顺延至下一次未来触发时刻，不补发堆积提醒。
+
 ### 系统提示词
 
 系统提示词与 TTS 风格提示内置于程序，不作为配置项提供。
@@ -231,6 +246,7 @@ enabled = true
 | `voice_replay` | 语音窗口回放：可对窗内说话人执行 `!replay [N] [@Name]`；单人回放更敏感 |
 | `mcp_tools` | 外部 MCP 工具目录与按需加载入口（拥有 `*` 或任一 `mcp:<server>:*` / `mcp:<server>:<raw_tool>` 权限时自动暴露） |
 | `memory` | 读写持久化记忆（跨平台身份绑定与修改他人档案需 `memory:bind` 或 `*`） |
+| `schedule` | 创建、查看与取消确定性定时提醒（开启 TeamSpeak 语音 TTS 播报需 `schedule:tts` 或 `*`） |
 
 ### IM 连接器与跨平台行为说明
 
@@ -256,11 +272,13 @@ enabled = true
 
 只要调用者命中上述任一模式，常驻入口 `mcp_tools` 即自动可见；模型在回合内先列出并按需加载已授权工具，再执行调用，每个阶段均独立复核 ACL。
 
-### 记忆权限粒度（ACL）
+### 记忆与定时提醒权限粒度（ACL）
 
-持久化记忆工具默认拒绝，可在 `acl.toml` 的 `allowed_tools` 中按以下粒度授权：
+持久化记忆与定时提醒工具均默认拒绝，可在 `acl.toml` 的 `allowed_tools` 中按以下粒度授权：
 
 - `memory`：允许检索与查看记忆、更新频道记忆、追加日志笔记以及维护调用者本人的个人档案
 - `memory:bind`：包含 `memory` 全部基础权限，并额外允许跨平台绑定身份（`bind_identity`）及修改他人档案（`*` 自动包含此权限）
+- `schedule`：允许创建、查看与取消定时提醒（普通用户只能取消本人创建的提醒；命中 `can_target_admins = true` 或 `*` 的管理员可取消任意提醒）
+- `schedule:tts`：包含 `schedule` 全部基础权限，并额外允许在开启 `[headless.tts]` 时为 TeamSpeak 提醒启用语音播报（`*` 自动包含此权限）
 
-授予 `memory:bind` 时，`memory` 工具会自动暴露，无需重复填写基础权限名。
+授予 `memory:bind` 或 `schedule:tts` 时，对应的 `memory` 或 `schedule` 工具会自动暴露，无需重复填写基础权限名。

@@ -4,6 +4,7 @@ pub mod mcp;
 pub mod memory;
 pub mod moderation;
 pub mod music;
+pub mod schedule;
 pub mod voice_audio;
 pub mod voice_replay;
 pub mod web_fetch;
@@ -21,8 +22,10 @@ use crate::llm::ToolCall;
 use crate::mcp::{McpCallError, McpManager};
 use crate::memory::MemoryStore;
 use crate::permission::{
-    has_any_mcp_permission, is_mcp_tool_allowed, is_memory_allowed, PermissionGate,
+    has_any_mcp_permission, is_mcp_tool_allowed, is_memory_allowed, is_schedule_allowed,
+    PermissionGate,
 };
+use crate::schedule::ScheduleStore;
 use anyhow::Result;
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -50,6 +53,7 @@ pub(crate) fn is_tool_allowed(name: &str, allowed_tools: &[String]) -> bool {
     match name {
         "mcp_tools" => has_any_mcp_permission(allowed_tools),
         "memory" => is_memory_allowed(allowed_tools),
+        "schedule" => is_schedule_allowed(allowed_tools),
         _ => allowed_tools
             .iter()
             .any(|allowed| allowed == "*" || allowed == name),
@@ -124,6 +128,7 @@ pub struct UnifiedExecutionContext {
     pub caller_name: String,
     pub caller_groups: Vec<u32>,
     pub caller_channel_group_id: u32,
+    pub reply_target_mode: u8,
     pub im_origin: Option<ImCallerOrigin>,
     pub gate: Arc<PermissionGate>,
     pub config: Arc<AppConfig>,
@@ -137,6 +142,7 @@ pub struct TsCaller {
     pub caller_name: String,
     pub caller_groups: Vec<u32>,
     pub caller_channel_group_id: u32,
+    pub reply_target_mode: u8,
     pub connectors: Option<Arc<ConnectorRegistry>>,
 }
 
@@ -160,6 +166,7 @@ impl UnifiedExecutionContext {
             caller_name: caller.caller_name,
             caller_groups: caller.caller_groups,
             caller_channel_group_id: caller.caller_channel_group_id,
+            reply_target_mode: caller.reply_target_mode,
             im_origin: None,
             gate,
             config,
@@ -176,6 +183,7 @@ impl UnifiedExecutionContext {
             caller_name: caller.caller_name,
             caller_groups: caller.caller_groups,
             caller_channel_group_id: 0,
+            reply_target_mode: 0,
             im_origin: Some(caller.origin),
             gate,
             config,
@@ -192,6 +200,7 @@ pub struct ToolContext {
     pub voice_audio: VoiceAudioHandles,
     pub mcp: Option<Arc<McpManager>>,
     pub memory: Option<Arc<MemoryStore>>,
+    pub schedule: Option<Arc<ScheduleStore>>,
 }
 
 impl ToolContext {
@@ -385,12 +394,14 @@ impl ToolRegistry {
         voice_audio: VoiceAudioHandles,
         mcp: Option<Arc<McpManager>>,
         memory: Option<Arc<MemoryStore>>,
+        schedule: Option<Arc<ScheduleStore>>,
     ) -> Self {
         let ctx = ToolContext {
             config,
             voice_audio,
             mcp: mcp.clone(),
             memory,
+            schedule,
         };
         let reg = Self {
             tools: DashMap::new(),
@@ -855,6 +866,13 @@ static DEFAULT_TOOLS: &[(&str, ToolFactory)] = &[
     ("memory", |ctx| {
         Box::new(memory::MemoryTool::new(ctx.memory.clone())) as Box<dyn Tool>
     }),
+    ("schedule", |ctx| {
+        Box::new(schedule::ScheduleTool::new(
+            ctx.schedule.clone(),
+            &ctx.config.im_connectors,
+            ctx.config.headless.tts.enabled,
+        )) as Box<dyn Tool>
+    }),
 ];
 
 #[cfg(test)]
@@ -894,6 +912,7 @@ mod tests {
             caller_name: "test".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            reply_target_mode: 2,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig::default()),
@@ -966,6 +985,7 @@ mod tests {
             voice_audio: VoiceAudioHandles::default(),
             mcp: None,
             memory: None,
+            schedule: None,
         };
         let acl_example = include_str!("../examples/config/acl.toml");
         let zh_config_doc = include_str!("../website/docs/configuration.md");
@@ -1030,6 +1050,7 @@ mod tests {
             caller_name: "tester".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            reply_target_mode: 2,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig {
@@ -1052,7 +1073,7 @@ mod tests {
             }),
             ..AppConfig::default()
         });
-        ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), None, None)
+        ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), None, None, None)
     }
 
     #[tokio::test]
@@ -1403,12 +1424,13 @@ mod tests {
     #[tokio::test]
     async fn all_tool_schemas_obey_shape_order_and_size_budgets() {
         use crate::config::web_search::{SearchProvider, WebSearchConfig};
-        use crate::config::{McpTransport, MemoryConfig, VoiceReplayConfig};
+        use crate::config::{McpTransport, MemoryConfig, ScheduleConfig, VoiceReplayConfig};
         use crate::mcp::{McpCallOutput, McpServerState, McpServerStatus};
 
         const MAX_SINGLE_TOOL_SCHEMA_CHARS: usize = 2_500;
         const MAX_MCP_TOOLS_SCHEMA_CHARS: usize = 1_000;
         const MAX_MEMORY_TOOL_SCHEMA_CHARS: usize = 950;
+        const MAX_SCHEDULE_TOOL_SCHEMA_CHARS: usize = 1_150;
         const MAX_RESIDENT_TOOL_SCHEMAS_TOTAL_CHARS: usize = 8_000;
 
         struct TempDir(std::path::PathBuf);
@@ -1421,6 +1443,7 @@ mod tests {
             std::env::temp_dir().join(format!("tsc-schema-budget-{}", uuid::Uuid::new_v4())),
         );
         let memory_store = Arc::new(MemoryStore::open(temp_dir.0.clone()).await.unwrap());
+        let schedule_store = Arc::new(ScheduleStore::open(temp_dir.0.clone()).await.unwrap());
 
         let mock_mcp = Arc::new(McpManager::for_mock_servers(
             vec![McpServerStatus {
@@ -1504,7 +1527,7 @@ mod tests {
         for backend in ["ts3audiobot", "tsmusicbot", "tsbot_backend"] {
             for provider in [SearchProvider::Exa, SearchProvider::Parallel] {
                 for im_connectors in writable_im_variants {
-                    let config = Arc::new(AppConfig {
+                    let mut config = AppConfig {
                         music_backend: Some(MusicBackendConfig {
                             backend: backend.to_string(),
                             base_url: if backend == "tsbot_backend" {
@@ -1521,17 +1544,20 @@ mod tests {
                         },
                         web_search: WebSearchConfig { provider },
                         memory: MemoryConfig { enabled: true },
+                        schedule: ScheduleConfig { enabled: true },
                         ..AppConfig::default()
-                    });
+                    };
+                    config.headless.tts.enabled = true;
                     let registry = ToolRegistry::with_defaults(
-                        config,
+                        Arc::new(config),
                         VoiceAudioHandles::default(),
                         Some(mock_mcp.clone()),
                         Some(memory_store.clone()),
+                        Some(schedule_store.clone()),
                     );
                     let schemas = registry.to_tool_schemas(&["*".to_string()]);
                     assert_eq!(schemas.len(), DEFAULT_TOOLS.len());
-                    assert_eq!(schemas.len(), 12);
+                    assert_eq!(schemas.len(), 13);
 
                     let mut prev_name: Option<&str> = None;
                     for schema in &schemas {
@@ -1547,6 +1573,12 @@ mod tests {
                             assert!(
                                 chars <= MAX_MEMORY_TOOL_SCHEMA_CHARS,
                                 "memory compact schema is {chars} chars (budget <= {MAX_MEMORY_TOOL_SCHEMA_CHARS})"
+                            );
+                        }
+                        if name == "schedule" {
+                            assert!(
+                                chars <= MAX_SCHEDULE_TOOL_SCHEMA_CHARS,
+                                "schedule compact schema is {chars} chars (budget <= {MAX_SCHEDULE_TOOL_SCHEMA_CHARS})"
                             );
                         }
                         if let Some(prev) = prev_name {
@@ -1568,17 +1600,22 @@ mod tests {
             }
         }
 
-        // 校验 memory:bind 子权限自动暴露常驻工具，且停用时不注册
+        // 校验 memory:bind / schedule:tts 子权限自动暴露对应常驻工具，且停用时不注册
         assert!(is_tool_allowed("memory", &["memory:bind".to_string()]));
-        assert!(!is_tool_allowed("memory", &["web_search".to_string()]));
+        assert!(is_tool_allowed("schedule", &["schedule:tts".to_string()]));
+        assert!(!is_tool_allowed("memory", &["schedule".to_string()]));
+        assert!(!is_tool_allowed("schedule", &["memory".to_string()]));
 
         let disabled_reg = ToolRegistry::with_defaults(
             Arc::new(AppConfig::default()),
             VoiceAudioHandles::default(),
             None,
             None,
+            None,
         );
-        assert!(!disabled_reg.list_tools().contains(&"memory".to_string()));
+        let disabled_names = disabled_reg.list_tools();
+        assert!(!disabled_names.contains(&"memory".to_string()));
+        assert!(!disabled_names.contains(&"schedule".to_string()));
 
         for module in music::MusicModule::ALL {
             let schema = module.schema();
@@ -1661,8 +1698,13 @@ mod tests {
         use crate::mcp::McpCallOutput;
 
         let config = Arc::new(AppConfig::default());
-        let reg_none =
-            ToolRegistry::with_defaults(config.clone(), VoiceAudioHandles::default(), None, None);
+        let reg_none = ToolRegistry::with_defaults(
+            config.clone(),
+            VoiceAudioHandles::default(),
+            None,
+            None,
+            None,
+        );
         assert!(!reg_none.list_tools().contains(&"mcp_tools".to_string()));
         assert!(reg_none
             .to_tool_schemas(&["*".to_string()])
@@ -1687,6 +1729,7 @@ mod tests {
             config.clone(),
             VoiceAudioHandles::default(),
             Some(empty_mcp),
+            None,
             None,
         );
         assert!(!reg_empty.list_tools().contains(&"mcp_tools".to_string()));
@@ -1730,6 +1773,7 @@ mod tests {
             VoiceAudioHandles::default(),
             Some(active_mcp),
             None,
+            None,
         );
         assert!(reg_active.list_tools().contains(&"mcp_tools".to_string()));
     }
@@ -1757,6 +1801,7 @@ mod tests {
             Arc::new(AppConfig::default()),
             VoiceAudioHandles::default(),
             Some(mcp),
+            None,
             None,
         );
         let cancel = CancellationToken::new();
@@ -2098,8 +2143,13 @@ mod tests {
                 })
             })
         }));
-        let registry =
-            ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), Some(mcp), None);
+        let registry = ToolRegistry::with_defaults(
+            config,
+            VoiceAudioHandles::default(),
+            Some(mcp),
+            None,
+            None,
+        );
         let state = TurnToolState::default();
         let all_acl = vec!["*".to_string()];
         let cancel = CancellationToken::new();
@@ -2256,6 +2306,7 @@ mod tests {
             VoiceAudioHandles::default(),
             Some(mcp),
             None,
+            None,
         );
         let state = TurnToolState::default();
         let all_acl = vec!["*".to_string()];
@@ -2387,6 +2438,7 @@ mod tests {
             Arc::new(AppConfig::default()),
             VoiceAudioHandles::default(),
             Some(mcp),
+            None,
             None,
         );
         let raw = registry

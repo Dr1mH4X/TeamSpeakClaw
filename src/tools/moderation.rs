@@ -180,6 +180,7 @@ mod tests {
             caller_name: "tg-user".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            reply_target_mode: 0,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config: Arc::new(AppConfig::default()),

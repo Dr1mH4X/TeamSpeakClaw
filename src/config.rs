@@ -7,6 +7,7 @@ pub mod logging;
 pub mod mcp;
 pub mod memory;
 pub mod music_backend;
+pub mod schedule;
 pub mod voice_replay;
 pub mod web_search;
 pub use acl::AclConfig;
@@ -18,6 +19,7 @@ pub use logging::LogConfig;
 pub use mcp::{McpServerConfig, McpTransport};
 pub use memory::MemoryConfig;
 pub use music_backend::MusicBackendConfig;
+pub use schedule::ScheduleConfig;
 pub use voice_replay::VoiceReplayConfig;
 pub use web_search::WebSearchConfig;
 
@@ -56,7 +58,7 @@ pub fn config_dir() -> PathBuf {
     exe_dir().join("config")
 }
 
-/// 持久化数据目录：exe 同级 `data/`（存放记忆与身份映射）
+/// 持久化数据目录：exe 同级 `data/`（存放记忆、身份映射与定时提醒）
 pub fn data_dir() -> PathBuf {
     exe_dir().join("data")
 }
@@ -80,6 +82,7 @@ pub struct AppConfig {
     pub voice_replay: VoiceReplayConfig,
     pub web_search: WebSearchConfig,
     pub memory: MemoryConfig,
+    pub schedule: ScheduleConfig,
 }
 
 impl AppConfig {

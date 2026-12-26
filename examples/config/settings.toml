@@ -116,6 +116,10 @@ satori_self_id = ""                      # 可选：限定 Satori 机器人账�
 [memory]
 enabled = false
 
+# 定时提醒（可选，默认关闭；到点直接发送，不消耗 LLM 回合，数据存放在同级 data/schedules.json）
+[schedule]
+enabled = false
+
 # 日志配置
 [logging]
 file_level = "debug"

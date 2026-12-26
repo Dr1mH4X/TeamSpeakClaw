@@ -490,6 +490,7 @@ mod tests {
             caller_name: "tester".into(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
+            reply_target_mode: 2,
             im_origin: None,
             gate: Arc::new(PermissionGate::new(AclConfig::default())),
             config,

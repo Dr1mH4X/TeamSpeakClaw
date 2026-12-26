@@ -455,6 +455,7 @@ mod tests {
             caller_name: name.to_string(),
             caller_groups: vec![7],
             caller_channel_group_id: 0,
+            reply_target_mode: 2,
             im_origin: None,
             gate: gate_with_tools(tools),
             config: Arc::new(AppConfig::default()),
@@ -476,6 +477,7 @@ mod tests {
             caller_name: name.to_string(),
             caller_groups: vec![7],
             caller_channel_group_id: 0,
+            reply_target_mode: 0,
             im_origin: Some(ImCallerOrigin {
                 connector_id: connector_id.to_string(),
                 platform: ConnectorPlatform::Telegram,

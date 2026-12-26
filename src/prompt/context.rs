@@ -6,8 +6,16 @@ use crate::config::im::ImCallerOrigin;
 /// 字段位置：数值升序拼接，同序按名字升序
 pub mod field_order {
     pub const CALLER: i32 = 100;
+    pub const TIME: i32 = 150;
     pub const ONLINE: i32 = 200;
     pub const MEMORY: i32 = 300;
+}
+
+/// 格式化当前本地时间快照（分钟精度含时区偏移）
+pub fn format_local_now() -> String {
+    chrono::Local::now()
+        .format("Now: %Y-%m-%dT%H:%M%:z")
+        .to_string()
 }
 
 fn optional_non_empty(text: Option<&str>) -> &str {
@@ -45,15 +53,16 @@ impl RuntimeContext {
 /// TeamSpeak 调用者与在线名单快照；`online` 是 `list_clients_json` 的 JSON 数组文本
 #[cfg(test)]
 pub fn ts_context(invoker_name: &str, clid: u32, channel_id: u64, online: &str) -> String {
-    ts_context_with_extras(invoker_name, clid, channel_id, online, None)
+    ts_context_with_extras(invoker_name, clid, channel_id, online, None, None)
 }
 
-/// TeamSpeak 运行期上下文快照，支持可选的记忆字段
+/// TeamSpeak 运行期上下文快照，支持可选的本地时间与记忆字段
 pub fn ts_context_with_extras(
     invoker_name: &str,
     clid: u32,
     channel_id: u64,
     online: &str,
+    local_now: Option<&str>,
     memory: Option<&str>,
 ) -> String {
     RuntimeContext::new()
@@ -64,6 +73,7 @@ pub fn ts_context_with_extras(
                 r#"invoker: {{"name":"{invoker_name}","clid":{clid},"channel_id":{channel_id}}}"#
             ),
         )
+        .field("time", field_order::TIME, optional_non_empty(local_now))
         .field("online", field_order::ONLINE, format!("Online: {online}"))
         .field("memory", field_order::MEMORY, optional_non_empty(memory))
         .render()
@@ -72,14 +82,15 @@ pub fn ts_context_with_extras(
 /// 外部 IM 连接器调用者与（可选的）TeamSpeak 在线名单快照
 #[cfg(test)]
 pub fn im_context(origin: &ImCallerOrigin, sender_name: &str, online: &str) -> String {
-    im_context_with_extras(origin, sender_name, online, None)
+    im_context_with_extras(origin, sender_name, online, None, None)
 }
 
-/// 外部 IM 连接器运行期上下文快照，支持可选的记忆字段
+/// 外部 IM 连接器运行期上下文快照，支持可选的本地时间与记忆字段
 pub fn im_context_with_extras(
     origin: &ImCallerOrigin,
     sender_name: &str,
     online: &str,
+    local_now: Option<&str>,
     memory: Option<&str>,
 ) -> String {
     let caller = format!(
@@ -97,6 +108,7 @@ pub fn im_context_with_extras(
     };
     RuntimeContext::new()
         .field("caller", field_order::CALLER, caller)
+        .field("time", field_order::TIME, optional_non_empty(local_now))
         .field("online", field_order::ONLINE, online)
         .field("memory", field_order::MEMORY, optional_non_empty(memory))
         .render()
@@ -108,12 +120,14 @@ mod tests {
     use crate::config::{ChatKind, ConnectorPlatform};
 
     #[test]
-    fn field_order_constants_satisfy_caller_online_memory_order() {
+    fn field_order_constants_satisfy_caller_time_online_memory_order() {
         assert_eq!(field_order::CALLER, 100);
+        assert_eq!(field_order::TIME, 150);
         assert_eq!(field_order::ONLINE, 200);
         assert_eq!(field_order::MEMORY, 300);
         const {
-            assert!(field_order::CALLER < field_order::ONLINE);
+            assert!(field_order::CALLER < field_order::TIME);
+            assert!(field_order::TIME < field_order::ONLINE);
             assert!(field_order::ONLINE < field_order::MEMORY);
         }
     }
@@ -123,10 +137,29 @@ mod tests {
         let rendered = RuntimeContext::new()
             .field("memory", field_order::MEMORY, "Memory: fact")
             .field("online", field_order::ONLINE, "Online: []")
+            .field("time", field_order::TIME, "Now: 2026-12-26T15:30+08:00")
             .field("invoker", field_order::CALLER, "invoker: {}")
-            .field("note", 150, "")
+            .field("note", 175, "")
             .render();
-        assert_eq!(rendered, "invoker: {}\nOnline: []\nMemory: fact");
+        assert_eq!(
+            rendered,
+            "invoker: {}\nNow: 2026-12-26T15:30+08:00\nOnline: []\nMemory: fact"
+        );
+    }
+
+    #[test]
+    fn format_local_now_matches_iso_minute_with_offset() {
+        let formatted = format_local_now();
+        let rest = formatted
+            .strip_prefix("Now: ")
+            .expect("must start with 'Now: '");
+        assert_eq!(rest.len(), 22, "unexpected timestamp format: {formatted}");
+        assert_eq!(&rest[10..11], "T", "{formatted}");
+        let rfc3339 = format!("{}:00{}", &rest[..16], &rest[16..]);
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&rfc3339).is_ok(),
+            "not valid RFC3339 minute precision: {formatted}"
+        );
     }
 
     #[test]
@@ -142,11 +175,18 @@ mod tests {
     fn ts_context_with_extras_orders_fields_and_omits_empty_extras() {
         let base = ts_context("alice", 7, 42, r#"[{"name":"alice"}]"#);
         assert_eq!(
-            ts_context_with_extras("alice", 7, 42, r#"[{"name":"alice"}]"#, None),
+            ts_context_with_extras("alice", 7, 42, r#"[{"name":"alice"}]"#, None, None),
             base
         );
         assert_eq!(
-            ts_context_with_extras("alice", 7, 42, r#"[{"name":"alice"}]"#, Some("  \n\t ")),
+            ts_context_with_extras(
+                "alice",
+                7,
+                42,
+                r#"[{"name":"alice"}]"#,
+                Some(""),
+                Some("  \n\t "),
+            ),
             base
         );
 
@@ -155,11 +195,12 @@ mod tests {
             7,
             42,
             r#"[{"name":"alice"}]"#,
+            Some("Now: 2026-12-26T15:30+08:00"),
             Some("Memory:\n[Channel]\n- note"),
         );
         assert_eq!(
             full,
-            "invoker: {\"name\":\"alice\",\"clid\":7,\"channel_id\":42}\nOnline: [{\"name\":\"alice\"}]\nMemory:\n[Channel]\n- note"
+            "invoker: {\"name\":\"alice\",\"clid\":7,\"channel_id\":42}\nNow: 2026-12-26T15:30+08:00\nOnline: [{\"name\":\"alice\"}]\nMemory:\n[Channel]\n- note"
         );
     }
 
@@ -201,27 +242,36 @@ mod tests {
         };
         let base_no_online = im_context(&origin, "bob", "");
         assert_eq!(
-            im_context_with_extras(&origin, "bob", "", None),
+            im_context_with_extras(&origin, "bob", "", None, None),
             base_no_online
         );
         assert_eq!(
-            im_context_with_extras(&origin, "bob", "", Some("   ")),
+            im_context_with_extras(&origin, "bob", "", Some(""), Some("   ")),
             base_no_online
         );
 
+        // 无 online 时不留空行
         assert_eq!(
-            im_context_with_extras(&origin, "bob", "", Some("Memory: prefers concise replies")),
-            "User: bob (platform: telegram, connector: tg-main, sender_id: 10001, chat_kind: group, chat_id: -10020002)\nMemory: prefers concise replies"
+            im_context_with_extras(
+                &origin,
+                "bob",
+                "",
+                Some("Now: 2026-12-26T15:30+08:00"),
+                Some("Memory: prefers concise replies"),
+            ),
+            "User: bob (platform: telegram, connector: tg-main, sender_id: 10001, chat_kind: group, chat_id: -10020002)\nNow: 2026-12-26T15:30+08:00\nMemory: prefers concise replies"
         );
 
+        // 全字段顺序 CALLER < TIME < ONLINE < MEMORY
         assert_eq!(
             im_context_with_extras(
                 &origin,
                 "bob",
                 r#"[{"name":"alice"}]"#,
+                Some("Now: 2026-12-26T15:30+08:00"),
                 Some("Memory: prefers concise replies"),
             ),
-            "User: bob (platform: telegram, connector: tg-main, sender_id: 10001, chat_kind: group, chat_id: -10020002)\nOnline: [{\"name\":\"alice\"}]\nMemory: prefers concise replies"
+            "User: bob (platform: telegram, connector: tg-main, sender_id: 10001, chat_kind: group, chat_id: -10020002)\nNow: 2026-12-26T15:30+08:00\nOnline: [{\"name\":\"alice\"}]\nMemory: prefers concise replies"
         );
     }
 }
