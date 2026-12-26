@@ -112,6 +112,10 @@ satori_self_id = ""                      # 可选：限定 Satori 机器人账�
 # client_id = ""
 # client_secret = ""
 
+# 持久化记忆（可选，默认关闭；数据存放在可执行文件同级 data/ 目录）
+[memory]
+enabled = false
+
 # 日志配置
 [logging]
 file_level = "debug"

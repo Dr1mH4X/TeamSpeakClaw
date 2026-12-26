@@ -26,6 +26,7 @@ use crate::adapter::reconnect::{abort_managed_tasks, now_unix_ms};
 use crate::config::{reply_target_mode, AppConfig};
 use crate::llm::tool_loop::AsyncTokenCallback;
 use crate::llm::{LlmEngine, SessionSource, StreamCallbacks};
+use crate::memory::{MemoryStore, PlatformKey};
 use crate::permission::PermissionGate;
 use crate::router::voice_feedback::{
     release_when_played, FeedbackGroup, FeedbackPlayer, ToolFeedback,
@@ -584,6 +585,7 @@ pub struct VoiceRouter {
     turns: TurnRegistry,
     /// 预生成短反馈音频：工具调用提示音与唤醒确认音共用；TTS provider 不可用时为 None
     feedback: Option<Arc<FeedbackPlayer>>,
+    memory: Option<Arc<MemoryStore>>,
     ui: Ui,
 }
 
@@ -600,6 +602,7 @@ pub struct VoiceRouterHandles {
     pub(crate) voice_audio: crate::tools::VoiceAudioHandles,
     /// 已加载的唤醒词模型；`[headless.wakeword]` 未启用时为 None
     pub(crate) wakeword: Option<Arc<WakewordModels>>,
+    pub(crate) memory: Option<Arc<MemoryStore>>,
     pub(crate) ui: Ui,
 }
 
@@ -746,6 +749,7 @@ impl VoiceRouter {
             audio_output,
             voice_audio,
             wakeword,
+            memory,
             ui,
         } = handles;
         let speech_provider =
@@ -782,6 +786,7 @@ impl VoiceRouter {
             last_audio_session: AtomicU64::new(0),
             turns: TurnRegistry::default(),
             feedback,
+            memory,
             ui,
         }
     }
@@ -1699,6 +1704,7 @@ impl VoiceRouter {
                         TsCaller {
                             adapter: self.ts_adapter.clone(),
                             caller_id: ctx.caller_id,
+                            caller_uid: ctx.caller_uid.clone(),
                             caller_name: ctx.caller_name.clone(),
                             caller_groups: ctx.groups.clone(),
                             caller_channel_group_id: ctx.channel_group_id,
@@ -1792,6 +1798,7 @@ impl VoiceRouter {
                         TsCaller {
                             adapter: self.ts_adapter.clone(),
                             caller_id: ctx.caller_id,
+                            caller_uid: ctx.caller_uid.clone(),
                             caller_name: ctx.caller_name.clone(),
                             caller_groups: ctx.groups.clone(),
                             caller_channel_group_id: ctx.channel_group_id,
@@ -1958,12 +1965,16 @@ impl VoiceRouter {
 
     async fn build_llm_base_context(&self, ctx: &CallerContext) -> (String, Vec<String>) {
         let (online_clients, _) = self.ts_adapter.list_clients_json(0).await;
+        let caller_key = PlatformKey::for_ts(&ctx.caller_uid);
+        let hot_memory =
+            crate::router::build_turn_extras(self.memory.as_ref(), caller_key.as_ref()).await;
 
-        let user_ctx = crate::prompt::context::ts_context(
+        let user_ctx = crate::prompt::context::ts_context_with_extras(
             &ctx.caller_name,
             ctx.caller_id,
             ctx.channel_id,
             &online_clients,
+            hot_memory.as_deref(),
         );
         let allowed_tools = self
             .gate
@@ -3596,6 +3607,7 @@ mod tests {
             audio_output: bus.output,
             voice_audio: crate::tools::VoiceAudioHandles::default(),
             wakeword: None,
+            memory: None,
             ui: Ui::new(crate::cli::UiMode::Plain),
         }))
     }
@@ -3757,5 +3769,62 @@ mod tests {
             provider.messages.lock().unwrap().is_empty(),
             "stale transcript after session switch must not enter LLM turn"
         );
+    }
+
+    #[tokio::test]
+    async fn voice_router_build_llm_base_context_injects_hot_memory() {
+        let dir = std::env::temp_dir().join(format!("tsc-vr-ctx-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(MemoryStore::open(dir.clone()).await.unwrap());
+        store.save_channel("- Voice room rules").await.unwrap();
+        let key = PlatformKey::for_ts("vr-alice-uid").unwrap();
+        store
+            .save_profile(Some(&key), "Alice", None, "- Prefers brief voice replies")
+            .await
+            .unwrap();
+
+        let mut config = AppConfig::default();
+        config.memory.enabled = true;
+        let config = Arc::new(config);
+        let llm = Arc::new(LlmEngine::new(config.clone()).unwrap());
+        let client = Arc::new(tsclient_rs::Client::new(
+            tsclient_rs::generate_identity(8),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            tsclient_rs::ClientOptions::default(),
+        ));
+        let bus = crate::adapter::headless::audio_output::AudioBus::new();
+        let router = VoiceRouter::new(VoiceRouterHandles {
+            config,
+            gate: Arc::new(PermissionGate::new(crate::config::AclConfig::default())),
+            llm,
+            registry: Arc::new(ToolRegistry::default()),
+            ts_adapter: TsAdapter::for_test(client),
+            connectors: None,
+            bridge_state: BridgeReadiness::default(),
+            audio_output: bus.output,
+            voice_audio: crate::tools::VoiceAudioHandles::default(),
+            wakeword: None,
+            memory: Some(store),
+            ui: Ui::new(crate::cli::UiMode::Plain),
+        });
+
+        let caller = CallerContext {
+            caller_id: 7,
+            caller_uid: "vr-alice-uid".to_string(),
+            caller_name: "Alice".to_string(),
+            groups: vec![7],
+            channel_group_id: 0,
+            channel_id: 1,
+            reply_target_mode: 2,
+            reply_target_client_id: 0,
+        };
+        let (user_ctx, _) = router.build_llm_base_context(&caller).await;
+        assert!(user_ctx.contains("Voice room rules"), "{user_ctx}");
+        assert!(
+            user_ctx.contains("Prefers brief voice replies"),
+            "{user_ctx}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

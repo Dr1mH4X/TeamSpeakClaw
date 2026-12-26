@@ -49,6 +49,20 @@ pub fn is_mcp_server_visible(server: &str, allowed_tools: &[String]) -> bool {
         .any(|rule| rule == "*" || parse_mcp_acl_rule(rule).is_some_and(|(s, _)| s == server))
 }
 
+/// 校验调用者是否被授权使用 `memory` 工具（`*`、`memory` 或 `memory:bind`）。
+pub fn is_memory_allowed(allowed_tools: &[String]) -> bool {
+    allowed_tools
+        .iter()
+        .any(|rule| matches!(rule.as_str(), "*" | "memory" | "memory:bind"))
+}
+
+/// 校验调用者是否被授权执行跨平台身份绑定（`*` 或 `memory:bind`）。
+pub fn can_bind_memory_identity(allowed_tools: &[String]) -> bool {
+    allowed_tools
+        .iter()
+        .any(|rule| matches!(rule.as_str(), "*" | "memory:bind"))
+}
+
 pub struct PermissionGate {
     config: AclConfig,
 }
@@ -279,5 +293,43 @@ mod tests {
         assert!(is_mcp_server_visible("ops", &mixed));
         assert!(is_mcp_tool_allowed("ops", "status", &mixed));
         assert!(!is_mcp_tool_allowed("ops", "restart", &mixed));
+    }
+
+    #[test]
+    fn memory_acl_helpers_distinguish_base_access_and_identity_binding() {
+        let wildcard = tools(&["*"]);
+        assert!(is_memory_allowed(&wildcard));
+        assert!(can_bind_memory_identity(&wildcard));
+
+        let base = tools(&["memory"]);
+        assert!(is_memory_allowed(&base));
+        assert!(!can_bind_memory_identity(&base));
+
+        let bind = tools(&["memory:bind"]);
+        assert!(is_memory_allowed(&bind));
+        assert!(can_bind_memory_identity(&bind));
+
+        let mixed = tools(&["web_search", "memory:bind"]);
+        assert!(is_memory_allowed(&mixed));
+        assert!(can_bind_memory_identity(&mixed));
+
+        for denied in [
+            tools(&[]),
+            tools(&["web_search"]),
+            tools(&["memory:"]),
+            tools(&["memory:*"]),
+            tools(&["memory:read"]),
+            tools(&["memory:bind:extra"]),
+            tools(&["memory_bind"]),
+        ] {
+            assert!(
+                !is_memory_allowed(&denied),
+                "unexpected memory allow for {denied:?}"
+            );
+            assert!(
+                !can_bind_memory_identity(&denied),
+                "unexpected memory:bind allow for {denied:?}"
+            );
+        }
     }
 }

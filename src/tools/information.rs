@@ -67,19 +67,43 @@ pub(crate) fn merge_client_status_from_snapshot(
     }
 }
 
+fn format_im_client_info_response(client: &tsclient_rs::ClientInfo, groups: &[u32]) -> Value {
+    let status_str = format_client_status_summary(client);
+    let uid_part = client
+        .uid
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .map(|u| format!(", uid:{u}"))
+        .unwrap_or_default();
+    let reply = format!(
+        "TS user info - nickname:{}, ID:{}{uid_part}, server groups:{:?}, channel ID:{}, status:{}",
+        client.nickname, client.id, groups, client.channel_id, status_str
+    );
+    json!({
+        "status": "ok",
+        "message": reply,
+        "platform": "teamspeak",
+        "uid": client.uid,
+        "away": client.away,
+        "input_muted": client.input_muted,
+        "output_muted": client.output_muted,
+        "channel_commander": client.channel_commander,
+    })
+}
+
 #[async_trait]
 impl Tool for GetClientInfo {
     fn name(&self) -> &'static str {
         "get_client_info"
     }
     fn description(&self) -> &'static str {
-        "Get detailed information about an online user by their clid, including connection time, IP address, version, and more."
+        "Get online TS user info by clid (uid, groups, status)."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "clid": { "type": "integer", "description": "The client ID of the online user to query." }
+                "clid": { "type": "integer" }
             },
             "required": ["clid"]
         })
@@ -90,20 +114,7 @@ impl Tool for GetClientInfo {
 
         if matches!(ctx.platform, Platform::Im(_)) {
             let (client, groups) = resolve_ts_client(ctx, clid).await?;
-            let status_str = format_client_status_summary(&client);
-            let reply = format!(
-                "TS user info - nickname:{}, ID:{}, server groups:{:?}, channel ID:{}, status:{}",
-                client.nickname, client.id, groups, client.channel_id, status_str
-            );
-            return Ok(json!({
-                "status": "ok",
-                "message": reply,
-                "platform": "teamspeak",
-                "away": client.away,
-                "input_muted": client.input_muted,
-                "output_muted": client.output_muted,
-                "channel_commander": client.channel_commander,
-            }));
+            return Ok(format_im_client_info_response(&client, &groups));
         }
 
         let ts_adapter = unified_ts_adapter(ctx)?;
@@ -273,5 +284,47 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn im_client_info_response_includes_uid_in_json_and_summary_when_present() {
+        let with_uid = tsclient_rs::ClientInfo {
+            server_groups: Some(vec![6]),
+            away: Some(false),
+            input_muted: Some(false),
+            output_muted: Some(false),
+            channel_commander: Some(false),
+            ..test_client_info(7, "Alice", Some("alice_uid="), 3)
+        };
+        let res = format_im_client_info_response(&with_uid, &[6]);
+        assert_eq!(res["status"], "ok");
+        assert_eq!(res["platform"], "teamspeak");
+        assert_eq!(res["uid"], "alice_uid=");
+        let msg = res["message"].as_str().unwrap();
+        assert!(msg.contains("uid:alice_uid="), "{msg}");
+        assert!(msg.contains("nickname:Alice"), "{msg}");
+        assert!(msg.contains("ID:7"), "{msg}");
+
+        let without_uid = tsclient_rs::ClientInfo {
+            server_groups: Some(vec![]),
+            away: Some(false),
+            input_muted: Some(false),
+            output_muted: Some(false),
+            channel_commander: Some(false),
+            ..test_client_info(8, "Guest", None, 1)
+        };
+        let res = format_im_client_info_response(&without_uid, &[]);
+        assert_eq!(res["uid"], Value::Null);
+        let msg = res["message"].as_str().unwrap();
+        assert!(!msg.contains("uid:"), "{msg}");
+
+        let empty_uid = tsclient_rs::ClientInfo {
+            server_groups: Some(vec![]),
+            ..test_client_info(9, "EmptyUid", Some(""), 1)
+        };
+        let res = format_im_client_info_response(&empty_uid, &[]);
+        assert_eq!(res["uid"], "");
+        let msg = res["message"].as_str().unwrap();
+        assert!(!msg.contains("uid:"), "{msg}");
     }
 }

@@ -273,16 +273,16 @@ impl Tool for MusicControl {
 
     fn description(&self) -> &'static str {
         match self.backend.as_str() {
-            "ts3audiobot" => "Control the TS3AudioBot music player via chat commands. \
-                             Play songs, manage playlists, and switch modes.",
-            "tsmusicbot" => "Control the TSMusicBot music player via chat commands. \
-                            Supports play, pause, resume, next/prev, stop, volume, mode, queue, search, add, playlist, fm.",
-            "tsbot_backend" => "Control NeteaseTSBot playback, search, NetEase/QQ enqueue, share links. \
-                                Call action='load_modules' for: \
+            "ts3audiobot" => "Control TS3AudioBot via chat: play, playlists, modes.",
+            "tsmusicbot" => "Control TSMusicBot via chat commands.",
+            "tsbot_backend" => {
+                "Control music playback/search/NetEase/QQ/shares. \
+                                Load via 'load_modules': \
                                 music_sources (Bilibili/Kugou/Jellyfin/yt-dlp/URL/local), \
-                                music_queue (queue ops), \
-                                music_saved_queues (saved playlists), \
-                                music_extras (history/lyrics/FX/timer).",
+                                music_queue (queue), \
+                                music_saved_queues (playlists), \
+                                music_extras (history/lyrics/FX/timer)."
+            }
             _ => "",
         }
     }
@@ -360,7 +360,6 @@ fn ts3audiobot_schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "description": "The action to perform. Sends commands to TS3AudioBot via chat.",
                 "enum": [
                     "play", "add", "gedan", "gedanid",
                     "playid", "addid", "mode", "login",
@@ -369,7 +368,7 @@ fn ts3audiobot_schema() -> Value {
             },
             "value": {
                 "type": "string",
-                "description": "Action argument: song name, playlist name/ID, mode number (0=sequential, 1=sequential loop, 2=random, 3=random loop), etc."
+                "description": "Song/playlist name or ID, mode (0=seq, 1=loop, 2=random, 3=rloop)."
             }
         },
         "required": ["action"]
@@ -382,7 +381,6 @@ fn tsmusicbot_schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "description": "The action to perform. Sends ! commands to TSMusicBot via private chat.",
                 "enum": [
                     "play", "add", "search", "playlist",
                     "pause", "resume", "next", "skip", "previous", "prev", "stop",
@@ -391,11 +389,11 @@ fn tsmusicbot_schema() -> Value {
             },
             "value": {
                 "type": "string",
-                "description": "Action argument: song name, playlist name, volume 0-100, mode (seq/loop/random/rloop), etc."
+                "description": "Song/playlist, volume 0-100, mode (seq/loop/random/rloop)."
             },
             "keywords": {
                 "type": "string",
-                "description": "Search keywords (alternative to 'value' for search/play actions)."
+                "description": "Search keywords (alt to value for search/play)."
             }
         },
         "required": ["action"]
@@ -420,7 +418,6 @@ fn tsbot_core_schema() -> Value {
             "action",
             json!({
                 "type": "string",
-                "description": "Action or 'load_modules'.",
                 "enum": core_schema_actions()
             }),
         ),
@@ -428,7 +425,6 @@ fn tsbot_core_schema() -> Value {
             "modules",
             json!({
                 "type": "array",
-                "description": "Non-empty modules to load for 'load_modules'.",
                 "minItems": 1,
                 "items": {
                     "type": "string",
@@ -440,7 +436,7 @@ fn tsbot_core_schema() -> Value {
             "source",
             json!({
                 "type": "string",
-                "description": "Search source (default netease).",
+                "description": "default netease",
                 "enum": tsbot_http::SEARCH_SOURCES
             }),
         ),
@@ -448,14 +444,14 @@ fn tsbot_core_schema() -> Value {
             "keywords",
             json!({
                 "type": "string",
-                "description": "Search query (optional for local)."
+                "description": "opt for local"
             }),
         ),
         (
             "page",
             json!({
                 "type": "integer",
-                "description": "1-based page (not ytdlp; default 1).",
+                "description": "default 1, not ytdlp",
                 "minimum": 1
             }),
         ),
@@ -463,7 +459,7 @@ fn tsbot_core_schema() -> Value {
             "limit",
             json!({
                 "type": "integer",
-                "description": "Search limit (default 20).",
+                "description": "default 20",
                 "minimum": 1,
                 "maximum": 50
             }),
@@ -472,35 +468,29 @@ fn tsbot_core_schema() -> Value {
             "path",
             json!({
                 "type": "string",
-                "description": "Local search subdir."
+                "description": "local subdir"
             }),
         ),
         (
             "song_id",
             json!({
                 "type": "string",
-                "description": "NetEase song ID."
+                "description": "NetEase ID"
             }),
         ),
         (
             "song_mid",
             json!({
                 "type": "string",
-                "description": "QQ Music song mid."
+                "description": "QQ mid"
             }),
         ),
-        (
-            "album_mid",
-            json!({
-                "type": "string",
-                "description": "QQ album mid."
-            }),
-        ),
+        ("album_mid", json!({"type": "string"})),
         (
             "title",
             json!({
                 "type": "string",
-                "description": "Title (required for queue_*)."
+                "description": "req for queue_*"
             }),
         ),
         ("artist", json!({"type": "string"})),
@@ -511,7 +501,7 @@ fn tsbot_core_schema() -> Value {
             "level",
             json!({
                 "type": "string",
-                "description": "NetEase quality (default auto).",
+                "description": "NetEase, default auto",
                 "enum": tsbot_http::NETEASE_LEVELS
             }),
         ),
@@ -519,36 +509,24 @@ fn tsbot_core_schema() -> Value {
             "quality",
             json!({
                 "type": "string",
-                "description": "QQ quality (default 320).",
+                "description": "QQ, default 320",
                 "enum": tsbot_http::QQMUSIC_QUALITIES
             }),
         ),
-        (
-            "play_now",
-            json!({
-                "type": "boolean",
-                "description": "Play immediately."
-            }),
-        ),
+        ("play_now", json!({"type": "boolean"})),
         (
             "text",
             json!({
                 "type": "string",
-                "description": "Share text or link."
+                "description": "share text/link"
             }),
         ),
-        (
-            "enqueue",
-            json!({
-                "type": "boolean",
-                "description": "Enqueue resolved share."
-            }),
-        ),
+        ("enqueue", json!({"type": "boolean"})),
         (
             "seek_time",
             json!({
                 "type": "number",
-                "description": "Seek position in seconds.",
+                "description": "seconds",
                 "minimum": 0
             }),
         ),
@@ -939,6 +917,7 @@ mod tests {
             ts_adapter: None,
             connectors: None,
             caller_id: 1,
+            caller_uid: String::new(),
             caller_name: "tester".to_string(),
             caller_groups: vec![],
             caller_channel_group_id: 0,
@@ -1063,6 +1042,94 @@ mod tests {
             compact.chars().count() <= 2_500,
             "resident tsbot music_control schema grew to {} chars (budget <= 2500)",
             compact.chars().count()
+        );
+    }
+
+    #[test]
+    fn resident_11_tool_worst_case_schemas_stay_within_compressed_budget() {
+        use crate::config::web_search::{SearchProvider, WebSearchConfig};
+        use crate::config::{ImConnectorConfig, McpTransport, VoiceReplayConfig};
+        use crate::mcp::{McpCallOutput, McpManager, McpServerState, McpServerStatus};
+        use crate::tools::{ToolRegistry, VoiceAudioHandles};
+
+        let mut tg = ImConnectorConfig::test_telegram("tg-main");
+        tg.enabled = true;
+        tg.writable = true;
+        tg.allowed_chats = vec!["-1001".to_string()];
+
+        let mut sat = ImConnectorConfig::test_satori("satori-qq");
+        sat.enabled = true;
+        sat.writable = true;
+        sat.allowed_chats = vec!["grp-1".to_string()];
+
+        let config = Arc::new(AppConfig {
+            music_backend: Some(tsbot_config()),
+            im_connectors: vec![tg, sat],
+            voice_replay: VoiceReplayConfig {
+                enabled: true,
+                ..VoiceReplayConfig::default()
+            },
+            web_search: WebSearchConfig {
+                provider: SearchProvider::Exa,
+            },
+            ..AppConfig::default()
+        });
+        let mock_mcp = Arc::new(McpManager::for_mock_servers(
+            vec![McpServerStatus {
+                name: "docs".to_string(),
+                description: String::new(),
+                transport: McpTransport::StreamableHttp,
+                state: McpServerState::Connected,
+                tool_count: 1,
+                last_error: None,
+            }],
+            Vec::new(),
+            Arc::new(|public_tool, _, _| {
+                Box::pin(async move {
+                    Ok(McpCallOutput {
+                        server: "docs".to_string(),
+                        public_tool,
+                        is_error: false,
+                        text: "ok".to_string(),
+                    })
+                })
+            }),
+        ));
+
+        let registry =
+            ToolRegistry::with_defaults(config, VoiceAudioHandles::default(), Some(mock_mcp), None);
+        let baseline_11: Vec<String> = [
+            "ban_client",
+            "get_client_info",
+            "kick_client",
+            "mcp:docs:*",
+            "move_client",
+            "music_control",
+            "poke_client",
+            "send_message",
+            "voice_replay",
+            "web_fetch",
+            "web_search",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let schemas = registry.to_tool_schemas(&baseline_11);
+        assert_eq!(schemas.len(), 11);
+
+        let per_tool: Vec<(String, usize)> = schemas
+            .iter()
+            .map(|s| {
+                (
+                    s["function"]["name"].as_str().unwrap().to_string(),
+                    s.to_string().chars().count(),
+                )
+            })
+            .collect();
+        let total_chars = Value::Array(schemas).to_string().chars().count();
+        assert!(
+            total_chars <= 5_450,
+            "11-tool worst-case schema total is {total_chars} chars (budget <= 5450): {per_tool:?}"
         );
     }
 

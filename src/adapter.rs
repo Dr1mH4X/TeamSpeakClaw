@@ -21,6 +21,7 @@ use crate::adapter::lifecycle::{
 use crate::adapter::reconnect::wait_with_timeout;
 use crate::config::AppConfig;
 use crate::llm::LlmEngine;
+use crate::memory::MemoryStore;
 use crate::permission::PermissionGate;
 use crate::router::{EventRouter, ImRouterHandles, RouterContext, RouterExit};
 use crate::tools::ToolRegistry;
@@ -107,15 +108,35 @@ fn format_terminal_disconnect_error(cause: Option<tsclient_rs::Error>) -> anyhow
     }
 }
 
-pub async fn run(
-    config: Arc<AppConfig>,
-    gate: Arc<PermissionGate>,
-    registry: Arc<ToolRegistry>,
-    llm: Arc<LlmEngine>,
-    shutdown: CancellationToken,
-    voice_audio: crate::tools::VoiceAudioHandles,
-    ui: Ui,
-) -> Result<()> {
+/// `adapter::run` 启动依赖句柄。
+pub struct AdapterHandles {
+    pub config: Arc<AppConfig>,
+    pub gate: Arc<PermissionGate>,
+    pub registry: Arc<ToolRegistry>,
+    pub llm: Arc<LlmEngine>,
+    pub shutdown: CancellationToken,
+    pub voice_audio: crate::tools::VoiceAudioHandles,
+    pub memory: Option<Arc<MemoryStore>>,
+    pub ui: Ui,
+}
+
+struct ConnectedTs {
+    adapter: Arc<TsAdapter>,
+    event_rx: broadcast::Receiver<TsEvent>,
+    disconnect_rx: watch::Receiver<bool>,
+}
+
+pub async fn run(handles: AdapterHandles) -> Result<()> {
+    let AdapterHandles {
+        config,
+        gate,
+        registry,
+        llm,
+        shutdown,
+        voice_audio,
+        memory,
+        ui,
+    } = handles;
     let wakeword_models = if config.headless.wakeword.enabled {
         let phase = ui.phase("wakeword", "loading");
         match load_wakeword_models(&config) {
@@ -133,7 +154,15 @@ pub async fn run(
     };
 
     let mut reconnect = ReconnectState::default();
-    let context = RouterContext::new(config, gate, llm, registry, voice_audio.clone(), ui.clone());
+    let context = RouterContext::new(
+        config,
+        gate,
+        llm,
+        registry,
+        voice_audio.clone(),
+        memory,
+        ui.clone(),
+    );
 
     loop {
         // 连接阶段的失败与运行阶段的结果都汇成 (类别, 失败原因)，
@@ -158,9 +187,11 @@ pub async fn run(
                 let adapter_ref = Arc::clone(&adapter);
                 let session = run_connected_session(
                     context.clone(),
-                    adapter,
-                    event_rx,
-                    disconnect_rx,
+                    ConnectedTs {
+                        adapter,
+                        event_rx,
+                        disconnect_rx,
+                    },
                     shutdown.clone(),
                     voice_audio.clone(),
                     wakeword_models.clone(),
@@ -219,13 +250,16 @@ pub async fn run(
 
 async fn run_connected_session(
     context: RouterContext,
-    adapter: Arc<TsAdapter>,
-    event_rx: broadcast::Receiver<TsEvent>,
-    disconnect_rx: watch::Receiver<bool>,
+    connected: ConnectedTs,
     shutdown: CancellationToken,
     voice_audio: crate::tools::VoiceAudioHandles,
     wakeword_models: Option<Arc<WakewordModels>>,
 ) -> SessionCompletion {
+    let ConnectedTs {
+        adapter,
+        event_rx,
+        disconnect_rx,
+    } = connected;
     let ui = context.ui.clone();
     let im_shutdown = shutdown.child_token();
     let enabled_im_count = context
@@ -303,6 +337,7 @@ async fn run_connected_session(
             bridge_state: voice_bridge_state,
             voice_audio,
             wakeword_models,
+            memory: context.memory.clone(),
             ui: ui.clone(),
         },
     )

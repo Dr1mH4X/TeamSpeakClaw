@@ -949,6 +949,7 @@ mod tests {
                     ts_adapter: None,
                     connectors: None,
                     caller_id: 1,
+                    caller_uid: String::new(),
                     caller_name: "test".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
@@ -1272,6 +1273,7 @@ mod tests {
                     ts_adapter: None,
                     connectors: None,
                     caller_id: 1,
+                    caller_uid: String::new(),
                     caller_name: "test".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
@@ -1410,6 +1412,7 @@ mod tests {
             config.clone(),
             crate::tools::VoiceAudioHandles::default(),
             None,
+            None,
         );
         let source = SessionSource::TeamSpeak {
             uid: "music-turn-test".to_string(),
@@ -1440,6 +1443,7 @@ mod tests {
                     ts_adapter: None,
                     connectors: None,
                     caller_id: 1,
+                    caller_uid: String::new(),
                     caller_name: "tester".to_string(),
                     caller_groups: Vec::new(),
                     caller_channel_group_id: 0,
@@ -1614,6 +1618,7 @@ mod tests {
             config.clone(),
             crate::tools::VoiceAudioHandles::default(),
             Some(mcp),
+            None,
         );
         let source = SessionSource::TeamSpeak {
             uid: "mcp-turn-test".to_string(),
@@ -1644,6 +1649,7 @@ mod tests {
                 ts_adapter: None,
                 connectors: None,
                 caller_id: 1,
+                caller_uid: String::new(),
                 caller_name: "tester".to_string(),
                 caller_groups: Vec::new(),
                 caller_channel_group_id: 0,
@@ -1681,6 +1687,7 @@ mod tests {
                 ts_adapter: None,
                 connectors: None,
                 caller_id: 1,
+                caller_uid: String::new(),
                 caller_name: "tester".to_string(),
                 caller_groups: Vec::new(),
                 caller_channel_group_id: 0,

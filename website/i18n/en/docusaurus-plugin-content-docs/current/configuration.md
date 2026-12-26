@@ -184,6 +184,21 @@ The `[voice_replay]` config section controls TeamSpeak recording-window replay. 
 - Replay works with only this switch on (listen-only); voice NL trigger still needs STT.
 - Syntax and usage: [usage.md](usage.md).
 
+### Persistent Memory
+
+The `[memory]` section controls persistent memory and cross-platform identity mapping; disabled by default, restart after changes.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Enable persistent memory storage and the `memory` tool |
+
+```toml
+[memory]
+enabled = true
+```
+
+When enabled, memory files live under `data/` next to the executable: `data/identities.json` (cross-platform identity bindings), `data/memory/channel.md` (channel memory, up to 500 chars), `data/memory/people/<person_id>.md` (per-person profile, up to 600 chars), and `data/memory/notes/YYYY-MM-DD.md` (daily notes by local date, up to 200 chars per line, pruned automatically after 90 days). Markdown files can be edited manually and reload automatically on file changes without restart. Each turn injects only bounded channel memory and the current speaker's profile as untrusted reference facts.
+
 ### System Prompt
 
 The system prompt and TTS style prompt are built into the program and are not exposed as configuration.
@@ -215,6 +230,7 @@ Controls which user groups can use which features. **All matching rules' allowed
 | `web_fetch` | Fetch the body of a specified public HTTP(S) URL as Markdown |
 | `voice_replay` | Voice window replay via `!replay [N] [@Name]`; per-speaker is more sensitive |
 | `mcp_tools` | External MCP tool catalog and on-demand loader (exposed automatically with `*` or any `mcp:<server>:*` / `mcp:<server>:<raw_tool>` permission) |
+| `memory` | Read and write persistent memory (`memory:bind` or `*` required to bind cross-platform identities or edit another person's profile) |
 
 ### IM Connector and Cross-platform Behavior Notes
 
@@ -239,3 +255,12 @@ External MCP tools are denied by default; grant access in `allowed_tools` in `ac
 - `mcp:<server>:<raw_tool>`: allow only a single tool from the specified MCP server (`<raw_tool>` is the server's original tool name)
 
 Whenever a caller matches any of the patterns above, the resident `mcp_tools` entry is exposed automatically; within a turn, the model lists and loads authorized tools on demand before invoking them, with ACL re-checked at every stage.
+
+### Memory Permission Granularity (ACL)
+
+The persistent memory tool is denied by default; grant access in `allowed_tools` in `acl.toml` using two patterns:
+
+- `memory`: allow searching and reading memory, updating channel memory, appending notes, and editing the caller's own profile
+- `memory:bind`: includes base `memory` access plus cross-platform identity binding (`bind_identity`) and editing another person's profile (`*` includes this automatically)
+
+Granting `memory:bind` automatically exposes the `memory` tool without duplicating the base permission name.

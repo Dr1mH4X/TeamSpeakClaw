@@ -184,6 +184,21 @@ musicbot_name = "TSBot"
 - 无 STT/TTS 仅开本开关时也可录制与回放（只听不说）；语音自然语言触发仍需 STT。
 - 语法与用法见 [usage.md](usage.md)。
 
+### 持久化记忆
+
+`[memory]` 区段控制持久化记忆与跨平台身份映射，默认关闭；修改后重启进程生效。
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enabled` | bool | `false` | 是否启用持久化记忆存储与 `memory` 工具 |
+
+```toml
+[memory]
+enabled = true
+```
+
+启用后，记忆文件保存在可执行文件同级 `data/` 目录下：`data/identities.json`（跨平台身份绑定）、`data/memory/channel.md`（频道常驻记忆，最多 500 字符）、`data/memory/people/<person_id>.md`（个人档案，最多 600 字符）以及 `data/memory/notes/YYYY-MM-DD.md`（按本地日期切分的日志笔记，单条最多 200 字符，90 天自动清理）。Markdown 文件可直接人工编辑，程序按文件变更自动热重载，无需重启。每回合仅按字符预算向模型注入频道记忆与当前发言人档案，并标记为不可信参考事实。
+
 ### 系统提示词
 
 系统提示词与 TTS 风格提示内置于程序，不作为配置项提供。
@@ -215,6 +230,7 @@ musicbot_name = "TSBot"
 | `web_fetch` | 抓取指定公网 HTTP(S) URL 的正文并转为 Markdown |
 | `voice_replay` | 语音窗口回放：可对窗内说话人执行 `!replay [N] [@Name]`；单人回放更敏感 |
 | `mcp_tools` | 外部 MCP 工具目录与按需加载入口（拥有 `*` 或任一 `mcp:<server>:*` / `mcp:<server>:<raw_tool>` 权限时自动暴露） |
+| `memory` | 读写持久化记忆（跨平台身份绑定与修改他人档案需 `memory:bind` 或 `*`） |
 
 ### IM 连接器与跨平台行为说明
 
@@ -239,3 +255,12 @@ musicbot_name = "TSBot"
 - `mcp:<server>:<raw_tool>`：仅允许指定 MCP 服务器的单个原始工具（`<raw_tool>` 为服务器声明的原始工具名）
 
 只要调用者命中上述任一模式，常驻入口 `mcp_tools` 即自动可见；模型在回合内先列出并按需加载已授权工具，再执行调用，每个阶段均独立复核 ACL。
+
+### 记忆权限粒度（ACL）
+
+持久化记忆工具默认拒绝，可在 `acl.toml` 的 `allowed_tools` 中按以下粒度授权：
+
+- `memory`：允许检索与查看记忆、更新频道记忆、追加日志笔记以及维护调用者本人的个人档案
+- `memory:bind`：包含 `memory` 全部基础权限，并额外允许跨平台绑定身份（`bind_identity`）及修改他人档案（`*` 自动包含此权限）
+
+授予 `memory:bind` 时，`memory` 工具会自动暴露，无需重复填写基础权限名。

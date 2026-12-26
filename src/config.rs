@@ -5,6 +5,7 @@ pub mod im;
 pub mod llm;
 pub mod logging;
 pub mod mcp;
+pub mod memory;
 pub mod music_backend;
 pub mod voice_replay;
 pub mod web_search;
@@ -15,6 +16,7 @@ pub use im::{ChatKind, ConnectorPlatform, ImConnectorConfig};
 pub use llm::LlmConfig;
 pub use logging::LogConfig;
 pub use mcp::{McpServerConfig, McpTransport};
+pub use memory::MemoryConfig;
 pub use music_backend::MusicBackendConfig;
 pub use voice_replay::VoiceReplayConfig;
 pub use web_search::WebSearchConfig;
@@ -54,6 +56,11 @@ pub fn config_dir() -> PathBuf {
     exe_dir().join("config")
 }
 
+/// 持久化数据目录：exe 同级 `data/`（存放记忆与身份映射）
+pub fn data_dir() -> PathBuf {
+    exe_dir().join("data")
+}
+
 /// 模型目录：exe 同级 `models/`（Docker 挂载 `./models:/app/models`，与 whisper 的模型目录同一宿主目录）
 pub fn models_dir() -> PathBuf {
     exe_dir().join("models")
@@ -72,6 +79,7 @@ pub struct AppConfig {
     pub logging: LogConfig,
     pub voice_replay: VoiceReplayConfig,
     pub web_search: WebSearchConfig,
+    pub memory: MemoryConfig,
 }
 
 impl AppConfig {

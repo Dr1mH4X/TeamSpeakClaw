@@ -4,6 +4,7 @@ mod config;
 mod llm;
 mod log;
 mod mcp;
+mod memory;
 mod permission;
 mod prompt;
 mod router;
@@ -42,6 +43,14 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
     let config = Arc::new(cfg);
     let gate = Arc::new(PermissionGate::new(acl_config));
     let voice_audio = crate::tools::VoiceAudioHandles::default();
+    let data_dir = crate::config::data_dir();
+    let memory_store = if config.memory.enabled {
+        let store = Arc::new(crate::memory::MemoryStore::open(data_dir).await?);
+        ui.step_ok("memory", "enabled");
+        Some(store)
+    } else {
+        None
+    };
     let shutdown = CancellationToken::new();
     let mcp_manager =
         Arc::new(crate::mcp::McpManager::start(&config.mcp_servers, shutdown.child_token()).await?);
@@ -62,6 +71,7 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
         config.clone(),
         voice_audio.clone(),
         Some(mcp_manager.clone()),
+        memory_store.clone(),
     ));
     ui.step_ok("tools", format!("{} enabled", registry.list_tools().len()));
     let llm = match LlmEngine::new(config.clone()) {
@@ -73,15 +83,16 @@ async fn run(args: Args, ui: ui::Ui) -> Result<()> {
         }
     };
 
-    let run = crate::adapter::run(
+    let run = crate::adapter::run(crate::adapter::AdapterHandles {
         config,
         gate,
         registry,
         llm,
-        shutdown.clone(),
+        shutdown: shutdown.clone(),
         voice_audio,
-        ui.clone(),
-    );
+        memory: memory_store,
+        ui: ui.clone(),
+    });
     tokio::pin!(run);
 
     let outcome = tokio::select! {

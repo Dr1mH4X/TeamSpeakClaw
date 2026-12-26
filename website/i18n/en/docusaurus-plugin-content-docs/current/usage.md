@@ -170,6 +170,14 @@ Controls [NeteaseTSBot](https://github.com/yichen11818/NeteaseTSBot) via HTTP AP
 - **Client Info**: "Show detailed info for UserA"
 - **Web Search**: "Search for today's latest news"
 
+### Persistent Memory
+
+Available after enabling `[memory]` in `settings.toml` and granting `memory` in `acl.toml`:
+
+- **Save preferences or facts**: "Remember that I raid every Friday at 9 PM", "Save channel note: check mic before gaming"
+- **Search history**: "Search notes from the last server migration"
+- **Bind cross-platform identities** (requires `memory:bind` or `*`): "Link my TeamSpeak account and Telegram account as the same person"
+
 ## FAQ
 
 - **The bot is not responding?**
