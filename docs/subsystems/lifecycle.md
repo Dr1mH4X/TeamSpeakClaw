@@ -11,7 +11,7 @@
 ## 关键路径与序列
 
 1. 连接循环开始前预加载并校验唤醒词 ONNX 模型；失败直接终止进程，成功则在后续重连间复用。
-2. `TsAdapter::connect()` 建立 TeamSpeak 连接：遇到 `tsclient_rs::default_should_retry()` 判定的永久错误（密码错误、封禁、非法地址）立即退出；已建连会话的中途网络闪断由 `tsclient-rs` 原地重连，外层循环只在不可恢复断线（退出）或 headless 组件异常时介入。
+2. `TsAdapter::connect()` 建立 TeamSpeak 连接：遇到 `tsclient_rs::default_client_should_retry()` 判定的永久错误（密码错误、封禁、非法地址）立即退出；已建连会话的中途网络闪断由 `tsclient-rs` 原地重连，外层循环只在不可恢复断线（退出）或 headless 组件异常时介入。
 3. 会话建立后非阻塞启动已启用的 IM 连接器、启动 headless 运行时并进入 `router::run_routers()`；IM 连接器内部故障与重连完全隔离于自身任务与 UI 状态栏，不触发 TS 会话退出；当 TS 断线、headless 故障或收到停机信号时依次回收 IM 连接器、headless 运行时并调用 `TsAdapter::quit()` 取消后台重连定时器。
 
 ## 不变量

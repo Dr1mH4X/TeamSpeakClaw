@@ -1,9 +1,10 @@
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -322,8 +323,8 @@ pub struct SatoriConnector {
     http_base: String,
     token: String,
     http: reqwest::Client,
-    identity: Arc<StdMutex<SatoriIdentity>>,
-    event_tx: StdMutex<Option<broadcast::Sender<ImInboundEvent>>>,
+    identity: Arc<SyncMutex<SatoriIdentity>>,
+    event_tx: SyncMutex<Option<broadcast::Sender<ImInboundEvent>>>,
     state_tx: watch::Sender<ConnectorState>,
     shutdown: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -335,7 +336,7 @@ impl SatoriConnector {
         let http = reqwest::Client::builder()
             .build()
             .map_err(|err| anyhow!("Failed to initialize Satori HTTP client: {err}"))?;
-        let identity = Arc::new(StdMutex::new(SatoriIdentity::from_config(config)));
+        let identity = Arc::new(SyncMutex::new(SatoriIdentity::from_config(config)));
         let (event_tx, _) = broadcast::channel::<ImInboundEvent>(256);
         let (state_tx, _) = watch::channel(ConnectorState::Connecting);
 
@@ -360,7 +361,7 @@ impl SatoriConnector {
             token,
             http,
             identity,
-            event_tx: StdMutex::new(Some(event_tx)),
+            event_tx: SyncMutex::new(Some(event_tx)),
             state_tx,
             shutdown,
             task: Mutex::new(Some(task)),
@@ -383,7 +384,7 @@ impl ImConnector for SatoriConnector {
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ImInboundEvent> {
-        let guard = self.event_tx.lock().expect("satori event_tx lock poisoned");
+        let guard = self.event_tx.lock();
         match guard.as_ref() {
             Some(tx) => tx.subscribe(),
             None => {
@@ -399,12 +400,7 @@ impl ImConnector for SatoriConnector {
         if chat_id.is_empty() {
             anyhow::bail!("Satori channel_id must not be empty");
         }
-        let Some((platform, self_id)) = self
-            .identity
-            .lock()
-            .expect("satori identity lock poisoned")
-            .outbound_headers()
-        else {
+        let Some((platform, self_id)) = self.identity.lock().outbound_headers() else {
             anyhow::bail!(
                 "Satori connector '{}' has not resolved platform/self_id yet",
                 self.id
@@ -463,10 +459,7 @@ impl ImConnector for SatoriConnector {
     async fn shutdown(&self) {
         self.shutdown.cancel();
         self.state_tx.send_replace(ConnectorState::Down);
-        self.event_tx
-            .lock()
-            .expect("satori event_tx lock poisoned")
-            .take();
+        self.event_tx.lock().take();
         let handle = self.task.lock().await.take();
         if let Some(handle) = handle {
             let mut guard = AbortHandleOnDrop::new(handle);
@@ -489,9 +482,7 @@ impl ImConnector for SatoriConnector {
 impl Drop for SatoriConnector {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        if let Ok(mut guard) = self.event_tx.lock() {
-            guard.take();
-        }
+        self.event_tx.lock().take();
         if let Ok(mut guard) = self.task.try_lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
@@ -504,7 +495,7 @@ struct SatoriLoopContext {
     connector_id: String,
     ws_url: url::Url,
     token: String,
-    identity: Arc<StdMutex<SatoriIdentity>>,
+    identity: Arc<SyncMutex<SatoriIdentity>>,
     event_tx: broadcast::Sender<ImInboundEvent>,
     state_tx: watch::Sender<ConnectorState>,
     shutdown: CancellationToken,
@@ -514,7 +505,7 @@ async fn run_ws_loop(ctx: SatoriLoopContext) {
     let mut retry = ReconnectState::default();
     // 预标记会话已建立：IM 连接器自愈重连无次数上限，耗尽分支不可达。
     retry.record_session_started();
-    let last_sn = Arc::new(StdMutex::new(None::<i64>));
+    let last_sn = Arc::new(SyncMutex::new(None::<i64>));
     let ctx = Arc::new(ctx);
 
     let loop_result = run_retry_loop(
@@ -544,7 +535,7 @@ async fn run_ws_loop(ctx: SatoriLoopContext) {
 
 async fn run_ws_attempt(
     ctx: &SatoriLoopContext,
-    last_sn: &StdMutex<Option<i64>>,
+    last_sn: &SyncMutex<Option<i64>>,
 ) -> AttemptOutcome {
     let mut ready_received = false;
     let result = run_single_ws_session(ctx, last_sn, &mut ready_received).await;
@@ -578,7 +569,7 @@ async fn run_ws_attempt(
 
 async fn run_single_ws_session(
     ctx: &SatoriLoopContext,
-    last_sn: &StdMutex<Option<i64>>,
+    last_sn: &SyncMutex<Option<i64>>,
     ready_received: &mut bool,
 ) -> Result<()> {
     let connector_id = ctx.connector_id.as_str();
@@ -596,7 +587,7 @@ async fn run_single_ws_session(
 
     let (mut sink, mut stream) = ws_stream.split();
 
-    let resume_sn = *last_sn.lock().expect("satori sn lock poisoned");
+    let resume_sn = *last_sn.lock();
     let identify_json = serde_json::to_string(&SatoriIdentifyFrame {
         op: SATORI_OP_IDENTIFY,
         body: SatoriIdentifyBody {
@@ -643,10 +634,7 @@ async fn run_single_ws_session(
                                 if let Some(body) = frame.body {
                                     match serde_json::from_value::<SatoriReadyBody>(body) {
                                         Ok(ready) => {
-                                            ctx.identity
-                                                .lock()
-                                                .expect("satori identity lock poisoned")
-                                                .apply_ready(&ready.logins);
+                                            ctx.identity.lock().apply_ready(&ready.logins);
                                         }
                                         Err(err) => {
                                             warn!(
@@ -680,13 +668,10 @@ async fn run_single_ws_session(
                                     }
                                 };
                                 if let Some(sn) = event.sn.or(event.id) {
-                                    *last_sn.lock().expect("satori sn lock poisoned") = Some(sn);
+                                    *last_sn.lock() = Some(sn);
                                 }
                                 let id_snapshot = {
-                                    let mut guard = ctx
-                                        .identity
-                                        .lock()
-                                        .expect("satori identity lock poisoned");
+                                    let mut guard = ctx.identity.lock();
                                     guard.apply_event_fallback(
                                         event.resolved_platform(),
                                         event.resolved_self_id(),
@@ -1151,8 +1136,9 @@ mod tests {
     async fn satori_ws_handshake_event_stream_and_http_message_create_roundtrip() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let captured_headers: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
-        let captured_body: Arc<StdMutex<Option<serde_json::Value>>> = Arc::new(StdMutex::new(None));
+        let captured_headers: Arc<SyncMutex<Vec<String>>> = Arc::new(SyncMutex::new(Vec::new()));
+        let captured_body: Arc<SyncMutex<Option<serde_json::Value>>> =
+            Arc::new(SyncMutex::new(None));
         let server_headers = captured_headers.clone();
         let server_body = captured_body.clone();
 
@@ -1201,8 +1187,8 @@ mod tests {
             let n = http_tcp.read(&mut buf).await.unwrap();
             let raw = String::from_utf8_lossy(&buf[..n]).to_string();
             let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-            server_headers.lock().unwrap().push(head.to_string());
-            *server_body.lock().unwrap() = Some(serde_json::from_str(body).unwrap());
+            server_headers.lock().push(head.to_string());
+            *server_body.lock() = Some(serde_json::from_str(body).unwrap());
             let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
             let _ = http_tcp.write_all(resp.as_bytes()).await;
 
@@ -1237,13 +1223,13 @@ mod tests {
         assert_eq!(*state_rx.borrow(), ConnectorState::Connected);
 
         connector.send_text("grp-7", "ok <1 & 2>").await.unwrap();
-        let headers = captured_headers.lock().unwrap()[0].to_ascii_lowercase();
+        let headers = captured_headers.lock()[0].to_ascii_lowercase();
         assert!(headers.contains("authorization: bearer satori-secret"));
         assert!(headers.contains("satori-platform: qq"));
         assert!(headers.contains("satori-user-id: bot-99"));
         assert!(headers.contains("x-platform: qq"));
         assert!(headers.contains("x-self-id: bot-99"));
-        let body = captured_body.lock().unwrap().clone().unwrap();
+        let body = captured_body.lock().clone().unwrap();
         assert_eq!(body["channel_id"], "grp-7");
         assert_eq!(body["content"], "ok &lt;1 &amp; 2&gt;");
 
@@ -1343,12 +1329,12 @@ mod tests {
             connector_id: "sat-retry".to_string(),
             ws_url,
             token: "tok".to_string(),
-            identity: Arc::new(StdMutex::new(SatoriIdentity::default())),
+            identity: Arc::new(SyncMutex::new(SatoriIdentity::default())),
             event_tx,
             state_tx,
             shutdown: CancellationToken::new(),
         };
-        let last_sn = StdMutex::new(None::<i64>);
+        let last_sn = SyncMutex::new(None::<i64>);
 
         // 第 1 轮异常断开：因已收到 READY，session_started 必为 true（触发退避重置）并切入 Reconnecting
         let first_outcome = run_ws_attempt(&ctx, &last_sn).await;
@@ -1361,7 +1347,7 @@ mod tests {
         ));
         assert_eq!(*state_rx.borrow(), ConnectorState::Reconnecting);
         assert_eq!(rx.recv().await.unwrap().text, "before-drop");
-        assert_eq!(*last_sn.lock().unwrap(), Some(42));
+        assert_eq!(*last_sn.lock(), Some(42));
 
         // 第 2 轮重连：携带 sn=42 恢复并收到新事件
         let second_outcome = run_ws_attempt(&ctx, &last_sn).await;
@@ -1373,7 +1359,7 @@ mod tests {
             }
         ));
         assert_eq!(rx.recv().await.unwrap().text, "after-reconnect");
-        assert_eq!(*last_sn.lock().unwrap(), Some(43));
+        assert_eq!(*last_sn.lock(), Some(43));
 
         server.await.unwrap();
     }

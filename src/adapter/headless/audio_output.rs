@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
+use parking_lot::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot};
@@ -125,13 +126,9 @@ impl AudioOutputStatusInner {
 
     fn snapshot(&self) -> AudioOutputStatus {
         AudioOutputStatus {
-            current: self.current.lock().expect("audio status poisoned").clone(),
+            current: self.current.lock().clone(),
             queued_jobs: self.queued_jobs.load(Ordering::SeqCst),
-            last_error: self
-                .last_error
-                .lock()
-                .expect("audio status poisoned")
-                .clone(),
+            last_error: self.last_error.lock().clone(),
         }
     }
 
@@ -156,17 +153,11 @@ impl AudioOutputStatusInner {
     }
 
     fn register_clip_cancel(&self, cancel_id: u64, cancel: Arc<AtomicBool>) {
-        self.clip_cancels
-            .lock()
-            .expect("audio status poisoned")
-            .insert(cancel_id, cancel);
+        self.clip_cancels.lock().insert(cancel_id, cancel);
     }
 
     fn unregister_clip_cancel(&self, cancel_id: u64) {
-        self.clip_cancels
-            .lock()
-            .expect("audio status poisoned")
-            .remove(&cancel_id);
+        self.clip_cancels.lock().remove(&cancel_id);
     }
 }
 
@@ -433,12 +424,7 @@ impl AudioOutput {
 
     /// 级联取消全部仍在队列/播放中的 ToolClip
     pub fn stop_clips(&self) -> usize {
-        let mut map = self
-            .inner
-            .status
-            .clip_cancels
-            .lock()
-            .expect("audio status poisoned");
+        let mut map = self.inner.status.clip_cancels.lock();
         let mut stopped = 0usize;
         map.retain(|_, cancel| {
             if cancel.load(Ordering::SeqCst) {
@@ -476,7 +462,7 @@ impl AudioOutputConsumer {
                         let _ = done.send(Ok(()));
                         continue;
                     }
-                    *status.current.lock().expect("audio status poisoned") = Some(CurrentJobInfo {
+                    *status.current.lock() = Some(CurrentJobInfo {
                         source,
                         kind: JobKind::PcmClip,
                         started_at: std::time::Instant::now(),
@@ -490,10 +476,9 @@ impl AudioOutputConsumer {
                         &ts3_audio_tx,
                     )
                     .await;
-                    *status.current.lock().expect("audio status poisoned") = None;
+                    *status.current.lock() = None;
                     if let Err(error) = &result {
-                        *status.last_error.lock().expect("audio status poisoned") =
-                            Some(error.to_string());
+                        *status.last_error.lock() = Some(error.to_string());
                     }
                     let mapped = result.map_err(|error| error.to_string());
                     let _ = done.send(mapped);
@@ -511,7 +496,7 @@ impl AudioOutputConsumer {
                         let _ = done.send(Ok(()));
                         continue;
                     }
-                    *status.current.lock().expect("audio status poisoned") = Some(CurrentJobInfo {
+                    *status.current.lock() = Some(CurrentJobInfo {
                         source,
                         kind: JobKind::EncodedStream,
                         started_at: std::time::Instant::now(),
@@ -526,10 +511,9 @@ impl AudioOutputConsumer {
                         &ts3_audio_tx,
                     )
                     .await;
-                    *status.current.lock().expect("audio status poisoned") = None;
+                    *status.current.lock() = None;
                     if let Err(error) = &result {
-                        *status.last_error.lock().expect("audio status poisoned") =
-                            Some(error.to_string());
+                        *status.last_error.lock() = Some(error.to_string());
                     }
                     let mapped = result.map_err(|error| error.to_string());
                     let _ = done.send(mapped);
@@ -1233,13 +1217,7 @@ mod tests {
             handle.wait().await.unwrap();
         }
         assert_eq!(output.stop_clips(), 0);
-        let map_len = output
-            .inner
-            .status
-            .clip_cancels
-            .lock()
-            .expect("status poisoned")
-            .len();
+        let map_len = output.inner.status.clip_cancels.lock().len();
         assert_eq!(map_len, 0);
     }
 

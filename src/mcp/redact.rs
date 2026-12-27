@@ -1,7 +1,8 @@
 use crate::config::mcp::parse_stdio_command;
 use crate::config::McpServerConfig;
+use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 
 const SENSITIVE_ENV_KEY_FRAGMENTS: &[&str] = &[
     "KEY",
@@ -103,7 +104,7 @@ impl SecretRedactor {
             return;
         }
 
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.write();
         let mut changed = false;
         for variant in variants {
             for group in &mut guard.runtime_fifo {
@@ -133,7 +134,7 @@ impl SecretRedactor {
             return;
         }
 
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.write();
         variants.retain(|variant| !guard.static_needles.contains(variant));
         if variants.is_empty() {
             return;
@@ -156,7 +157,7 @@ impl SecretRedactor {
         if text.is_empty() {
             return String::new();
         }
-        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.state.read();
         if guard.sorted_needles.is_empty() {
             return text.to_string();
         }

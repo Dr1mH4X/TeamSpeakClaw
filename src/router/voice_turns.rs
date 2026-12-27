@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
+
+use parking_lot::Mutex;
 
 static NEXT_ADMISSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -112,7 +114,7 @@ impl TurnRegistry {
     /// 旧条目仍留在集合里，直到调用方按身份摘除或它们的持有者全部释放——
     /// 文本回合不夺取话语权，忽略返回值时旧条目必须留得住，插话才找得到它。
     pub(crate) fn begin_turn(&self, clid: u32, turn: &Arc<ActiveTurn>) -> Vec<Arc<ActiveTurn>> {
-        let mut turns = self.turns.lock().expect("turn registry poisoned");
+        let mut turns = self.turns.lock();
         turns.retain(|_, entries| {
             entries.retain(|entry| entry.strong_count() > 0);
             !entries.is_empty()
@@ -135,7 +137,7 @@ impl TurnRegistry {
     /// 决定谁先出声，与准入顺序无关，所以插话要取消的是整个集合，只挑一条会留下仍在出声的回合。
     /// 升序只用于日志与定序，不代表播放先后。
     pub(crate) fn producing_turns(&self) -> Vec<(u32, Arc<ActiveTurn>)> {
-        let mut turns = self.turns.lock().expect("turn registry poisoned");
+        let mut turns = self.turns.lock();
         let mut producing = Vec::new();
         for (clid, entries) in turns.iter_mut() {
             entries.retain(|entry| entry.strong_count() > 0);
@@ -153,7 +155,7 @@ impl TurnRegistry {
     /// 按身份摘除条目；只删 `Arc::ptr_eq` 命中的那一条，同 clid 的其他条目（含新回合）不动。
     /// 返回是否确实摘除。
     pub(crate) fn remove_turn(&self, turn: &Arc<ActiveTurn>) -> bool {
-        let mut turns = self.turns.lock().expect("turn registry poisoned");
+        let mut turns = self.turns.lock();
         let mut removed = false;
         turns.retain(|_, entries| {
             entries.retain(|entry| match entry.upgrade() {
@@ -173,7 +175,7 @@ impl TurnRegistry {
     /// 它留给单测断言集合内容
     #[cfg(test)]
     pub(crate) fn active(&self, clid: u32) -> Option<Arc<ActiveTurn>> {
-        let mut turns = self.turns.lock().expect("turn registry poisoned");
+        let mut turns = self.turns.lock();
         let entries = turns.get_mut(&clid)?;
         entries.retain(|entry| entry.strong_count() > 0);
         let latest = entries.iter().rev().find_map(Weak::upgrade);

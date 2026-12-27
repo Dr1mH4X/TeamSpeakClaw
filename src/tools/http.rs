@@ -1,5 +1,6 @@
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub(crate) const USER_AGENT: &str = "TeamSpeakClaw (https://github.com/Dr1mH4X/TeamSpeakClaw)";
@@ -9,7 +10,7 @@ pub(crate) const USER_AGENT: &str = "TeamSpeakClaw (https://github.com/Dr1mH4X/T
 pub(crate) fn shared_client(timeout_secs: u64) -> reqwest::Client {
     static CLIENTS: OnceLock<Mutex<HashMap<u64, reqwest::Client>>> = OnceLock::new();
     let clients = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = clients.lock().expect("http client registry poisoned");
+    let mut guard = clients.lock();
     guard
         .entry(timeout_secs)
         .or_insert_with(|| {

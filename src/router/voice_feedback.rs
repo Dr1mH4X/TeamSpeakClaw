@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -132,19 +133,12 @@ impl FeedbackPlayer {
             return Err(anyhow!("decoded feedback audio is empty for '{phrase}'"));
         }
         let pcm = Arc::new(samples);
-        self.cache
-            .lock()
-            .expect("feedback cache poisoned")
-            .insert(phrase, pcm.clone());
+        self.cache.lock().insert(phrase, pcm.clone());
         Ok(pcm)
     }
 
     fn cached(&self, phrase: &'static str) -> Option<Arc<Vec<i16>>> {
-        self.cache
-            .lock()
-            .expect("feedback cache poisoned")
-            .get(phrase)
-            .cloned()
+        self.cache.lock().get(phrase).cloned()
     }
 
     /// 取该触发点轮换到的短语并入队为 PCM 片段，返回实际选中的短语供日志关联。
@@ -262,7 +256,7 @@ mod tests {
         let player = FeedbackPlayer::new(provider, output);
         {
             // 预置缓存：测试只关心「是否入队」，不触发合成与 ffmpeg 解码
-            let mut cache = player.cache.lock().expect("feedback cache poisoned");
+            let mut cache = player.cache.lock();
             for phrase in feedback_phrases() {
                 cache.insert(phrase, Arc::new(vec![0i16; 960]));
             }

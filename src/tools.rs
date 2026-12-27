@@ -29,8 +29,9 @@ use crate::schedule::ScheduleStore;
 use anyhow::Result;
 use async_trait::async_trait;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use serde_json::Value;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -282,10 +283,7 @@ pub struct TurnToolState {
 
 impl TurnToolState {
     fn load_music_modules(&self, requested: &[music::MusicModule]) -> LoadedMusicModules {
-        let mut loaded = self
-            .loaded_tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut loaded = self.loaded_tools.lock();
         let mut newly_loaded = Vec::new();
         let mut already_loaded = Vec::new();
         for &module in requested {
@@ -316,7 +314,6 @@ impl TurnToolState {
     fn is_music_module_loaded(&self, module: music::MusicModule) -> bool {
         self.loaded_tools
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .any(|entry| matches!(entry, LoadedTurnTool::Music(m) if *m == module))
     }
@@ -325,7 +322,6 @@ impl TurnToolState {
     fn loaded_music_modules(&self) -> Vec<music::MusicModule> {
         self.loaded_tools
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(|entry| match entry {
                 LoadedTurnTool::Music(m) => Some(*m),
@@ -335,10 +331,7 @@ impl TurnToolState {
     }
 
     pub(crate) fn load_mcp_tools(&self, requested: &[LoadedMcpTool]) -> LoadedMcpTools {
-        let mut loaded = self
-            .loaded_tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut loaded = self.loaded_tools.lock();
         let mut newly_loaded = Vec::new();
         let mut already_loaded = Vec::new();
         for tool in requested {
@@ -369,7 +362,6 @@ impl TurnToolState {
     fn get_loaded_mcp_tool(&self, public_name: &str) -> Option<LoadedMcpTool> {
         self.loaded_tools
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find_map(|entry| match entry {
                 LoadedTurnTool::Mcp(m) if m.public_name == public_name => Some(m.clone()),
@@ -380,7 +372,6 @@ impl TurnToolState {
     pub(crate) fn loaded_mcp_tool_names(&self) -> Vec<String> {
         self.loaded_tools
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(|entry| match entry {
                 LoadedTurnTool::Mcp(m) => Some(m.public_name.clone()),
@@ -390,10 +381,7 @@ impl TurnToolState {
     }
 
     fn loaded_tools_snapshot(&self) -> Vec<LoadedTurnTool> {
-        self.loaded_tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.loaded_tools.lock().clone()
     }
 }
 

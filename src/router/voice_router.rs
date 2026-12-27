@@ -1,8 +1,9 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use parking_lot::Mutex as SyncMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -370,9 +371,9 @@ struct TtsStreamState {
     playback_cancel: Arc<AtomicBool>,
     trace_id: String,
     /// 当前流的句段通道；None 表示这条流已收尾
-    tx: StdMutex<Option<mpsc::Sender<(usize, String)>>>,
+    tx: SyncMutex<Option<mpsc::Sender<(usize, String)>>>,
     /// 本轮已起的 synth 任务；abort 时逐个中止
-    tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: SyncMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl TtsStreamState {
@@ -382,7 +383,7 @@ impl TtsStreamState {
         if self.playback_cancel.load(Ordering::SeqCst) {
             return;
         }
-        if self.tx.lock().expect("tts tx poisoned").is_some() {
+        if self.tx.lock().is_some() {
             return;
         }
         let session = match self
@@ -401,7 +402,7 @@ impl TtsStreamState {
             }
         };
         let (tx, rx) = mpsc::channel::<(usize, String)>(TTS_SENTENCE_CAPACITY);
-        *self.tx.lock().expect("tts tx poisoned") = Some(tx);
+        *self.tx.lock() = Some(tx);
         let state = self.clone();
         // 会话交给该流的任务独占：任务被中止时会话随 future drop，job 的段通道随之关闭。
         // 任务另持一份回合句柄，直到本流音频播完才放掉「正在产出」。
@@ -409,12 +410,12 @@ impl TtsStreamState {
         // `finish_drained` 返回后自行收敛，插话时由 `TtsTurnRuntime::abort` 逐个中止
         let keepalive = self.keepalive.clone();
         let task = tokio::spawn(async move { state.run_synth(session, rx, keepalive).await });
-        self.tasks.lock().expect("tts tasks poisoned").push(task);
+        self.tasks.lock().push(task);
     }
 
     /// 关闭当前流的句段通道：当前流的 synth 任务收尾会话并放掉自己那份回合句柄
     fn close_stream(&self) {
-        *self.tx.lock().expect("tts tx poisoned") = None;
+        *self.tx.lock() = None;
     }
 
     /// 单条流的合成任务：句段 → TTS → 会话；通道关闭后等本流音频播完
@@ -502,13 +503,7 @@ impl TtsTurnRuntime {
         self.detached = true;
         self.playback_cancel.store(true, Ordering::SeqCst);
         self.state.close_stream();
-        let tasks: Vec<_> = self
-            .state
-            .tasks
-            .lock()
-            .expect("tts tasks poisoned")
-            .drain(..)
-            .collect();
+        let tasks: Vec<_> = self.state.tasks.lock().drain(..).collect();
         for task in &tasks {
             task.abort();
         }
@@ -530,13 +525,7 @@ impl Drop for TtsTurnRuntime {
         }
         self.playback_cancel.store(true, Ordering::SeqCst);
         self.state.close_stream();
-        let tasks: Vec<_> = self
-            .state
-            .tasks
-            .lock()
-            .expect("tts tasks poisoned")
-            .drain(..)
-            .collect();
+        let tasks: Vec<_> = self.state.tasks.lock().drain(..).collect();
         for task in tasks {
             task.abort();
         }
@@ -1882,11 +1871,11 @@ impl VoiceRouter {
             keepalive: keepalive.clone(),
             playback_cancel: playback_cancel.clone(),
             trace_id: format!("tts-{}", now_unix_ms()),
-            tx: StdMutex::new(None),
-            tasks: StdMutex::new(Vec::new()),
+            tx: SyncMutex::new(None),
+            tasks: SyncMutex::new(Vec::new()),
         });
 
-        let chunker = Arc::new(std::sync::Mutex::new(StreamingSentenceChunker::new(
+        let chunker = Arc::new(SyncMutex::new(StreamingSentenceChunker::new(
             SentenceThresholds {
                 first_min_chars: Self::STREAM_TTS_FIRST_MIN_CHARS,
                 first_weak_punct_min_chars: Self::STREAM_TTS_FIRST_WEAK_PUNCT_MIN_CHARS,
@@ -1904,7 +1893,7 @@ impl VoiceRouter {
             let state = on_text_token_state.clone();
             Box::pin(async move {
                 let segments: Vec<(usize, String)> = {
-                    let mut chunker_guard = chunker.lock().expect("chunker poisoned");
+                    let mut chunker_guard = chunker.lock();
                     chunker_guard
                         .push_token(&token)
                         .into_iter()
@@ -1916,7 +1905,7 @@ impl VoiceRouter {
                 }
                 // 有可播句段才开会话：工具轮结束后的最终回复在这里开新的一条流
                 state.ensure_stream().await;
-                let tx = state.tx.lock().expect("tts tx poisoned").as_ref().cloned();
+                let tx = state.tx.lock().as_ref().cloned();
                 if let Some(tx) = tx {
                     for (index, segment) in segments {
                         if tx.send((index, segment)).await.is_err() {
@@ -1943,7 +1932,7 @@ impl VoiceRouter {
                     "closing the tts stream at llm stream end"
                 );
                 let segments: Vec<(usize, String)> = {
-                    let mut chunker_guard = chunker.lock().expect("chunker poisoned");
+                    let mut chunker_guard = chunker.lock();
                     chunker_guard
                         .finish()
                         .into_iter()
@@ -1952,7 +1941,7 @@ impl VoiceRouter {
                 };
                 if !segments.is_empty() {
                     state.ensure_stream().await;
-                    let tx = state.tx.lock().expect("tts tx poisoned").as_ref().cloned();
+                    let tx = state.tx.lock().as_ref().cloned();
                     if let Some(tx) = tx {
                         for (index, segment) in segments {
                             if tx.send((index, segment)).await.is_err() {
@@ -2472,7 +2461,7 @@ mod tests {
 
     #[derive(Default)]
     struct ChatOrderProvider {
-        messages: StdMutex<Vec<Vec<Value>>>,
+        messages: SyncMutex<Vec<Vec<Value>>>,
     }
 
     #[async_trait]
@@ -2485,7 +2474,7 @@ mod tests {
             let input: Value =
                 serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())?;
             let reply = format!("r-{}", input["user_message"].as_str().unwrap());
-            self.messages.lock().unwrap().push(messages);
+            self.messages.lock().push(messages);
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(LlmStreamEvent::Token(reply)),
                 Ok(LlmStreamEvent::Done {
@@ -2497,12 +2486,12 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct ChatOrderSink(StdMutex<Vec<String>>);
+    struct ChatOrderSink(SyncMutex<Vec<String>>);
 
     #[async_trait]
     impl TurnSink for ChatOrderSink {
         async fn send(&self, text: &str) -> Result<()> {
-            self.0.lock().unwrap().push(text.to_string());
+            self.0.lock().push(text.to_string());
             Ok(())
         }
     }
@@ -2607,13 +2596,13 @@ mod tests {
         assert!(!second_prepared.load(Ordering::SeqCst));
         assert!(futures_util::poll!(&mut first_task).is_pending());
         assert!(futures_util::poll!(&mut second_task).is_pending());
-        assert!(provider.messages.lock().unwrap().is_empty());
+        assert!(provider.messages.lock().is_empty());
         release_caller.send(()).unwrap();
         first_task.await;
         second_task.await;
 
-        assert_eq!(*sink.0.lock().unwrap(), vec!["r-first", "r-second"]);
-        let messages = provider.messages.lock().unwrap();
+        assert_eq!(*sink.0.lock(), vec!["r-first", "r-second"]);
+        let messages = provider.messages.lock();
         assert_eq!(messages.len(), 2);
         let first_input: Value =
             serde_json::from_str(messages[0].last().unwrap()["content"].as_str().unwrap()).unwrap();
@@ -3021,11 +3010,7 @@ mod tests {
         let (runtime, _sink) = tts_runtime_for_test();
         let state = runtime.state.clone();
         state.ensure_stream().await;
-        assert_eq!(
-            state.tasks.lock().unwrap().len(),
-            1,
-            "setup: one synth task"
-        );
+        assert_eq!(state.tasks.lock().len(), 1, "setup: one synth task");
         drop(runtime);
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -3044,7 +3029,7 @@ mod tests {
         let (runtime, _sink) = tts_runtime_for_test();
         let state = runtime.state.clone();
         state.ensure_stream().await;
-        let task = state.tasks.lock().unwrap().pop().expect("synth task");
+        let task = state.tasks.lock().pop().expect("synth task");
 
         runtime.finish();
         let result = tokio::time::timeout(Duration::from_secs(1), task)
@@ -3383,8 +3368,8 @@ mod tests {
             keepalive,
             playback_cancel,
             trace_id: "tts-test".to_string(),
-            tx: StdMutex::new(None),
-            tasks: StdMutex::new(Vec::new()),
+            tx: SyncMutex::new(None),
+            tasks: SyncMutex::new(Vec::new()),
         })
     }
 
@@ -3419,7 +3404,7 @@ mod tests {
         state.ensure_stream().await;
         assert_eq!(audio_output.status().queued_jobs, 2);
 
-        for task in state.tasks.lock().expect("tts tasks poisoned").drain(..) {
+        for task in state.tasks.lock().drain(..) {
             task.abort();
         }
     }
@@ -3432,7 +3417,7 @@ mod tests {
         let playback_cancel = keepalive.playback_cancel();
         let state = test_tts_state(bus.output, keepalive, playback_cancel.clone());
         let (tx, mut rx) = mpsc::channel::<(usize, String)>(8);
-        *state.tx.lock().expect("tts tx poisoned") = Some(tx);
+        *state.tx.lock() = Some(tx);
 
         let runtime = TtsTurnRuntime {
             callbacks: StreamCallbacks::default(),
@@ -3462,7 +3447,7 @@ mod tests {
         let playback_cancel = keepalive.playback_cancel();
         let state = test_tts_state(audio_output.clone(), keepalive, playback_cancel.clone());
         state.ensure_stream().await;
-        assert_eq!(state.tasks.lock().expect("tts tasks poisoned").len(), 1);
+        assert_eq!(state.tasks.lock().len(), 1);
 
         let runtime = TtsTurnRuntime {
             callbacks: StreamCallbacks::default(),
@@ -3473,8 +3458,8 @@ mod tests {
         runtime.abort().await;
 
         assert!(playback_cancel.load(Ordering::SeqCst));
-        assert!(state.tx.lock().expect("tts tx poisoned").is_none());
-        assert!(state.tasks.lock().expect("tts tasks poisoned").is_empty());
+        assert!(state.tx.lock().is_none());
+        assert!(state.tasks.lock().is_empty());
     }
 
     fn test_chunker() -> StreamingSentenceChunker {
@@ -3791,7 +3776,7 @@ mod tests {
         server.await.unwrap();
 
         assert!(
-            provider.messages.lock().unwrap().is_empty(),
+            provider.messages.lock().is_empty(),
             "stale transcript after session switch must not enter LLM turn"
         );
     }

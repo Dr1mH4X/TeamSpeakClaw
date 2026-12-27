@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
@@ -79,19 +80,35 @@ struct TsOpError {
     source: tsclient_rs::Error,
 }
 
+fn server_error_failed_permission(err: &tsclient_rs::Error) -> (Option<u32>, Option<&str>) {
+    match err {
+        tsclient_rs::Error::ServerError {
+            failed_permission_id,
+            failed_permission,
+            ..
+        } => (*failed_permission_id, failed_permission.as_deref()),
+        _ => (None, None),
+    }
+}
+
 /// 判断错误链中是否包含 `tsclient-rs` 判定为永久拒绝的错误（如密码错误、封禁、非法地址、服务器踢出）。
 pub(crate) fn is_permanent_ts_error(error: &anyhow::Error) -> bool {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<tsclient_rs::Error>())
-        .is_some_and(|ts_err| !tsclient_rs::default_should_retry(ts_err))
+        .is_some_and(|ts_err| !tsclient_rs::default_client_should_retry(ts_err))
 }
 
 /// 检查 TS 错误，如果是权限问题或被服务端踢出/封禁则额外提示用户；
-/// 保留原始 `tsclient_rs::Error` 供上层按 `default_should_retry` 区分临时故障与永久拒绝。
+/// 保留原始 `tsclient_rs::Error` 供上层按 `default_client_should_retry` 区分临时故障与永久拒绝。
 fn check_ts_error(err: tsclient_rs::Error, op: &'static str) -> anyhow::Error {
     if is_insufficient_permissions_error(&err) {
-        error!("{op} failed: insufficient permissions. Grant the bot Server Admin permissions");
+        let (failed_permission_id, failed_permission) = server_error_failed_permission(&err);
+        error!(
+            ?failed_permission_id,
+            ?failed_permission,
+            "{op} failed: insufficient permissions. Grant the bot Server Admin permissions"
+        );
     } else if let tsclient_rs::Error::Removed(ref removed) = err {
         warn!(
             reason_id = removed.reason_id,
@@ -346,9 +363,12 @@ async fn sync_ts_group_catalog(
                 if is_connection_fatal_error(&e) {
                     return Err(check_ts_error(e, "list_server_groups"));
                 }
+                let (failed_permission_id, failed_permission) = server_error_failed_permission(&e);
                 warn!(
                     session,
                     code = ?e.server_error_code(),
+                    ?failed_permission_id,
+                    ?failed_permission,
                     error = %e,
                     "list_server_groups failed; server group name resolution unavailable for this session"
                 );
@@ -371,9 +391,12 @@ async fn sync_ts_group_catalog(
                 if is_connection_fatal_error(&e) {
                     return Err(check_ts_error(e, "list_channel_groups"));
                 }
+                let (failed_permission_id, failed_permission) = server_error_failed_permission(&e);
                 warn!(
                     session,
                     code = ?e.server_error_code(),
+                    ?failed_permission_id,
+                    ?failed_permission,
                     error = %e,
                     "list_channel_groups failed; channel group name resolution unavailable for this session"
                 );
@@ -388,8 +411,8 @@ async fn sync_ts_group_catalog(
     let default_channel_admin_group_id = client
         .server_info()
         .as_ref()
-        .and_then(|info| info.get_raw("virtualserver_default_channel_admin_group"))
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .and_then(|info| info.default_channel_admin_group)
+        .and_then(|id| u32::try_from(id).ok())
         .filter(|&id| id > 0);
 
     let catalog = TsGroupCatalog::from_ts_groups(
@@ -431,9 +454,12 @@ async fn execute_session_setup(
             if is_connection_fatal_error(&e) {
                 return Err(check_ts_error(e, "subscribe_all_channels"));
             }
+            let (failed_permission_id, failed_permission) = server_error_failed_permission(&e);
             warn!(
                 session,
                 code = ?e.server_error_code(),
+                ?failed_permission_id,
+                ?failed_permission,
                 error = %e,
                 "subscribe_all_channels failed; falling back to clientlist RPC for cross-channel queries"
             );
@@ -636,9 +662,7 @@ fn handle_disconnected_event(
 
     // 本进程主动关闭（正常退出或握手失败后的清理）不算掉线，不报警。
     if !handles.closing.load(Ordering::Acquire) {
-        if let Ok(mut guard) = handles.terminal_disconnect_error.lock() {
-            *guard = ev.error.clone();
-        }
+        *handles.terminal_disconnect_error.lock() = ev.error.clone();
         match ev.error.as_ref() {
             Some(tsclient_rs::Error::Removed(removed)) => {
                 warn!(
@@ -886,7 +910,7 @@ impl TsAdapter {
         let addr = format!("{host}:{port}");
 
         let make_opts = || tsclient_rs::ClientOptions {
-            // max_attempts: 0 表示无次数上限，should_retry: None 使用 SDK 默认 default_should_retry
+            // max_attempts: 0 表示无次数上限，should_retry: None 使用 SDK 默认 default_client_should_retry
             reconnect: Some(tsclient_rs::ReconnectOptions {
                 max_attempts: 0,
                 ..Default::default()
@@ -1203,7 +1227,7 @@ impl TsAdapter {
             .await
             .map_err(|e| anyhow!("identity upgrade failed: {e}"))?;
 
-        let s = identity.to_string();
+        let s = identity.export();
         write_identity_file(identity_file, &s)?;
         info!("Identity upgraded to level {next_level}");
         Ok(next_level)
@@ -1230,7 +1254,7 @@ impl TsAdapter {
             }
         }
         let identity = tsclient_rs::generate_identity(level as i32);
-        let s = identity.to_string();
+        let s = identity.export();
         write_identity_file(path, &s)?;
         info!("Generated new identity at level {level}");
         Ok(identity)
@@ -1242,10 +1266,7 @@ impl TsAdapter {
 
     /// 返回不可恢复断线（`will_reconnect == false`）的错误详情（若有）。
     pub(crate) fn terminal_disconnect_error(&self) -> Option<tsclient_rs::Error> {
-        self.terminal_disconnect_error
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+        self.terminal_disconnect_error.lock().clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TsEvent> {
@@ -1259,7 +1280,6 @@ impl TsAdapter {
         let subscriptions = self
             .main_subscriptions
             .lock()
-            .map_err(|_| anyhow!("TS main subscription lock poisoned"))?
             .take()
             .ok_or_else(|| anyhow!("TS main subscriptions already taken"))?;
         Ok((subscriptions.events, subscriptions.disconnected))
@@ -1502,9 +1522,9 @@ mod tests {
         is_connection_fatal_error, is_insufficient_permissions_error, is_permanent_ts_error,
         next_identity_level, parse_client_channel_group_id, parse_client_server_groups,
         parse_client_uid, release_failed_session_setup, resolve_target_auth_with,
-        resolve_target_channel, should_upgrade_identity, spawn_session_setup_if_needed,
-        target_auth_from_clientinfo, target_auth_from_view, test_client_info, write_identity_file,
-        CallerAuthSnapshot, EventHandlerHandles, TsEvent,
+        resolve_target_channel, server_error_failed_permission, should_upgrade_identity,
+        spawn_session_setup_if_needed, target_auth_from_clientinfo, target_auth_from_view,
+        test_client_info, write_identity_file, CallerAuthSnapshot, EventHandlerHandles, TsEvent,
     };
     use crate::config::AclConfig;
     use crate::permission::{CallerIdentity, PermissionGate, TsGroupCatalog, TsGroupEntry};
@@ -1622,13 +1642,21 @@ mod tests {
             id: "2568".to_string(),
             server_message: "insufficient client permissions".to_string(),
             extra_message: None,
+            failed_permission_id: Some(134),
+            failed_permission: Some("b_client_ban_create".to_string()),
         };
         assert!(is_insufficient_permissions_error(&insuff));
+        assert_eq!(
+            server_error_failed_permission(&insuff),
+            (Some(134), Some("b_client_ban_create"))
+        );
 
         let perm_generic = tsclient_rs::Error::ServerError {
             id: "2572".to_string(),
             server_message: "permissions".to_string(),
             extra_message: None,
+            failed_permission_id: None,
+            failed_permission: None,
         };
         assert!(is_insufficient_permissions_error(&perm_generic));
 
@@ -1636,13 +1664,21 @@ mod tests {
             id: "2569".to_string(),
             server_message: "insufficient group modify power".to_string(),
             extra_message: None,
+            failed_permission_id: Some(173),
+            failed_permission: None,
         };
         assert!(is_insufficient_permissions_error(&group_mod));
+        assert_eq!(
+            server_error_failed_permission(&group_mod),
+            (Some(173), None)
+        );
 
         let other = tsclient_rs::Error::ServerError {
             id: "512".to_string(),
             server_message: "invalid clientID".to_string(),
             extra_message: None,
+            failed_permission_id: None,
+            failed_permission: None,
         };
         assert!(!is_insufficient_permissions_error(&other));
 
@@ -1655,6 +1691,7 @@ mod tests {
         assert!(is_connection_fatal_error(&removed));
         assert!(is_connection_fatal_error(&tsclient_rs::Error::NotConnected));
         assert!(!is_connection_fatal_error(&insuff));
+        assert_eq!(server_error_failed_permission(&removed), (None, None));
         let wrapped = check_ts_error(removed, "list_clients");
         assert!(wrapped.to_string().contains("list_clients failed"));
         assert!(wrapped.to_string().contains("banned from server"));
@@ -1665,6 +1702,8 @@ mod tests {
                 id: "1028".to_string(),
                 server_message: "invalid server password".to_string(),
                 extra_message: None,
+                failed_permission_id: None,
+                failed_permission: None,
             },
             "tsclient connect",
         );
@@ -1993,7 +2032,7 @@ mod tests {
         let (disconnect_tx, disconnect_rx) = watch::channel(false);
         let closing = AtomicBool::new(false);
         let all_channels_subscribed = AtomicBool::new(true);
-        let terminal_error = Mutex::new(None);
+        let terminal_error = parking_lot::Mutex::new(None);
         let gate = PermissionGate::new(AclConfig::default());
         let catalog = TsGroupCatalog {
             server_groups: vec![TsGroupEntry {
@@ -2034,7 +2073,7 @@ mod tests {
         assert!(!handles.gate.has_admin_override(admin_caller));
         assert!(!*disconnect_rx.borrow());
         assert!(rx.try_recv().is_err());
-        assert!(handles.terminal_disconnect_error.lock().unwrap().is_none());
+        assert!(handles.terminal_disconnect_error.lock().is_none());
 
         // will_reconnect == false：重置 all_channels_subscribed、清空组目录、记录终端错误并触发断线信号
         handles
@@ -2057,7 +2096,7 @@ mod tests {
         assert!(*disconnect_rx.borrow());
         assert!(matches!(rx.try_recv(), Ok(TsEvent::Disconnected)));
         assert!(matches!(
-            *handles.terminal_disconnect_error.lock().unwrap(),
+            *handles.terminal_disconnect_error.lock(),
             Some(tsclient_rs::Error::Removed(_))
         ));
     }
@@ -2373,6 +2412,97 @@ mod tests {
 
         assert!(error.to_string().contains(&path.display().to_string()));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn identity_create_reload_and_upgrade_persist_exported_credentials() {
+        let root = std::env::temp_dir().join(format!("tsclaw-id-roundtrip-{}", Uuid::new_v4()));
+        let path = root.join("identity.json");
+
+        let created = super::TsAdapter::load_or_create_identity(&path, 0).unwrap();
+        let saved_raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved_raw.contains("private key redacted"),
+            "identity file must store exported credentials, not Display output"
+        );
+        let parsed = tsclient_rs::identity_from_string(saved_raw.trim()).unwrap();
+        assert_eq!(parsed.public_key(), created.public_key());
+        assert_eq!(parsed.offset, created.offset);
+
+        let reloaded = super::TsAdapter::load_or_create_identity(&path, 0).unwrap();
+        assert_eq!(reloaded.public_key(), created.public_key());
+        assert_eq!(reloaded.offset, created.offset);
+
+        let mut upgraded = reloaded;
+        let next_level = super::TsAdapter::upgrade_identity_and_save(&mut upgraded, 0, &path)
+            .await
+            .unwrap();
+        assert_eq!(next_level, 5);
+        assert!(upgraded.security_level() >= 5);
+
+        let upgraded_raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!upgraded_raw.contains("private key redacted"));
+        let reloaded_upgraded = super::TsAdapter::load_or_create_identity(&path, 0).unwrap();
+        assert_eq!(reloaded_upgraded.public_key(), created.public_key());
+        assert_eq!(reloaded_upgraded.offset, upgraded.offset);
+        assert!(reloaded_upgraded.security_level() >= 5);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn check_ts_error_logs_failed_permission_details() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct ErrorFields(Arc<Mutex<Vec<String>>>);
+
+        struct FieldCollector(String);
+
+        impl tracing::field::Visit for FieldCollector {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={:?} ", field.name(), value));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.push_str(&format!("{}={} ", field.name(), value));
+            }
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorFields {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::ERROR {
+                    let mut visitor = FieldCollector(String::new());
+                    event.record(&mut visitor);
+                    self.0.lock().unwrap().push(visitor.0);
+                }
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(ErrorFields(Arc::clone(&captured)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let err = check_ts_error(
+            tsclient_rs::Error::ServerError {
+                id: "2568".to_string(),
+                server_message: "insufficient client permissions".to_string(),
+                extra_message: None,
+                failed_permission_id: Some(134),
+                failed_permission: Some("b_client_ban_create".to_string()),
+            },
+            "ban_client",
+        );
+        assert!(is_permanent_ts_error(&err));
+
+        let logs = captured.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("134"), "got: {}", logs[0]);
+        assert!(logs[0].contains("b_client_ban_create"), "got: {}", logs[0]);
     }
 
     #[tokio::test]

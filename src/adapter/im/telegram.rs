@@ -1,8 +1,9 @@
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -202,7 +203,7 @@ impl TelegramClient {
 /// 基于 `reqwest` Long Polling 的 Telegram Bot 连接器。
 pub struct TelegramConnector {
     client: TelegramClient,
-    event_tx: StdMutex<Option<broadcast::Sender<ImInboundEvent>>>,
+    event_tx: SyncMutex<Option<broadcast::Sender<ImInboundEvent>>>,
     state_tx: watch::Sender<ConnectorState>,
     shutdown: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -248,7 +249,7 @@ impl TelegramConnector {
 
         Ok(Arc::new(Self {
             client,
-            event_tx: StdMutex::new(Some(event_tx)),
+            event_tx: SyncMutex::new(Some(event_tx)),
             state_tx,
             shutdown,
             task: Mutex::new(Some(task)),
@@ -271,10 +272,7 @@ impl ImConnector for TelegramConnector {
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ImInboundEvent> {
-        let guard = self
-            .event_tx
-            .lock()
-            .expect("telegram event_tx lock poisoned");
+        let guard = self.event_tx.lock();
         match guard.as_ref() {
             Some(tx) => tx.subscribe(),
             None => {
@@ -303,10 +301,7 @@ impl ImConnector for TelegramConnector {
     async fn shutdown(&self) {
         self.shutdown.cancel();
         self.state_tx.send_replace(ConnectorState::Down);
-        self.event_tx
-            .lock()
-            .expect("telegram event_tx lock poisoned")
-            .take();
+        self.event_tx.lock().take();
         let handle = self.task.lock().await.take();
         if let Some(handle) = handle {
             let mut guard = AbortHandleOnDrop::new(handle);
@@ -329,9 +324,7 @@ impl ImConnector for TelegramConnector {
 impl Drop for TelegramConnector {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        if let Ok(mut guard) = self.event_tx.lock() {
-            guard.take();
-        }
+        self.event_tx.lock().take();
         if let Ok(mut guard) = self.task.try_lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
@@ -351,7 +344,7 @@ async fn run_polling_loop(
     // 预标记会话已建立：IM 连接器自愈重连无次数上限，耗尽分支不可达。
     retry.record_session_started();
 
-    let state = Arc::new(StdMutex::new((None::<TgUser>, None::<i64>)));
+    let state = Arc::new(SyncMutex::new((None::<TgUser>, None::<i64>)));
     let client = Arc::new(client);
 
     let loop_result = run_retry_loop(
@@ -397,16 +390,12 @@ async fn run_polling_attempt(
     event_tx: &broadcast::Sender<ImInboundEvent>,
     state_tx: &watch::Sender<ConnectorState>,
     shutdown: &CancellationToken,
-    state: &StdMutex<(Option<TgUser>, Option<i64>)>,
+    state: &SyncMutex<(Option<TgUser>, Option<i64>)>,
     poll_timeout_secs: u64,
 ) -> AttemptOutcome {
     let mut session_started = false;
 
-    let mut bot_user = state
-        .lock()
-        .expect("telegram state lock poisoned")
-        .0
-        .clone();
+    let mut bot_user = state.lock().0.clone();
     if bot_user.is_none() {
         let outcome = tokio::select! {
             biased;
@@ -421,7 +410,7 @@ async fn run_polling_attempt(
                     bot_username = user.username.as_deref().unwrap_or(""),
                     "Telegram connector connected"
                 );
-                state.lock().expect("telegram state lock poisoned").0 = Some(user.clone());
+                state.lock().0 = Some(user.clone());
                 bot_user = Some(user);
                 state_tx.send_replace(ConnectorState::Connected);
                 session_started = true;
@@ -446,7 +435,7 @@ async fn run_polling_attempt(
     };
 
     loop {
-        let next_offset = state.lock().expect("telegram state lock poisoned").1;
+        let next_offset = state.lock().1;
         let updates = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return AttemptOutcome::Cancelled,
@@ -461,8 +450,7 @@ async fn run_polling_attempt(
                     info!(connector_id = %client.connector_id, "Telegram connector reconnected");
                 }
                 for update in updates {
-                    state.lock().expect("telegram state lock poisoned").1 =
-                        Some(update.update_id.saturating_add(1));
+                    state.lock().1 = Some(update.update_id.saturating_add(1));
                     if let Some(event) = parse_telegram_update(
                         &client.connector_id,
                         bot_user.id,
@@ -922,7 +910,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let poll_attempts = Arc::new(AtomicUsize::new(0));
-        let seen_offsets: Arc<StdMutex<Vec<Option<i64>>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_offsets: Arc<SyncMutex<Vec<Option<i64>>>> = Arc::new(SyncMutex::new(Vec::new()));
         let server_attempts = poll_attempts.clone();
         let server_offsets = seen_offsets.clone();
         let server_cancel = CancellationToken::new();
@@ -948,7 +936,6 @@ mod tests {
                     let req: serde_json::Value = serde_json::from_str(&body).unwrap();
                     server_offsets
                         .lock()
-                        .unwrap()
                         .push(req.get("offset").and_then(serde_json::Value::as_i64));
                     let n = server_attempts.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
@@ -986,7 +973,7 @@ mod tests {
         let (event_tx, mut rx) = broadcast::channel(16);
         let (state_tx, state_rx) = watch::channel(ConnectorState::Connecting);
         let shutdown = CancellationToken::new();
-        let state = StdMutex::new((None::<TgUser>, None::<i64>));
+        let state = SyncMutex::new((None::<TgUser>, None::<i64>));
 
         // 第 1 轮尝试：getMe + 收到 update_id=200 后遇到 502，应切入 Reconnecting 并标记 session_started=true
         let first_outcome =
@@ -1013,7 +1000,7 @@ mod tests {
         ));
         assert_eq!(rx.recv().await.unwrap().text, "recovered");
         assert_eq!(
-            *seen_offsets.lock().unwrap(),
+            *seen_offsets.lock(),
             vec![None, Some(201), Some(201), Some(202)]
         );
 

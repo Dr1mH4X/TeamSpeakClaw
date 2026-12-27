@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
-use std::sync::{PoisonError, RwLock};
 
 use anyhow::{bail, Result};
+use parking_lot::RwLock;
 use tracing::{debug, error, info, warn};
 
 use crate::config::acl::{GroupMatcher, DEFAULT_CHANNEL_ADMIN_ALIAS};
@@ -320,10 +320,7 @@ impl PermissionGate {
             roles_resolved.push(resolved_rule);
         }
 
-        let mut guard = self
-            .resolved
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.resolved.write();
         if session > 0
             && (session <= guard.cleared_through_session
                 || guard.active_session.is_some_and(|active| session < active))
@@ -366,10 +363,7 @@ impl PermissionGate {
     /// Clear the live TeamSpeak group catalog for `session` on disconnect / shutdown so stale
     /// group mappings are never reused or re-installed by a racing in-flight sync.
     pub fn clear_ts_groups_for_session(&self, session: u64) {
-        let mut guard = self
-            .resolved
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.resolved.write();
         guard.cleared_through_session = guard
             .cleared_through_session
             .max(session)
@@ -399,7 +393,7 @@ impl PermissionGate {
             effective.insert(tool.clone());
         }
 
-        let resolved_guard = self.resolved.read().unwrap_or_else(PoisonError::into_inner);
+        let resolved_guard = self.resolved.read();
         let resolved = resolved_guard.catalog.as_ref();
 
         if self.matches_admin(caller, resolved) {
@@ -427,7 +421,7 @@ impl PermissionGate {
 
     /// Returns true when `caller` matches `[admin]`.
     pub fn has_admin_override(&self, caller: CallerIdentity<'_>) -> bool {
-        let resolved_guard = self.resolved.read().unwrap_or_else(PoisonError::into_inner);
+        let resolved_guard = self.resolved.read();
         self.matches_admin(caller, resolved_guard.catalog.as_ref())
     }
 
@@ -435,7 +429,7 @@ impl PermissionGate {
     /// Any target matching `[admin]` is protected unless `caller` matches `[admin]`
     /// or a `[[roles]]` entry with `can_target_admins = true`.
     pub fn can_target(&self, caller: CallerIdentity<'_>, target: TsTargetIdentity<'_>) -> bool {
-        let resolved_guard = self.resolved.read().unwrap_or_else(PoisonError::into_inner);
+        let resolved_guard = self.resolved.read();
         let resolved = resolved_guard.catalog.as_ref();
 
         let is_protected = self.is_target_protected(target, resolved);

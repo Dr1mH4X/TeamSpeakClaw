@@ -1,8 +1,8 @@
 use chrono::Local;
+use parking_lot::Mutex;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use tracing::{level_filters::LevelFilter, Level};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{
@@ -357,18 +357,12 @@ impl DailyFileAppender {
 
 impl Write for DailyFileAppender {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| io::Error::other("Log lock poisoned"))?;
+        let mut inner = self.inner.lock();
         Self::ensure_open(&mut inner, &self.dir, &self.prefix)?.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| io::Error::other("Log lock poisoned"))?;
+        let mut inner = self.inner.lock();
         if let Some(ref mut file) = inner.file {
             file.flush()?;
         }

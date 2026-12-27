@@ -1,8 +1,9 @@
 //! 会话生命周期的唯一归属地：重连退避策略、失败重试驱动（`run_retry_loop`）与语音桥组件就绪聚合（`BridgeReadiness`）。
 
+use parking_lot::Mutex;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -293,7 +294,7 @@ impl BridgeReadiness {
     }
 
     pub(crate) fn set_up(&self, component: BridgeComponent) {
-        let _guard = self.lock_updates();
+        let _guard = self.inner.publish_lock.lock();
         self.flag(component).store(true, Ordering::Release);
         if component == BridgeComponent::Stream {
             self.inner
@@ -304,7 +305,7 @@ impl BridgeReadiness {
     }
 
     pub(crate) fn set_down(&self, component: BridgeComponent) {
-        let _guard = self.lock_updates();
+        let _guard = self.inner.publish_lock.lock();
         self.flag(component).store(false, Ordering::Release);
         self.publish_ready();
     }
@@ -341,13 +342,6 @@ impl BridgeReadiness {
             self.inner.ever_ready.store(true, Ordering::Release);
         }
         self.ready_tx.send_replace(ready);
-    }
-
-    fn lock_updates(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.inner
-            .publish_lock
-            .lock()
-            .expect("bridge readiness lock poisoned")
     }
 }
 

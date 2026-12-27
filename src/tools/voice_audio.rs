@@ -1,6 +1,8 @@
 //! 工具侧共享的出站/录制句柄：headless Runtime 启动时 install。
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 
 use crate::adapter::headless::audio_output::AudioOutput;
 use crate::adapter::headless::speaker_ring::SpeakerRings;
@@ -21,13 +23,10 @@ pub struct VoiceAudioHandles {
 
 impl VoiceAudioHandles {
     pub fn install(&self, runtime: VoiceAudioRuntime) {
-        *self.inner.write().expect("voice audio handles poisoned") = Some(runtime);
+        *self.inner.write() = Some(runtime);
     }
 
     pub fn get(&self) -> Option<VoiceAudioRuntime> {
-        self.inner
-            .read()
-            .expect("voice audio handles poisoned")
-            .clone()
+        self.inner.read().clone()
     }
 }

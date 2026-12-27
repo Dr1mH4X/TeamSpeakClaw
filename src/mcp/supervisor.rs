@@ -1,6 +1,7 @@
+use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -259,13 +260,13 @@ impl ServerSlot {
     }
 
     fn next_session_gen(&self) -> u64 {
-        let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.runtime.write();
         guard.session_gen = guard.session_gen.saturating_add(1);
         guard.session_gen
     }
 
     fn set_connected(&self, session_gen: u64, peer: Peer<RoleClient>, tools: Vec<McpToolInfo>) {
-        let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.runtime.write();
         guard.state = McpServerState::Connected;
         guard.last_error = None;
         guard.session_gen = session_gen;
@@ -274,7 +275,7 @@ impl ServerSlot {
     }
 
     fn swap_tools_if_gen(&self, expected_gen: u64, tools: Vec<McpToolInfo>) -> bool {
-        let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.runtime.write();
         if guard.session_gen != expected_gen || guard.state != McpServerState::Connected {
             return false;
         }
@@ -283,21 +284,21 @@ impl ServerSlot {
     }
 
     fn set_reconnecting(&self, reason: String) {
-        let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.runtime.write();
         guard.state = McpServerState::Reconnecting;
         guard.last_error = Some(reason);
         guard.peer = None;
     }
 
     fn set_down(&self) {
-        let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.runtime.write();
         guard.state = McpServerState::Down;
         guard.peer = None;
     }
 
     fn mark_unhealthy_from_caller(&self, expected_gen: u64, reason: String) {
         let changed = {
-            let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.runtime.write();
             if guard.session_gen != expected_gen || guard.state != McpServerState::Connected {
                 false
             } else {
@@ -314,7 +315,7 @@ impl ServerSlot {
     }
 
     fn unhealthy_reason(&self, expected_gen: u64) -> Option<String> {
-        let guard = self.runtime.read().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.runtime.read();
         if guard.session_gen == expected_gen && guard.state == McpServerState::Reconnecting {
             Some(
                 guard
@@ -328,7 +329,7 @@ impl ServerSlot {
     }
 
     fn status(&self) -> McpServerStatus {
-        let guard = self.runtime.read().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.runtime.read();
         let tool_count = if guard.state == McpServerState::Connected {
             guard.tools.len()
         } else {
@@ -567,14 +568,10 @@ impl McpManager {
     pub fn list_tools(&self) -> Vec<McpToolInfo> {
         match &self.inner {
             McpManagerInner::Live(live) => {
-                let index = live.index.read().unwrap_or_else(PoisonError::into_inner);
+                let index = live.index.read();
                 let mut out = Vec::new();
                 for route in index.values() {
-                    let is_connected = live.servers[route.server_idx]
-                        .runtime
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .state
+                    let is_connected = live.servers[route.server_idx].runtime.read().state
                         == McpServerState::Connected;
                     if is_connected {
                         out.push(route.info.clone());
@@ -600,13 +597,9 @@ impl McpManager {
     pub fn get_tool(&self, public_name: &str) -> Option<McpToolInfo> {
         match &self.inner {
             McpManagerInner::Live(live) => {
-                let index = live.index.read().unwrap_or_else(PoisonError::into_inner);
+                let index = live.index.read();
                 let route = index.get(public_name)?;
-                let is_connected = live.servers[route.server_idx]
-                    .runtime
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .state
+                let is_connected = live.servers[route.server_idx].runtime.read().state
                     == McpServerState::Connected;
                 is_connected.then(|| route.info.clone())
             }
@@ -706,7 +699,7 @@ async fn call_tool_live(
     };
 
     let route = {
-        let index = live.index.read().unwrap_or_else(PoisonError::into_inner);
+        let index = live.index.read();
         index.get(public_name).cloned()
     }
     .ok_or_else(|| McpCallError::ToolNotFound {
@@ -715,7 +708,7 @@ async fn call_tool_live(
 
     let slot = &live.servers[route.server_idx];
     let (peer, session_gen) = {
-        let guard = slot.runtime.read().unwrap_or_else(PoisonError::into_inner);
+        let guard = slot.runtime.read();
         match (&guard.peer, guard.state) {
             (Some(peer), McpServerState::Connected) => (peer.clone(), guard.session_gen),
             _ => {
@@ -1310,15 +1303,10 @@ fn normalize_input_schema(schema: Value) -> Value {
 }
 
 fn rebuild_tool_index(servers: &[Arc<ServerSlot>], index: &ToolIndex) {
-    let mut guard = index.write().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = index.write();
     let mut next = BTreeMap::new();
     for (server_idx, slot) in servers.iter().enumerate() {
-        let tools = slot
-            .runtime
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .tools
-            .clone();
+        let tools = slot.runtime.read().tools.clone();
         for info in tools {
             if let Some(existing) = next.insert(
                 info.public_name.clone(),
@@ -2335,7 +2323,7 @@ done
         };
 
         state.fail_tools_list.store(true, Ordering::SeqCst);
-        let initial_gen = slot.runtime.read().unwrap().session_gen;
+        let initial_gen = slot.runtime.read().session_gen;
         for _ in 0..(SUPERVISOR_CMD_CAPACITY * 2) {
             let _ = slot.cmd_tx.try_send(SupervisorCmd::RefreshTools {
                 expected_gen: initial_gen,
@@ -2356,7 +2344,7 @@ done
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let (st, gen_now) = {
-                    let guard = slot.runtime.read().unwrap();
+                    let guard = slot.runtime.read();
                     (guard.state, guard.session_gen)
                 };
                 if st == McpServerState::Connected && gen_now > initial_gen {

@@ -1,10 +1,10 @@
 //! 分说话人环形录制：双时钟（墙钟留存/驱逐/断 run；播放时钟 run 内链式续写）。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
 use tracing::warn;
 
 use super::audio_codec::{
@@ -159,7 +159,7 @@ impl SpeakerRings {
         frame: &[u8],
         received_at: Instant,
     ) -> Result<Vec<Vec<i16>>> {
-        let mut inner = self.inner.lock().expect("speaker rings poisoned");
+        let mut inner = self.inner.lock();
         // TS 语音流 0/1 字节包是结束/边界标记：仅通知已有轨道处理（清空重排/跳过），不建轨也不刷新 last_frame_at
         if frame.len() <= 1 {
             if let Some(track) = inner.tracks.get_mut(&clid) {
@@ -192,7 +192,7 @@ impl SpeakerRings {
 
     /// 写入路径：建轨 / run 链式续写或断 run / 墙钟驱逐
     fn append_pcm(&self, clid: u32, name: &str, samples: Vec<i16>, received_at: Instant) {
-        let mut inner = self.inner.lock().expect("speaker rings poisoned");
+        let mut inner = self.inner.lock();
         Self::ensure_track(&mut inner, clid, name, received_at);
         let track = inner
             .tracks
@@ -305,7 +305,7 @@ impl SpeakerRings {
         seconds: Option<u32>,
         now: Instant,
     ) -> RingSnapshot {
-        let mut inner = self.inner.lock().expect("speaker rings poisoned");
+        let mut inner = self.inner.lock();
         Self::evict_locked(&mut inner, now);
         let axis_len = axis_ms(&inner, now, seconds);
         let axis_start = now - Duration::from_millis(axis_len);
@@ -362,7 +362,7 @@ impl SpeakerRings {
     }
 
     pub fn stats_at(&self, now: Instant) -> Vec<SpeakerStat> {
-        let mut inner = self.inner.lock().expect("speaker rings poisoned");
+        let mut inner = self.inner.lock();
         Self::evict_locked(&mut inner, now);
         let window = inner.window;
         inner
@@ -378,7 +378,7 @@ impl SpeakerRings {
 
     /// 精确匹配；0 个 → None；多个同名 → Ambiguous
     pub fn resolve_name(&self, name: &str) -> NameResolve {
-        let inner = self.inner.lock().expect("speaker rings poisoned");
+        let inner = self.inner.lock();
         let matches: Vec<&SpeakerTrack> = inner
             .tracks
             .values()
@@ -394,13 +394,13 @@ impl SpeakerRings {
     /// 会话重建（SDK 原地重连）时清空上一 session 的说话人轨道与抖动解码状态，
     /// 防止重连后 `clid` 复用或语音序号回绕混入旧会话残留。
     pub fn reset_session(&self) {
-        let mut inner = self.inner.lock().expect("speaker rings poisoned");
+        let mut inner = self.inner.lock();
         inner.tracks.clear();
     }
 
     #[cfg(test)]
     fn segment_count(&self, clid: u32) -> usize {
-        let inner = self.inner.lock().expect("speaker rings poisoned");
+        let inner = self.inner.lock();
         inner
             .tracks
             .get(&clid)
@@ -538,7 +538,7 @@ mod tests {
             .push_opus_frame(1, "alice", 5, 3, &[], t0 + Duration::from_millis(80))
             .unwrap();
 
-        let inner = rings.inner.lock().unwrap();
+        let inner = rings.inner.lock();
         let track = &inner.tracks[&1];
         assert_eq!(track.decoder.pending_len(), 0);
         let stats = track.decoder.stats();
@@ -795,7 +795,7 @@ mod tests {
             at += Duration::from_millis(10);
         }
         assert!(rings.segment_count(1) >= 2);
-        let inner = rings.inner.lock().unwrap();
+        let inner = rings.inner.lock();
         let track = inner.tracks.get(&1).unwrap();
         let segs: Vec<_> = track.segments.iter().collect();
         for w in segs.windows(2) {
@@ -819,7 +819,7 @@ mod tests {
         }
         let now = at;
         let _ = rings.snapshot_at(ReplayFilter::Speaker { clid: 1 }, None, now);
-        let inner = rings.inner.lock().unwrap();
+        let inner = rings.inner.lock();
         if let Some(track) = inner.tracks.get(&1) {
             let segs: Vec<_> = track.segments.iter().collect();
             for w in segs.windows(2) {
@@ -932,17 +932,17 @@ mod tests {
             at += Duration::from_millis(20);
         }
         {
-            let inner = rings.inner.lock().unwrap();
+            let inner = rings.inner.lock();
             let track = inner.tracks.get(&1).expect("track");
             assert!(track.last_frame_at.is_some());
         }
         let before_ms = {
-            let inner = rings.inner.lock().unwrap();
+            let inner = rings.inner.lock();
             let last = inner.tracks.get(&1).unwrap().segments.back().unwrap();
             stereo_48k_duration(last.samples.len()).as_millis() as u64
         };
         rings.append_pcm(1, "alice", frame.clone(), at);
-        let inner = rings.inner.lock().unwrap();
+        let inner = rings.inner.lock();
         let track = inner.tracks.get(&1).expect("track");
         assert!(track.last_frame_at.is_some());
         let last = track.segments.back().expect("segment");

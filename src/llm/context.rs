@@ -1,8 +1,9 @@
 use crate::config::ChatKind;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// 会话来源
@@ -133,7 +134,7 @@ impl TurnCoordinator {
     /// 供事件循环调用：不加 await，循环不会被回合阻塞。
     pub(crate) fn enqueue_ticket(&self, source: &SessionSource) -> TurnTicket {
         let (notify, wait) = oneshot::channel();
-        let mut chain = self.chain.lock().expect("session chain poisoned");
+        let mut chain = self.chain.lock();
         if chain.len() >= SESSION_CHAIN_SWEEP_THRESHOLD {
             // 已完成的条目没有后继者来取走，只能在这里扫；仍在等的条目保留
             // （Empty = 前一条回合还没结束）
@@ -375,7 +376,7 @@ impl ContextWindow {
         }
 
         let session_id = source.to_string();
-        let mut state = self.state.lock().expect("context window lock poisoned");
+        let mut state = self.state.lock();
         let ContextState {
             histories,
             session_order,
@@ -426,7 +427,6 @@ impl ContextWindow {
         let session_id = source.to_string();
         self.state
             .lock()
-            .expect("context window lock poisoned")
             .histories
             .get(&session_id)
             .map(|v| v.iter().cloned().collect())
@@ -440,7 +440,7 @@ impl ContextWindow {
     /// clone 因此是浅拷贝。存储历史不因此改变，模型实际收到的 messages 才反映裁剪结果。
     pub fn history_for_wire(&self, source: &SessionSource, wire_budget: usize) -> Vec<ContextTurn> {
         let session_id = source.to_string();
-        let state = self.state.lock().expect("context window lock poisoned");
+        let state = self.state.lock();
         let Some(entry) = state.histories.get(&session_id) else {
             return Vec::new();
         };
@@ -459,7 +459,7 @@ impl ContextWindow {
         wire_budget: usize,
     ) -> Option<Vec<ContextTurn>> {
         let session_id = source.to_string();
-        let mut state = self.state.lock().expect("context window lock poisoned");
+        let mut state = self.state.lock();
         let entry = state.histories.get_mut(&session_id)?;
         let keep_from = wire_keep_from(entry, wire_budget);
         let mut visible_audio = entry
@@ -489,7 +489,7 @@ impl ContextWindow {
     /// 会话数上限逐出则保持收缩（不重建会话，避免 `session_order` 失配）。
     pub fn restore_history(&self, source: &SessionSource, history: Vec<ContextTurn>) {
         let session_id = source.to_string();
-        let mut state = self.state.lock().expect("context window lock poisoned");
+        let mut state = self.state.lock();
         let ContextState {
             histories,
             session_order,
@@ -631,7 +631,6 @@ mod tests {
         context
             .state
             .lock()
-            .unwrap()
             .histories
             .values()
             .flatten()
@@ -746,7 +745,7 @@ mod tests {
         assert_eq!(audio_bytes(&context.get(&oldest)[0]), Some(1024));
         assert_eq!(
             stored_audio_bytes(&context),
-            context.state.lock().unwrap().audio_bytes_total
+            context.state.lock().audio_bytes_total
         );
     }
 
@@ -840,7 +839,7 @@ mod tests {
         assert_eq!(audio_bytes(&history[1]), Some(1000));
         assert_eq!(
             stored_audio_bytes(&context),
-            context.state.lock().unwrap().audio_bytes_total
+            context.state.lock().audio_bytes_total
         );
 
         // 只剩最新一轮音频：拒绝再丢
@@ -892,7 +891,7 @@ mod tests {
             vec![3000]
         );
         assert_eq!(context.get(&source).len(), after.len());
-        assert_eq!(context.state.lock().unwrap().audio_bytes_total, 3000);
+        assert_eq!(context.state.lock().audio_bytes_total, 3000);
         assert_eq!(stored_audio_bytes(&context), 3000);
         assert!(context
             .shrink_for_rejection_retry(&source, budget)
@@ -942,7 +941,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             before.iter().filter_map(audio_bytes).collect::<Vec<_>>()
         );
-        assert_eq!(context.state.lock().unwrap().audio_bytes_total, 4 * 3000);
+        assert_eq!(context.state.lock().audio_bytes_total, 4 * 3000);
         assert_eq!(stored_audio_bytes(&context), 4 * 3000);
     }
 
@@ -960,7 +959,7 @@ mod tests {
             .shrink_for_rejection_retry(&source, audio_wire(3000))
             .is_none());
         assert_eq!(context.get(&source).len(), 3);
-        assert_eq!(context.state.lock().unwrap().audio_bytes_total, 6000);
+        assert_eq!(context.state.lock().audio_bytes_total, 6000);
     }
 
     #[test]
@@ -980,7 +979,7 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(context.state.lock().unwrap().audio_bytes_total, 0);
+        assert_eq!(context.state.lock().audio_bytes_total, 0);
         assert!(context
             .shrink_for_rejection_retry(&source, MAX_WIRE_AUDIO_BYTES)
             .is_none());
@@ -1083,7 +1082,7 @@ mod tests {
             thread.join().unwrap();
         }
 
-        let state = context.state.lock().unwrap();
+        let state = context.state.lock();
         assert_eq!(state.histories.len(), 4);
         assert_eq!(state.histories.len(), state.session_order.len());
     }
@@ -1192,7 +1191,7 @@ mod tests {
             drop(coordinator.enqueue_ticket(&source));
         }
         assert_eq!(
-            coordinator.chain.lock().unwrap().len(),
+            coordinator.chain.lock().len(),
             SESSION_CHAIN_SWEEP_THRESHOLD
         );
 
@@ -1201,7 +1200,7 @@ mod tests {
             chat_kind: ChatKind::Private,
             chat_id: "extra".to_string(),
         });
-        let chain = coordinator.chain.lock().unwrap();
+        let chain = coordinator.chain.lock();
         assert_eq!(
             chain.len(),
             2,

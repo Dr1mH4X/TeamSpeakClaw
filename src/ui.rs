@@ -1,9 +1,10 @@
 use std::io::{self, IsTerminal, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use parking_lot::Mutex;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::cli::UiMode;
@@ -248,7 +249,7 @@ impl Ui {
 
     pub(crate) fn listening(&self, detail: impl AsRef<str>) {
         {
-            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            let mut state = self.inner.state.lock();
             state.listening = true;
         }
         self.refresh_status();
@@ -272,7 +273,7 @@ impl Ui {
 
     pub(crate) fn reconnect_started(&self) {
         {
-            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            let mut state = self.inner.state.lock();
             state.listening = false;
             state.ts = LinkState::Reconnecting;
             state.im = match state.im {
@@ -291,7 +292,7 @@ impl Ui {
 
     pub(crate) fn set_im_status(&self, status: ImUiStatus) {
         {
-            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            let mut state = self.inner.state.lock();
             state.im = status;
         }
         self.refresh_status();
@@ -337,7 +338,7 @@ impl Ui {
 
     pub(crate) fn shutdown(&self, ok: bool) {
         let (uptime, turns, tools, failures, warnings, errors) = {
-            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            let mut state = self.inner.state.lock();
             if state.finished {
                 return;
             }
@@ -386,7 +387,7 @@ impl Ui {
             return;
         }
         {
-            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            let mut state = self.inner.state.lock();
             state.queued += 1;
         }
         self.refresh_status();
@@ -397,7 +398,7 @@ impl Ui {
             return;
         }
         {
-            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            let mut state = self.inner.state.lock();
             state.warnings = state.warnings.saturating_add(1);
         }
         self.refresh_status();
@@ -408,7 +409,7 @@ impl Ui {
             return;
         }
         {
-            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            let mut state = self.inner.state.lock();
             state.errors = state.errors.saturating_add(1);
         }
         self.refresh_status();
@@ -418,7 +419,7 @@ impl Ui {
         if self.is_finished() {
             return;
         }
-        let mut state = self.inner.state.lock().expect("ui state poisoned");
+        let mut state = self.inner.state.lock();
         state.queued = state.queued.saturating_sub(1);
         state.active += 1;
         state.turns += 1;
@@ -430,7 +431,7 @@ impl Ui {
         if self.is_finished() {
             return;
         }
-        let mut state = self.inner.state.lock().expect("ui state poisoned");
+        let mut state = self.inner.state.lock();
         state.active = state.active.saturating_sub(1);
         drop(state);
         self.refresh_status();
@@ -440,25 +441,25 @@ impl Ui {
         if self.is_finished() {
             return;
         }
-        let mut state = self.inner.state.lock().expect("ui state poisoned");
+        let mut state = self.inner.state.lock();
         state.queued = state.queued.saturating_sub(1);
         drop(state);
         self.refresh_status();
     }
 
     fn tool_started(&self) {
-        let mut state = self.inner.state.lock().expect("ui state poisoned");
+        let mut state = self.inner.state.lock();
         state.tools += 1;
     }
 
     fn activity_failed(&self) {
-        let mut state = self.inner.state.lock().expect("ui state poisoned");
+        let mut state = self.inner.state.lock();
         state.failures += 1;
     }
 
     fn set_link(&self, link: Link, next: LinkState) {
         {
-            let mut state = self.inner.state.lock().expect("ui state poisoned");
+            let mut state = self.inner.state.lock();
             match link {
                 Link::Ts => state.ts = next,
                 Link::Voice => state.voice = next,
@@ -469,14 +470,14 @@ impl Ui {
 
     fn refresh_status(&self) {
         let text = {
-            let state = self.inner.state.lock().expect("ui state poisoned");
+            let state = self.inner.state.lock();
             status_text(&state, self.rich(), self.color_enabled())
         };
         self.inner.status.set_message(text);
     }
 
     fn is_finished(&self) -> bool {
-        self.inner.state.lock().expect("ui state poisoned").finished
+        self.inner.state.lock().finished
     }
 
     fn mark(&self, rich: &'static str, plain: &'static str) -> &'static str {
@@ -585,7 +586,7 @@ impl Drop for ActivityGuard {
 impl Activity {
     fn activate(&self) {
         {
-            let mut state = self.inner.state.lock().expect("activity state poisoned");
+            let mut state = self.inner.state.lock();
             if state.phase != ActivityPhase::Queued {
                 return;
             }
@@ -603,7 +604,7 @@ impl Activity {
     pub(crate) fn tool_start(&self, tool: &str) {
         let tool = truncate_width(&terminal_safe(tool), 24);
         {
-            let mut state = self.inner.state.lock().expect("activity state poisoned");
+            let mut state = self.inner.state.lock();
             if state.phase == ActivityPhase::Finished {
                 return;
             }
@@ -657,7 +658,7 @@ impl Activity {
 
     fn set_message(&self, message: &str) {
         let rendered = {
-            let state = self.inner.state.lock().expect("activity state poisoned");
+            let state = self.inner.state.lock();
             if state.phase == ActivityPhase::Finished {
                 return;
             }
@@ -685,7 +686,7 @@ impl Activity {
         if !self.inner.ui.rich() || self.inner.ui.is_finished() {
             return;
         }
-        let mut state = self.inner.state.lock().expect("activity state poisoned");
+        let mut state = self.inner.state.lock();
         if state.phase != ActivityPhase::Active || state.visible {
             return;
         }
@@ -696,7 +697,7 @@ impl Activity {
 
     fn finish(&self, mark: &str, color: Color, detail: String, failed: bool) {
         let (phase, visible, tool_count) = {
-            let mut state = self.inner.state.lock().expect("activity state poisoned");
+            let mut state = self.inner.state.lock();
             if state.phase == ActivityPhase::Finished {
                 return;
             }
@@ -887,7 +888,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn activity_counts(ui: &Ui) -> (usize, usize, u64, u64, u64) {
-        let state = ui.inner.state.lock().unwrap();
+        let state = ui.inner.state.lock();
         (
             state.active,
             state.queued,
@@ -993,7 +994,7 @@ mod tests {
         ui.note_warning();
         ui.note_error();
 
-        let state = ui.inner.state.lock().unwrap();
+        let state = ui.inner.state.lock();
         assert_eq!(state.warnings, 2);
         assert_eq!(state.errors, 1);
     }

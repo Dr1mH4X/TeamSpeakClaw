@@ -35,6 +35,7 @@ ego-tree = "0.11"
 encoding_rs = "0.8"
 toml = "0.8"
 dashmap = "6"
+parking_lot = "0.12"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry", "time", "local-time"] }
 tracing-appender = "0.2"
@@ -48,7 +49,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
-tsclient-rs = { version = "0.4.0", features = ["open-protocol"] }
+tsclient-rs = { path = "../tsclient-rs", features = ["open-protocol"] }
 uuid = { version = "1", features = ["v4"] }
 rusty-opus = "1.2.0"
 base64 = "0.22"
